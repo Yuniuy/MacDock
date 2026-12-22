@@ -155,9 +155,7 @@ fn open_packaged(aumid: &str, files: &[String]) -> bool {
     }
 }
 
-fn is_shell(t: &str) -> bool {
-    t.len() > 6 && t.is_char_boundary(6) && t[..6].eq_ignore_ascii_case("shell:")
-}
+use crate::shell::is_shell;
 
 /// Open `files` with an app. Desktop apps (also when pinned as shell:AppsFolder\<AUMID>, resolved to their exe)
 /// get the files as arguments; packaged apps are activated for the files by AUMID. If neither works, each file

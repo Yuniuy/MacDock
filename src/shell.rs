@@ -475,10 +475,22 @@ pub fn friendly_name(exe: Option<&str>, aumid: Option<&str>, fallback: &str) -> 
 
 // ------------------------------------------------------------------ actions
 
+pub fn is_shell(target: &str) -> bool {
+    target.len() > 6 && target.get(..6).is_some_and(|prefix| eq_ic(prefix, "shell:"))
+}
+
+#[test]
+fn launch_classification_handles_multibyte_shortcuts() {
+    assert!(!is_shell(r"D:\a\微信.lnk"));
+    assert!(!is_shell(r"D:\常用\微信.exe"));
+    assert!(!is_shell("shell:"));
+    assert!(is_shell(r"Shell:AppsFolder\微信"));
+}
+
 pub fn launch(target: &str) {
     unsafe {
         let open = wide("open");
-        if target.len() > 6 && eq_ic(&target[..6], "shell:") {
+        if is_shell(target) {
             let (exe, arg) = (wide("explorer.exe"), wide(target));
             ShellExecuteW(HWND::default(), PCWSTR(open.as_ptr()), PCWSTR(exe.as_ptr()), PCWSTR(arg.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL);
         } else {

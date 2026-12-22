@@ -12,12 +12,45 @@ const ID_ICON: u32 = 100;
 const WM_MOUSEMOVE: u32 = 0x200;
 const WM_LBUTTONDOWN: u32 = 0x201;
 const WM_LBUTTONUP: u32 = 0x202;
+const WM_LBUTTONDBLCLK: u32 = 0x203;
 const WM_RBUTTONDOWN: u32 = 0x204;
 const WM_RBUTTONUP: u32 = 0x205;
 const WM_CONTEXTMENU: u32 = 0x7B;
 const NIN_SELECT: u32 = 0x400;
 const NIN_POPUPOPEN: u32 = 0x406;
 const NIN_POPUPCLOSE: u32 = 0x407;
+
+// Native WeChat hover opens a second window and dismisses the flyout before a click.
+#[derive(Clone, Copy)]
+enum Input { Enter, Leave, Press, Click }
+
+fn messages(event: Input, wechat: bool, version: u32) -> &'static [u32] {
+    use Input::*;
+    match (event, wechat) {
+        (Click, true) => &[WM_LBUTTONDBLCLK, WM_LBUTTONUP],
+        (_, true) => &[],
+        (Enter, _) if version >= 4 => &[WM_MOUSEMOVE, NIN_POPUPOPEN],
+        (Enter, _) => &[WM_MOUSEMOVE],
+        (Leave, _) if version >= 4 => &[NIN_POPUPCLOSE],
+        (Leave, _) => &[],
+        (Press, _) => &[WM_LBUTTONDOWN],
+        (Click, _) if version >= 3 => &[WM_LBUTTONUP, NIN_SELECT],
+        (Click, _) => &[WM_LBUTTONUP],
+    }
+}
+
+#[test]
+fn wechat_hover_is_local_and_click_activates_once() {
+    for version in [0, 3, 4] {
+        for action in [Input::Enter, Input::Leave, Input::Press] {
+            assert!(messages(action, true, version).is_empty());
+        }
+        assert_eq!(messages(Input::Click, true, version), [WM_LBUTTONDBLCLK, WM_LBUTTONUP]);
+    }
+    assert_eq!(messages(Input::Enter, false, 4), [WM_MOUSEMOVE, NIN_POPUPOPEN]);
+    assert_eq!(messages(Input::Click, false, 4), [WM_LBUTTONUP, NIN_SELECT]);
+    assert_eq!(messages(Input::Click, false, 0), [WM_LBUTTONUP]);
+}
 
 pub struct TrayFly {
     opened: Instant,
@@ -35,6 +68,14 @@ impl TrayFly {
 
     pub fn for_wechat(session: crate::wechat::Session) -> TrayFly {
         TrayFly { recall: Some(session), ..Self::new() }
+    }
+
+    fn dispatch(&self, id: u32, event: Input) {
+        self.with_icon(id, |ic| {
+            for &msg in messages(event, crate::wechat::is_tray_receiver(ic.hwnd), ic.version) {
+                tray::send_mouse(ic, msg);
+            }
+        });
     }
 
     fn with_icon(&self, id: u32, f: impl FnOnce(&tray::Icon)) {
@@ -58,7 +99,7 @@ impl Content for TrayFly {
 
     fn closing(&mut self) {
         if let Some(id) = self.hot.take() {
-            self.with_icon(id, |ic| tray::send_mouse(ic, NIN_POPUPCLOSE));
+            self.dispatch(id, Input::Leave);
         }
         tray::stop();
     }
@@ -142,38 +183,24 @@ impl Content for TrayFly {
             return;
         }
         if let Some(old) = self.hot {
-            self.with_icon(old, |ic| {
-                if ic.version >= 4 {
-                    tray::send_mouse(ic, NIN_POPUPCLOSE);
-                }
-            });
+            self.dispatch(old, Input::Leave);
         }
         self.hot = id;
         if let Some(new) = id {
-            self.with_icon(new, |ic| {
-                tray::send_mouse(ic, WM_MOUSEMOVE);
-                if ic.version >= 4 {
-                    tray::send_mouse(ic, NIN_POPUPOPEN);
-                }
-            });
+            self.dispatch(new, Input::Enter);
         }
     }
 
     fn press(&mut self, id: u32, _fx: f32) {
         self.recall = None;
-        self.with_icon(id, |ic| tray::send_mouse(ic, WM_LBUTTONDOWN));
+        self.dispatch(id, Input::Press);
     }
 
     fn click(&mut self, id: u32, _fx: f32) -> Cmd {
         if id < ID_ICON {
             return Cmd::None;
         }
-        self.with_icon(id, |ic| {
-            tray::send_mouse(ic, WM_LBUTTONUP);
-            if ic.version >= 3 {
-                tray::send_mouse(ic, NIN_SELECT);
-            }
-        });
+        self.dispatch(id, Input::Click);
         // a left click usually opens the app's window: get out of its way
         Cmd::Close
     }

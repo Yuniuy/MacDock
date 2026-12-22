@@ -33,6 +33,11 @@ fn tray_class(cls: &str) -> bool {
         || matches!(cls, "WeChatTrayWnd" | "WeChatTrayIconWindow")
 }
 
+pub fn is_tray_receiver(hwnd: u32) -> bool {
+    let h = HWND(hwnd as usize as *mut _);
+    tray_class(&class(h)) && shell::exe_name(shell::window_pid(h)).is_some_and(|exe| client(&exe))
+}
+
 fn qt_main(cls: &str) -> bool {
     cls.starts_with("Qt") && cls.ends_with("QWindowIcon")
 }

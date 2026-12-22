@@ -2,7 +2,7 @@
 
 把鼠标沿着程序坞扫过去，图标会依次抬起。下雪时，再扫一次就能把玻璃边缘的积雪推开。
 
-**[下载 Windows 11 x64 便携版 · V49.2](https://github.com/Yuniuy/MacDock/releases/download/v49.2/MacDock-V49.2-Windows-x64.zip)**　·　[版本说明与校验值](https://github.com/Yuniuy/MacDock/releases/tag/v49.2)　·　[中文使用说明](docs/quick-start.zh-CN.txt)
+**[下载 Windows 11 x64 便携版 · V49.2.1](https://github.com/Yuniuy/MacDock/releases/download/v49.2.1/MacDock-V49.2.1-Windows-x64.zip)**　·　[版本说明与校验值](https://github.com/Yuniuy/MacDock/releases/tag/v49.2.1)　·　[中文使用说明](docs/quick-start.zh-CN.txt)
 
 下载上面的 ZIP，右键选择「全部解压」，保留 `fonts` 文件夹，双击 **`macdock.exe`**。GitHub 绿色 Code 按钮下载的是源代码。想单独调某个应用的大小或换图，双击包里的 **`IconTool.exe`**。
 
@@ -21,7 +21,7 @@
 - 完善中文界面和常用软件适配，支持从程序坞唤回已收进托盘的微信。
 - 调整多显示器下的程序坞布局，优化图标缓存与动画渲染。
 
-**V49.2** 是本分支的发布编号，Rust 包版本沿用上游的 0.8.4。本版面向 Windows 11 x64，使用 Rust、Win32 和 Direct3D 11。
+**V49.2.1** 是本分支的发布编号，Rust 包版本沿用上游的 0.8.4。本版面向 Windows 11 x64，使用 Rust、Win32 和 Direct3D 11。
 
 欢迎试用、反馈问题和参与改进。如果你转载本项目或制作介绍视频，希望你能附上[本分支的 GitHub 地址](https://github.com/Yuniuy/MacDock)，方便读者找到对应版本。
 
@@ -68,6 +68,8 @@
 </details>
 
 ## 微信关闭窗口后怎么找回来？
+
+**V49.2.1 更新**　顶部托盘里的微信图标现在悬停只高亮，单击唤回微信，右键打开菜单。这样可以避免未读消息预览抢走焦点，导致托盘提前关闭。其他应用的悬停方式保持不变。
 
 普通点击微信图标或右键「打开」会先检查已有的微信窗口和托盘实例。识别到对应的后台实例时，优先尝试唤回，首次可能展开托盘。遇到多个实例或托盘没有自动响应时，请从托盘选择微信。彻底退出微信后再点图标会正常启动。Shift + 单击和中键保留新建窗口行为。
 

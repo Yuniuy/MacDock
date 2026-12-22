@@ -35,6 +35,18 @@ https://github.com/Yuniuy/MacDock
   %LOCALAPPDATA%\MacDock-Preview-V2\snaps。请勿公开上传这些缓存。
 • 天气功能会向 Open-Meteo 查询城市和天气。不同版本的 MacDock 可能共享登录启动项。
 
+图标工具（可选）
+• 双击同目录的 IconTool.exe，在列表选中某个固定的应用。也可以浏览 EXE 或快捷方式。
+• 可选本地 PNG 换图，或取消「自动平衡」将图案大小设为图标框的 50% 至 100%。
+  PNG 文件不超过 4 MB，宽高各不超过 2048 像素。点击「保存设置」后重启 MacDock。
+• 想撤销时选中应用，点「恢复默认」，再重启 MacDock。只影响程序坞，不修改软件原文件。
+• 图标规则及图片副本放在 %APPDATA%\MacDock-Preview-V2\icon-adjustments。
+  恢复默认后旧 PNG 副本仍保留在本机。批量设置见 scripts\Set-DockIcon.ps1 和 GitHub 首页。
+
+微信收进托盘后
+• 普通单击或右键「打开」会尝试唤回现有微信，第一次可能展开托盘。
+  若有多个实例，或没有自动唤回，请手动点托盘里的微信。Shift + 单击与中键用于新建窗口。
+
 退出和恢复
 • 正常退出：点顶部最左侧系统菜单 →「退出程序坞…」(Quit Dock)，确认后会恢复任务栏。
   关闭了顶部菜单栏时，右键底部图标之间的空隙，选择「退出程序坞…」。

@@ -25,11 +25,16 @@ pub struct TrayFly {
     /// (hwnd, uid) per drawn cell, so a click finds its icon even if the list changed since
     shown: Vec<(u32, u32)>,
     hot: Option<u32>,
+    recall: Option<crate::wechat::Session>,
 }
 
 impl TrayFly {
     pub fn new() -> TrayFly {
-        TrayFly { opened: Instant::now(), hosted: false, shown: Vec::new(), hot: None }
+        TrayFly { opened: Instant::now(), hosted: false, shown: Vec::new(), hot: None, recall: None }
+    }
+
+    pub fn for_wechat(session: crate::wechat::Session) -> TrayFly {
+        TrayFly { recall: Some(session), ..Self::new() }
     }
 
     fn with_icon(&self, id: u32, f: impl FnOnce(&tray::Icon)) {
@@ -60,7 +65,14 @@ impl Content for TrayFly {
 
     fn period_ms(&self) -> u32 {
         // repaint while "Loading…" can still turn into "Nothing running"
-        500
+        if self.recall.is_some() { 120 } else { 500 }
+    }
+
+    fn tick(&mut self) {
+        // Let the receiver finish NIM_ADD and NIM_SETVERSION before choosing the message layout.
+        if self.recall.is_some_and(|s| self.opened.elapsed().as_millis() > 1400 || s.invoke_tray()) {
+            self.recall = None;
+        }
     }
 
     fn draw(&mut self, ui: &mut Ui) -> f32 {
@@ -148,6 +160,7 @@ impl Content for TrayFly {
     }
 
     fn press(&mut self, id: u32, _fx: f32) {
+        self.recall = None;
         self.with_icon(id, |ic| tray::send_mouse(ic, WM_LBUTTONDOWN));
     }
 
@@ -166,6 +179,7 @@ impl Content for TrayFly {
     }
 
     fn right_click(&mut self, id: u32) -> Cmd {
+        self.recall = None;
         // the app's menu takes the foreground, which closes us anyway
         self.with_icon(id, |ic| {
             tray::send_mouse(ic, WM_RBUTTONDOWN);

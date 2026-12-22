@@ -29,6 +29,7 @@ mod fly_wifi;
 mod flyout;
 mod genie;
 mod i18n;
+mod icon_adjustments;
 mod genie_gpu;
 mod gfx;
 mod menu;
@@ -49,6 +50,7 @@ mod tray;
 mod widget_cfg;
 mod widget_data;
 mod widgets;
+mod wechat;
 mod fly_widgets;
 mod hang;
 mod winkey;
@@ -272,6 +274,15 @@ impl App {
                 return self.act(action, source);
             }
             Act::Quit => return false,
+            Act::RecallWeChat(session) => {
+                if !session.restore() {
+                    self.close_flyout();
+                    let right = unsafe { GetSystemMetrics(SM_CXSCREEN) } - 10;
+                    let top = self.bar.as_ref().map_or(8, |b| b.bottom_px());
+                    let content = Box::new(fly_tray::TrayFly::for_wechat(session));
+                    self.fly = Some(flyout::Flyout::open(menubar::Extra::Tray, content, right, top, self.dock.dpi));
+                }
+            }
             Act::OpenSettings => self.open_settings(),
             Act::OpenLaunchpad => self.open_launchpad(),
             Act::Fullscreen => self.update_fullscreen(),

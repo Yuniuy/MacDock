@@ -134,6 +134,7 @@ pub fn start(notify: isize) -> bool {
         ) else {
             return false;
         };
+        LAST_RESTORE.with(|slot| slot.set(None));
         HOST.with(|h| *h.borrow_mut() = Some(Host { hwnd, icons: Vec::new(), notify }));
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         SetTimer(hwnd, TIMER_TOP, 500, None);
@@ -347,32 +348,117 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     DefWindowProcW(h, msg, wp, lp)
 }
 
+#[derive(Clone, Copy)]
+struct Registration {
+    pid: u32,
+    hwnd: u32,
+    uid: u32,
+    callback: u32,
+    version: u32,
+}
+
+thread_local! {
+    // A previous explicit restore can be reused without opening the panel again.
+    // No tooltip, image or message content is cached.
+    static LAST_RESTORE: std::cell::Cell<Option<Registration>> = const { std::cell::Cell::new(None) };
+}
+
+/// Invoke only the WeChat tray receiver revalidated by the caller. Use the application's
+/// own notification message, ID and version rather than guessing any Qt constants.
+pub fn invoke_registered(receiver: HWND, pid: u32) -> bool {
+    let hwnd = receiver.0 as usize as u32;
+    if pid == 0 || crate::shell::window_pid(receiver) != pid { return false; }
+    let registration = with_icons(|icons| {
+        if let Some(icons) = icons {
+            let mut candidates = icons.iter().filter(|ic| ic.hwnd == hwnd && ic.active() && ic.callback >= WM_USER);
+            let icon = candidates.next()?;
+            if candidates.next().is_some() { return None; }
+            Some(Registration { pid, hwnd, uid: icon.uid, callback: icon.callback, version: icon.version })
+        } else {
+            LAST_RESTORE.with(|slot| slot.take()).filter(|r| r.pid == pid && r.hwnd == hwnd)
+        }
+    });
+    let Some(r) = registration else { return false };
+    let ok = notify_mouse(r.hwnd, r.uid, r.callback, r.version, WM_LBUTTONDBLCLK);
+    if ok {
+        let _ = notify_mouse(r.hwnd, r.uid, r.callback, r.version, WM_LBUTTONUP);
+        LAST_RESTORE.with(|slot| slot.set(Some(r)));
+    }
+    ok
+}
+
 /// Mouse input for an icon, the way Explorer delivers it (NOTIFYICON_VERSION_4 packs the cursor into wParam).
 pub fn send_mouse(ic: &Icon, mouse_msg: u32) {
-    if ic.callback == 0 {
-        return;
-    }
+    let _ = notify_mouse(ic.hwnd, ic.uid, ic.callback, ic.version, mouse_msg);
+}
+
+fn notify_mouse(hwnd: u32, uid: u32, callback: u32, version: u32, mouse_msg: u32) -> bool {
+    if callback == 0 { return false; }
     let mut p = windows::Win32::Foundation::POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut p);
-        let target = HWND(ic.hwnd as usize as *mut _);
+        let target = HWND(hwnd as usize as *mut _);
         let mut pid = 0u32;
         GetWindowThreadProcessId(target, Some(&mut pid));
         if pid != 0 {
             let _ = AllowSetForegroundWindow(pid);
         }
-        let (wp, lp) = if ic.version >= 4 {
-            (((p.x & 0xFFFF) | ((p.y & 0xFFFF) << 16)) as usize, ((mouse_msg & 0xFFFF) | ((ic.uid & 0xFFFF) << 16)) as isize)
+        let (wp, lp) = if version >= 4 {
+            (((p.x & 0xFFFF) | ((p.y & 0xFFFF) << 16)) as usize, ((mouse_msg & 0xFFFF) | ((uid & 0xFFFF) << 16)) as isize)
         } else {
-            (ic.uid as usize, mouse_msg as isize)
+            (uid as usize, mouse_msg as isize)
         };
-        let _ = SendNotifyMessageW(target, ic.callback, WPARAM(wp), LPARAM(lp));
+        SendNotifyMessageW(target, callback, WPARAM(wp), LPARAM(lp)).is_ok()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recall_only_dispatches_to_the_matched_tray_receiver() {
+        // An in-process message-only window. No real tray host or external application is started.
+        const CALLBACK: u32 = WM_APP + 150;
+        thread_local! { static EVENTS: RefCell<Vec<(usize, u32)>> = const { RefCell::new(Vec::new()) }; }
+        unsafe extern "system" fn receive(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if msg == CALLBACK {
+                EVENTS.with(|events| events.borrow_mut().push((wp.0, lp.0 as u32)));
+                return LRESULT(1);
+            }
+            DefWindowProcW(h, msg, wp, lp)
+        }
+        let hwnd = unsafe {
+            let instance = GetModuleHandleW(None).unwrap();
+            let name = w!("MacDockTestTrayReceiver");
+            let class = WNDCLASSW { lpfnWndProc: Some(receive), hInstance: instance.into(), lpszClassName: name, ..Default::default() };
+            RegisterClassW(&class);
+            CreateWindowExW(WINDOW_EX_STYLE(0), name, w!(""), WINDOW_STYLE(0),
+                0, 0, 0, 0, HWND_MESSAGE, HMENU::default(), instance, None).unwrap()
+        };
+        let pid = std::process::id();
+        let mut host = Host { hwnd: HWND::default(), icons: Vec::new(), notify: 0 };
+        let mut packet = [0u8; 816];
+        packet[12..16].copy_from_slice(&(hwnd.0 as usize as u32).to_le_bytes());
+        packet[16] = 7;
+        packet[20] = 1;
+        packet[24..28].copy_from_slice(&CALLBACK.to_le_bytes());
+        assert!(on_notify(&mut host, &packet));
+        HOST.with(|s| *s.borrow_mut() = Some(host));
+        assert!(!invoke_registered(hwnd, pid + 1));
+        assert!(invoke_registered(hwnd, pid));
+        assert_eq!(EVENTS.with(|v| v.take()), [(7, WM_LBUTTONDBLCLK), (7, WM_LBUTTONUP)]);
+        with_icons(|v| v.unwrap()[0].version = 4);
+        assert!(invoke_registered(hwnd, pid));
+        let packed = EVENTS.with(|v| v.take());
+        assert_eq!(packed[0].1, (7 << 16) | WM_LBUTTONDBLCLK);
+        assert_eq!(packed[1].1, (7 << 16) | WM_LBUTTONUP);
+        HOST.with(|s| s.take());
+        assert!(invoke_registered(hwnd, pid));
+        unsafe { DestroyWindow(hwnd).unwrap(); }
+        assert!(!invoke_registered(hwnd, pid));
+        LAST_RESTORE.with(|slot| slot.set(None));
+    }
 
     #[test]
     fn transient_updates_keep_the_icon_cell() {

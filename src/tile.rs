@@ -15,6 +15,11 @@ const GLYPH: f32 = 0.75;
 /// a solid square needs less room than a circle or an open line mark.
 /// Keep the complete source (including translucent edges) during resampling.
 pub fn native(src: Pixmap, out: u32) -> Pixmap {
+    native_sized(src, out, None)
+}
+
+/// Optional manual span of the visible artwork within the existing Dock slot.
+pub fn native_sized(src: Pixmap, out: u32, size: Option<u8>) -> Pixmap {
     let w = src.width();
     let (mut left, mut top, mut right, mut bottom) = (w, src.height(), 0, 0);
     let mut mass = 0u64;
@@ -31,7 +36,10 @@ pub fn native(src: Pixmap, out: u32) -> Pixmap {
     if mass == 0 || out == 0 { return src; }
     let side = (right - left).max(bottom - top) as f32;
     let density = (mass as f32 / 255.0).sqrt() / side;
-    let ratio = (0.84 / (0.42 + 0.58 * density)).min(0.99);
+    let ratio = match size {
+        Some(percent) => f32::from(percent.clamp(50, 100)) / 100.,
+        None => (0.84 / (0.42 + 0.58 * density)).min(0.99),
+    };
     let scale = out as f32 * ratio / side;
     let center = |a: u32, b: u32| (out as f32 - (a + b) as f32 * scale) * 0.5;
     let tf = Transform::from_row(scale, 0., 0., scale, center(left, right), center(top, bottom));

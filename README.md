@@ -4,7 +4,7 @@
 
 **[下载 Windows 11 x64 便携版 · V49.2](https://github.com/Yuniuy/MacDock/releases/download/v49.2/MacDock-V49.2-Windows-x64.zip)**　·　[版本说明与校验值](https://github.com/Yuniuy/MacDock/releases/tag/v49.2)　·　[中文使用说明](docs/quick-start.zh-CN.txt)
 
-下载上面的 ZIP，右键选择「全部解压」，保留 `fonts` 文件夹，双击 **`macdock.exe`**。GitHub 绿色 Code 按钮下载的是源代码。
+下载上面的 ZIP，右键选择「全部解压」，保留 `fonts` 文件夹，双击 **`macdock.exe`**。GitHub 绿色 Code 按钮下载的是源代码。想单独调某个应用的大小或换图，双击包里的 **`IconTool.exe`**。
 
 > 首次启动默认隐藏 Windows 任务栏。想恢复时，点左上角菜单里的「退出程序坞」。AI 用量统计默认关闭。程序会在本机缓存部分窗口画面，详见下方的[数据说明](#本机数据与联网)。
 
@@ -24,6 +24,41 @@
 | 音乐 | 用支持 Windows 系统媒体控制的播放器播放音乐，移到左侧媒体区切歌或暂停。网易云红心依赖全局快捷键，见[使用说明](docs/quick-start.zh-CN.txt)。 |
 
 这个分支调整了图标视觉大小、玻璃效果、窗口动画和小组件，保留雨雪、音乐与多屏支持。外观设置做了精简，图标尺寸、放大倍率和底部间距采用统一预设。
+
+## 某个应用的图标太小，怎么单独调？
+
+默认使用软件原图。MacDock 按图案轮廓和透明留白调整视觉大小，细线图标会比实心方块多占一点空间。自动处理不一定适合所有图案。
+
+1. 打开解压目录里的 **`IconTool.exe`**。从列表选择已固定的应用，或者点「浏览应用」选择 EXE 或快捷方式。
+2. 只想调整原图大小，取消「自动平衡」，填 50 到 100 的数值。比如 90 表示图案最长边占图标框的 90%。想换图就点「选择 PNG」，使用本地图片，宽高各不超过 2048 像素，文件不超过 4 MB。
+3. 点「保存设置」，正常退出并重新打开 MacDock。想撤销，选中该应用点「恢复默认」，再重启 MacDock。
+
+只影响程序坞。系统、启动台、任务切换器的图标保持原样。优先匹配固定项，其次匹配应用完整路径。商店应用或同名快捷方式请直接从列表选。工具在 `%APPDATA%\MacDock-Preview-V2\icon-adjustments` 内保存规则和图片副本，不修改软件文件。恢复默认会移除该条规则，旧图片副本仍保留在本机。
+
+<details>
+<summary>用脚本批量适配或自行编译图标工具</summary>
+
+在解压目录或仓库根目录打开 Windows PowerShell 5.1。先列出目标，再把示例中的目标替换成列表里的完整一行。下列命令按需单独使用。
+
+```powershell
+.\scripts\Set-DockIcon.ps1 -List
+# 给单个固定项调整大小，保留现有图案
+.\scripts\Set-DockIcon.ps1 -Target 'shell:AppsFolder\Chrome' -Size 90
+# 使用自己的 PNG，0 表示自动平衡
+.\scripts\Set-DockIcon.ps1 -Target 'shell:AppsFolder\Chrome' -Image '.\my-icon.png' -Size 0
+# 移除该条规则
+.\scripts\Set-DockIcon.ps1 -Target 'shell:AppsFolder\Chrome' -Reset
+```
+
+[脚本源码](scripts/Set-DockIcon.ps1)和[图形界面](scripts/IconTool.cs)共用[图标规则](scripts/IconRules.cs)。如需重编，在仓库根目录运行 `powershell.exe -NoProfile -File .\scripts\Build-IconTool.ps1`，需要随 Windows 提供的 .NET Framework 4.x 编译器。若设备策略限制脚本，直接使用 ZIP 里的图形工具即可。
+
+</details>
+
+## 微信关闭窗口后怎么找回来？
+
+普通点击微信图标或右键「打开」会先检查已有的微信窗口和托盘实例。识别到对应的后台实例时，优先尝试唤回，首次可能展开托盘。遇到多个实例或托盘没有自动响应时，请从托盘选择微信。彻底退出微信后再点图标会正常启动。Shift + 单击和中键保留新建窗口行为。
+
+微信不同版本的窗口和托盘行为可能不同。有关识别和托盘回调的测试使用模拟窗口，尚未用真实登录账号逐版验证。
 
 ## 退出与恢复任务栏
 

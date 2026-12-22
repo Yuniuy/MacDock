@@ -134,6 +134,7 @@ pub enum Act {
     Restore { front: HWND, minimized: Vec<HWND> },
     OpenSettings,
     OpenLaunchpad,
+    RecallWeChat(crate::wechat::Session),
 }
 
 thread_local! {
@@ -1791,6 +1792,11 @@ impl Dock {
 
     fn app_icon_uncached(&self, key: &str, spec: &str, exe: Option<&str>) -> Option<Rc<Pixmap>> {
         let px = self.icon_px();
+        if spec != APPS_ITEM {
+            if let Some(icon) = crate::icon_adjustments::render(spec, exe, px) {
+                return Some(Rc::new(icon));
+            }
+        }
         if spec == APPS_ITEM && !self.cfg.icon_overrides.contains_key(key) {
             return apps_icon().and_then(|raw| tile::make(&raw, px)).map(Rc::new);
         }
@@ -2513,6 +2519,17 @@ impl Dock {
         if it.launch.as_deref() == Some(APPS_ITEM) {
             return Some(Act::OpenLaunchpad);
         }
+        // The normal window inventory omits apps hidden to their notification icon.
+        // Check for stale visible-window entries too, before the next inventory tick.
+        if let Some(spec) = it.launch.as_deref() {
+            if crate::wechat::is_client(spec, it.exe.as_deref())
+                && !it.wins.iter().any(|w| unsafe { IsWindowVisible(w.hwnd) }.as_bool())
+            {
+                if let Some(session) = crate::wechat::find(spec, it.exe.as_deref()) {
+                    return Some(Act::RecallWeChat(session));
+                }
+            }
+        }
         if !self.items[i].running() {
             self.launch_item(i);
             return None;
@@ -2753,6 +2770,9 @@ impl Dock {
                     return Some(Act::OpenLaunchpad);
                 }
                 if let Some(l) = self.items[i].launch.clone() {
+                    if let Some(session) = crate::wechat::find(&l, self.items[i].exe.as_deref()) {
+                        return Some(Act::RecallWeChat(session));
+                    }
                     shell::launch(&l);
                 }
             }

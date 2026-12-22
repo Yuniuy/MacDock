@@ -2,7 +2,7 @@
 
 把鼠标沿着程序坞扫过去，图标会依次抬起。下雪时，再扫一次就能把玻璃边缘的积雪推开。
 
-**[下载 Windows 11 x64 便携版 · V49.2.1](https://github.com/Yuniuy/MacDock/releases/download/v49.2.1/MacDock-V49.2.1-Windows-x64.zip)**　·　[版本说明与校验值](https://github.com/Yuniuy/MacDock/releases/tag/v49.2.1)　·　[中文使用说明](docs/quick-start.zh-CN.txt)
+**[下载 Windows 11 x64 便携版 · V49.2.2](https://github.com/Yuniuy/MacDock/releases/download/v49.2.2/MacDock-V49.2.2-Windows-x64.zip)**　·　[版本说明与校验值](https://github.com/Yuniuy/MacDock/releases/tag/v49.2.2)　·　[中文使用说明](docs/quick-start.zh-CN.txt)
 
 下载上面的 ZIP，右键选择「全部解压」，保留 `fonts` 文件夹，双击 **`macdock.exe`**。GitHub 绿色 Code 按钮下载的是源代码。想单独调某个应用的大小或换图，双击包里的 **`IconTool.exe`**。
 
@@ -21,7 +21,7 @@
 - 完善中文界面和常用软件适配，支持从程序坞唤回已收进托盘的微信。
 - 调整多显示器下的程序坞布局，优化图标缓存与动画渲染。
 
-**V49.2.1** 是本分支的发布编号，Rust 包版本沿用上游的 0.8.4。本版面向 Windows 11 x64，使用 Rust、Win32 和 Direct3D 11。
+**V49.2.2** 是本分支的发布编号，Rust 包版本沿用上游的 0.8.4。本版面向 Windows 11 x64，使用 Rust、Win32 和 Direct3D 11。
 
 欢迎试用、反馈问题和参与改进。如果你转载本项目或制作介绍视频，希望你能附上[本分支的 GitHub 地址](https://github.com/Yuniuy/MacDock)，方便读者找到对应版本。
 
@@ -66,6 +66,10 @@
 [脚本源码](scripts/Set-DockIcon.ps1)和[图形界面](scripts/IconTool.cs)共用[图标规则](scripts/IconRules.cs)。如需重编，在仓库根目录运行 `powershell.exe -NoProfile -File .\scripts\Build-IconTool.ps1`，需要随 Windows 提供的 .NET Framework 4.x 编译器。若设备策略限制脚本，直接使用 ZIP 里的图形工具即可。
 
 </details>
+
+## 如何连续操作多个后台应用？
+
+**V49.2.2 更新**　打开顶部的「后台应用」面板，右键单击任一图标。选完菜单项后，面板会保持打开，可以接着右键其他图标。左键打开应用、点击面板外或按 Esc 可收起面板。
 
 ## 微信关闭窗口后怎么找回来？
 

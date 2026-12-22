@@ -1,4 +1,4 @@
-MacDock V49.2.1  |  Windows 11 x64  |  Yuniuy 公开版
+MacDock V49.2.2  |  Windows 11 x64  |  Yuniuy 公开版
 https://github.com/Yuniuy/MacDock
 ==================================================
 
@@ -43,6 +43,10 @@ https://github.com/Yuniuy/MacDock
 • 图标规则及图片副本放在 %APPDATA%\MacDock-Preview-V2\icon-adjustments。
   恢复默认后旧 PNG 副本仍保留在本机。批量设置见 scripts\Set-DockIcon.ps1 和 GitHub 首页。
 
+连续操作后台应用
+• 在顶部「后台应用」面板右键单击图标，选完菜单项后可接着右键其他图标。
+• 左键打开应用、点击面板外或按 Esc 可收起面板。
+
 微信收进托盘后
 • 顶部托盘里的微信图标悬停只高亮，单击唤回微信，右键打开菜单。
 • 普通单击或右键「打开」会尝试唤回现有微信，第一次可能展开托盘。
@@ -58,6 +62,6 @@ https://github.com/Yuniuy/MacDock
 • 停用：如果开启了登录时自动启动，先取消勾选，再正常退出并移除解压的程序文件夹。
   本机配置、便签等保存在 %APPDATA%\MacDock-Preview-V2，请按需保留，避免误删。
 
-本版基于 GodrezJr2/MacDock 0.8.4，V49.2.1 为独立分支的发布编号。
+本版基于 GodrezJr2/MacDock 0.8.4，V49.2.2 为独立分支的发布编号。
 程序许可见 LICENSE。Inter、基于 Inter 的 Plate Display 和 Plate Text 字体、
 思源黑体的许可证均在 fonts 文件夹中。

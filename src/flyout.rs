@@ -21,6 +21,7 @@ pub const ACCENT4: (u8, u8, u8, u8) = (0x0A, 0x84, 0xFF, 0xFF);
 const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WM_FLY_DATA: u32 = WM_APP + 30;
 const TIMER_TICK: usize = 1;
+const TIMER_TRAY_MENU: usize = 0x55ae;
 const TIMER_EXIT:usize=0x55ad;
 
 #[derive(Clone,Copy)]
@@ -196,12 +197,14 @@ pub enum FlyEv {
     Char(char),
     Key(u32),
     Deactivated,
+    TrayCheck,
     Tick,
     Data,
 }
 
 /// What a panel asks for after an input.
 pub enum Cmd {
+    TrayMenu(u32),
     None,
     Close,
     /// close and open this target (ms-settings: page, app)
@@ -781,6 +784,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_TIMER if wp.0==TIMER_EXIT => {fade_tick(h);return LRESULT(0);}
         WM_NCDESTROY => {if EXIT.get().is_some_and(|e|e.hwnd==h){EXIT.set(None);}}
         WM_TIMER if wp.0==crate::backdrop::PANEL_TIMER => push(Ev::Fly(h.0 as isize, FlyEv::Glass)),
+        WM_TIMER if wp.0==TIMER_TRAY_MENU => push(Ev::Fly(h.0 as isize, FlyEv::TrayCheck)),
         WM_TIMER if wp.0==TIMER_TICK => push(Ev::Fly(h.0 as isize, FlyEv::Tick)),
         // back from minimized (Alt+Tab, the taskbar): paint the layered surface again
         WM_SIZE if wp.0 as u32 == SIZE_RESTORED => push(Ev::Fly(h.0 as isize, FlyEv::Tick)),
@@ -901,6 +905,7 @@ pub struct Flyout {
     feed: crate::backdrop::PanelFeed,
     tracking: bool,
     pub stay_open: bool,
+    tray_menu: Option<crate::fly_tray::MenuWatch>,
     /// a window panel: stays open, can be dragged, minimized and zoomed to fill the screen
     window: bool,
     /// where the user dragged the window to (screen px of its top-left), if anywhere
@@ -952,7 +957,7 @@ impl Flyout {
         let screen_w_px = unsafe { GetSystemMetrics(SM_CXSCREEN) };
         let mut f = Flyout {
             hwnd, kind, content, notice_area, origin, dpi: dpi as f32, right_px, top_px, screen_w_px, pos: (0, 0), mouse: None, hot: None,
-            press: None, spots: Vec::new(), surface: None, stage_pm: None, opening_layer: None, glass: None, under: None, feed: Default::default(), glass_h: 0.0, tracking: false, stay_open: window, window, moved: None,
+            press: None, spots: Vec::new(), surface: None, stage_pm: None, opening_layer: None, glass: None, under: None, feed: Default::default(), glass_h: 0.0, tracking: false, stay_open: window, tray_menu: None, window, moved: None,
             full: false, view: (dpi as f32, 0.0, 0.0), stage: false, resume_ms, born: std::time::Instant::now(), anim_timer: false, last_anim: std::time::Instant::now(),
             scroll: 0.0, overflow: 0.0,
         };
@@ -974,6 +979,7 @@ impl Flyout {
     }
 
     pub fn close(&mut self) {
+        unsafe { let _ = KillTimer(self.hwnd, TIMER_TRAY_MENU); }
         self.content.closing();
         PANEL_CLOSED.with(|t|t.set(Some(std::time::Instant::now())));
         unsafe { let _ = KillTimer(self.hwnd,crate::backdrop::PANEL_TIMER); }
@@ -1137,9 +1143,14 @@ impl Flyout {
             }
             FlyEv::Key(vk) => cmd = self.content.key(vk),
             FlyEv::Deactivated => {
-                if !self.stay_open {
+                if !self.stay_open && self.tray_menu.is_none() {
                     cmd = Cmd::Close;
                 }
+            }
+            FlyEv::TrayCheck => {
+                // No redraw or focus stealing while another process runs its menu loop.
+                return self.tray_menu.as_mut()
+                    .and_then(|m| m.dismiss(self.hwnd).then_some(Cmd::Close));
             }
             FlyEv::Glass => {
                 let sf = self.surface.as_ref()?;
@@ -1153,6 +1164,11 @@ impl Flyout {
         }
         match cmd {
             Cmd::None => {}
+            Cmd::TrayMenu(owner) => unsafe {
+                if SetTimer(self.hwnd, TIMER_TRAY_MENU, 16, None) != 0 {
+                    self.tray_menu = Some(crate::fly_tray::MenuWatch::new(owner));
+                }
+            },
             Cmd::Minimize => unsafe {
                 self.set_full(false);
                 let _ = ShowWindow(self.hwnd, SW_MINIMIZE);

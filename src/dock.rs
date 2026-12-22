@@ -4,6 +4,8 @@
 
 #[path="dock_controls.rs"]
 mod controls;
+#[path="dock_groups.rs"]
+mod groups;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -186,15 +188,21 @@ fn ev(h: HWND, e: DockEv) {
     push(Ev::Dock(h, e));
 }
 
-// Even a two-window group can contain unsaved work.
-const CONFIRM_CLOSE_ALL: usize = 2;
-
-fn close_all_asks(windows: usize) -> bool {
-    windows >= CONFIRM_CLOSE_ALL
+fn request_close(owner: HWND, wins: &[AppWindow]) {
+    let mut rejected=false;
+    for w in wins {
+        if w.pid==0 || shell::window_pid(w.hwnd)!=w.pid {continue}
+        // Use the system menu close path. Never synthesize global Alt+F4
+        // or terminate a process if the target refuses the request.
+        if unsafe { PostMessageW(w.hwnd,WM_SYSCOMMAND,WPARAM(SC_CLOSE as usize),LPARAM(0)) }.is_err() {
+            rejected=true;
+        }
+    }
+    if rejected {
+        unsafe {MessageBoxW(owner,w!("Windows 未能投递关闭请求。请切换到应用内退出。"),w!("Dock"),MB_OK|MB_ICONWARNING|MB_TOPMOST);}
+    }
 }
 
-/// "Close all 4 windows of Chrome?", OK / Cancel. Each window still gets a plain WM_CLOSE after an OK, so an app
-/// with unsaved work asks about it as usual.
 pub fn confirm_exit(owner: HWND) -> bool {
     let q = shell::wide(crate::i18n::t("Quit Dock and restore the Windows taskbar?"));
     unsafe { MessageBoxW(owner, PCWSTR(q.as_ptr()), w!("Dock"), MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_DEFBUTTON2) == IDOK }
@@ -959,6 +967,7 @@ pub struct Dock {
     corner: Option<(bool, Instant, bool)>,
     plate_w: f64,
     seps: Vec<f64>,
+    groups: groups::Groups,
     running_now: HashMap<String, serde_json::Value>, // unpinned apps running at the last refresh
     clock: Instant,
     last_t: f64,
@@ -1251,7 +1260,7 @@ impl Dock {
             hwnd, cfg, display, profile:Profile::load(display), library_launch:None, config_dirty: false, shell: Shell::default(), dpi, screen_w, screen_h, fit_b: f64::MAX,
             win_w: 1.0, win_h: 1.0, items: Vec::new(), icons: HashMap::new(), surface: None, drawn: Vec::new(), frost: None, glass: None, glass_map: (1.,1.,0.,0.), system_dark: crate::sysctl::system_dark(), wall_settle: 0, wall_sig: (0, 0), backdrop: crate::backdrop::Backdrop::new(hwnd, display.primary), backdrop_gen: 0, bd_due: (false, false), bd_last: 0.0, bd_timer: false, behind: None, glass_layer: None, over: None, wall_strip: None,
             label: None, label_alpha: 0.0, menu_up: false, drag_files: false, label_at: (0.0, 0.0, 0.0, 0.0), hovered: None, plate_left: 0.0, focus_shift: 0.0, focus_velocity: 0., sweep_from: None, tracking_time:0., label_hold:0., glint: None, glint_velocity:0., glint_power:0., corner: None,
-            plate_w: 0.0, seps: Vec::new(), running_now: HashMap::new(), clock: now, last_t: 0.0, last_paint: now, awake: false, hidden: false,
+            plate_w: 0.0, seps: Vec::new(), groups: Default::default(), running_now: HashMap::new(), clock: now, last_t: 0.0, last_paint: now, awake: false, hidden: false,
             fullscreen: false, fs_edge_since: None,
             sig: String::new(), refreshes: 0, appbar: false, reserved: None,
             hide: 0.0, peek_until: now, last_near: now, last_cross: None,
@@ -1929,8 +1938,12 @@ impl Dock {
         let mut cur: HashMap<String, serde_json::Value> = HashMap::new();
         // Only the original pins participate in matching, and their indices
         // stay fixed while recent items are appended.
-        let owners: Vec<_> = wins.iter().map(|w| best_pinned_match(&next,w)).collect();
-        for (w, owner) in wins.iter().zip(&owners) {
+        let roots = self.groups.resolve(&wins, &next);
+        let owners: Vec<_> = wins.iter().zip(&roots).map(|(w, root)| {
+            best_pinned_match(&next,w).or_else(||root.as_ref().and_then(|r|groups::owner(&next,r)))
+        }).collect();
+        for ((actual,root), owner) in wins.iter().zip(&roots).zip(&owners) {
+            let w = root.as_ref().unwrap_or(actual);
             if owner.is_some() {
                 continue;
             }
@@ -1962,10 +1975,8 @@ impl Dock {
             }
             self.cfg.recent.retain(|x| {
                 let Some(launch) = x["Launch"].as_str() else { return false };
-                let name = x["Name"].as_str().unwrap_or("");
-                !pinned_l.contains(&launch.to_lowercase())
-                    && crate::apps::recent_candidate(name, launch)
-                    && x["Exe"].as_str().is_none_or(|exe| crate::apps::recent_candidate("", exe))
+                !pinned_l.contains(&launch.to_lowercase()) && crate::apps::recent_window(x)
+                    && !groups::covered(&next,x)
             });
             self.cfg.recent.truncate(3);
             if self.cfg.recent != before {
@@ -1975,7 +1986,7 @@ impl Dock {
         if self.cfg.show_recents {
             for r in self.cfg.recent.clone() {
                 let Some(key) = r["Key"].as_str().map(String::from) else { continue };
-                if next.iter().any(|i| i.key == key) {
+                if groups::covered(&next[..pinned_n], &r) || next.iter().any(|i| i.key == key) {
                     continue;
                 }
                 let mut it = old.remove(&key).unwrap_or_else(|| self.recent_item(&r));
@@ -1985,7 +1996,7 @@ impl Dock {
         }
 
         // Filter after computing recent history. Crossing monitors is not a quit.
-        for (w,owner) in wins.into_iter().zip(owners) {
+        for ((w,owner),root) in wins.into_iter().zip(owners).zip(roots) {
             if self.profile.local {
                 use windows::Win32::Graphics::Gdi::{MonitorFromWindow,MONITOR_DEFAULTTONEAREST};
                 if unsafe { MonitorFromWindow(w.hwnd,MONITOR_DEFAULTTONEAREST) } != self.display.id { continue; }
@@ -1994,12 +2005,13 @@ impl Dock {
                 next[owner].wins.push(w);
                 continue;
             }
-            let key = format!("run:{}", running_identity(&w));
+            let app = root.as_ref().unwrap_or(&w);
+            let key = format!("run:{}", running_identity(app));
             if let Some(existing) = next.iter_mut().find(|i| i.key == key) {
                 existing.wins.push(w);
                 continue;
             }
-            let mut it = old.remove(&key).unwrap_or_else(|| self.running_item(key, &w));
+            let mut it = old.remove(&key).unwrap_or_else(|| self.running_item(key, app));
             it.wins.clear();
             it.wins.push(w);
             next.push(it);
@@ -2633,11 +2645,11 @@ impl Dock {
             NewWindow,
             ShowAll,
             MinimizeAll,
-            CloseAll,
             Unpin,
             Keep,
             Explorer,
             QuitApp,
+            CloseCurrent(HWND,u32),
             CloseTab(HWND, u32),
             HideStack,
             FolderStack,
@@ -2703,6 +2715,9 @@ impl Dock {
                         let target = it.wins.iter().find(|w| w.hwnd == self.last_app)
                             .or_else(|| it.wins.iter().find(|w| !unsafe { IsIconic(w.hwnd) }.as_bool()))
                             .or_else(|| it.wins.first());
+                        if let Some(w) = target {
+                            add(Entry::item("关闭当前窗口…"), Some(Do::CloseCurrent(w.hwnd,w.pid)));
+                        }
                         if let Some(w) = target.filter(|w| w.exe.as_deref().or(it.exe.as_deref()).is_some_and(tab_app)) {
                             add(Entry::item("Close Current Tab").gesture("Ctrl+W"), Some(Do::CloseTab(w.hwnd, shell::window_pid(w.hwnd))));
                         }
@@ -2715,7 +2730,7 @@ impl Dock {
                     if it.wins.len() >= 2 {
                         add(Entry::item("Show All Windows"), Some(Do::ShowAll));
                         add(Entry::item("Minimize All"), Some(Do::MinimizeAll));
-                        add(Entry::item("Close All Windows"), Some(Do::CloseAll));
+
                         add(Entry::Sep, None);
                     }
                     if !it.pinned() && !it.running() && self.cfg.recent.iter().any(|r| r["Key"] == it.key.as_str()) {
@@ -2814,21 +2829,19 @@ impl Dock {
                 }
             }
             Do::CloseTab(h, pid) => close_tab(h, pid),
-            Do::QuitApp => {
-                let it = &self.items[i];
-                if confirm_close_all(self.hwnd, &it.name, it.wins.len()) {
-                    for w in &it.wins {
-                        if shell::window_pid(w.hwnd) == w.pid { shell::close(w.hwnd); }
+            Do::CloseCurrent(h,pid) => {
+                if let Some(w) = self.items[i].wins.iter().find(|w| w.hwnd==h && w.pid==pid) {
+                    let question = shell::wide(&format!("关闭窗口“{}”？",w.title.chars().take(70).collect::<String>()));
+                    if unsafe { MessageBoxW(self.hwnd, PCWSTR(question.as_ptr()), w!("Dock"),
+                        MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_DEFBUTTON2)==IDOK } {
+                        request_close(self.hwnd, std::slice::from_ref(w));
                     }
                 }
             }
-            Do::CloseAll => {
-                let wins: Vec<HWND> = self.items[i].wins.iter().map(|w| w.hwnd).collect();
-                if close_all_asks(wins.len()) && !confirm_close_all(self.hwnd, &self.items[i].name, wins.len()) {
-                    return None;
-                }
-                for h in wins {
-                    shell::close(h);
+            Do::QuitApp => {
+                let it = &self.items[i];
+                if confirm_close_all(self.hwnd, &it.name, it.wins.len()) {
+                    request_close(self.hwnd, &it.wins);
                 }
             }
             Do::ToggleRecents => {
@@ -4417,16 +4430,24 @@ mod glass_key_tests {
 }
 
 #[cfg(test)]
-mod close_all_tests {
-    use super::close_all_asks;
-
-    #[test]
-    fn close_all_windows_always_asks_for_groups() {
-        // Every group requires explicit confirmation.
-        assert!(!close_all_asks(1));
-        assert!(close_all_asks(2));
-        assert!(close_all_asks(3));
-        assert!(close_all_asks(12));
+#[test]
+fn close_request_targets_only_selected_window() {
+    unsafe {
+        let make=||CreateWindowExW(WS_EX_TOOLWINDOW,w!("STATIC"),w!("Dock close test"),WS_POPUP,
+            0,0,10,10,HWND::default(),HMENU::default(),GetModuleHandleW(None).unwrap(),None).unwrap();
+        let h=make();
+        let other=make();
+        let mut win=AppWindow{hwnd:h,pid:0,exe:None,aumid:None,window_aumid:None,profile_directory:None,relaunch:None,title:String::new()};
+        let mut msg=MSG::default();
+        request_close(HWND::default(),std::slice::from_ref(&win));
+        assert!(!PeekMessageW(&mut msg,h,WM_SYSCOMMAND,WM_SYSCOMMAND,PM_REMOVE).as_bool());
+        win.pid=std::process::id();
+        request_close(HWND::default(),&[win]);
+        assert!(PeekMessageW(&mut msg,h,WM_SYSCOMMAND,WM_SYSCOMMAND,PM_REMOVE).as_bool());
+        DispatchMessageW(&msg);
+        assert!(!IsWindow(h).as_bool());
+        assert!(IsWindow(other).as_bool());
+        let _=DestroyWindow(other);
     }
 }
 

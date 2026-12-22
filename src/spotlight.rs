@@ -156,7 +156,7 @@ fn load_recent() {
                         if lower.starts_with("~$") || lower.starts_with(".~") ||
                             [".dmp",".bak",".tmp",".crdownload",".partial",".opdownload",".download",".part",".msi",".msix",".msp",".appx",".msixbundle",".appxbundle"]
                                 .iter().any(|ext|lower.ends_with(ext)){return None;}
-                        if !crate::apps::recent_candidate("", &name) && (!looks_like_file(&name)
+                        if !crate::apps::non_transient("", &name) && (!looks_like_file(&name)
                             || [".exe", ".msi", ".msix", ".msixbundle", ".appx", ".appxbundle", ".msp", ".tmp", ".crdownload", ".part", ".partial", ".download", ".opdownload"]
                                 .iter().any(|ext| lower.ends_with(ext))) { return None; }
                         Some((when, Recent { folder: !looks_like_file(&name), name, link: p.to_string_lossy().into_owned() }))
@@ -567,7 +567,7 @@ impl Spotlight {
                 if spec == "macdock:settings" {
                     return Cmd::Settings;
                 }
-                crate::apps::remember(&spec);
+                crate::apps::remember(&self.apps[ai].name, &spec);
                 Cmd::Launch(spec)
             }
             Some(&Hit::Setting(pi)) => Cmd::Launch(PAGES[pi].uri.to_string()),

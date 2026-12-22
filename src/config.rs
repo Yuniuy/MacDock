@@ -501,7 +501,7 @@ impl Config {
             }
         }
         if let Some(Value::Array(r)) = v.remove("Recent") {
-            c.recent = r.into_iter().filter(|x| x.get("Key").and_then(|k| k.as_str()).is_some()).collect();
+            c.recent = r.into_iter().filter(|x| x["Key"].is_string() && crate::apps::recent_window(x)).take(3).collect();
         }
         c.claude_limit_5h = v.remove("ClaudeLimit5h").and_then(|x| x.as_u64()).filter(|x| *x > 0);
         if let Some(Value::Object(o)) = v.remove("IconOverrides") {

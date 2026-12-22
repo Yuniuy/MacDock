@@ -116,8 +116,48 @@ fn category(name: &str) -> usize {
     OTHER
 }
 
+// Recents come from AppsFolder or from a window's executable. Never follow
+// arbitrary shortcuts or touch the filesystem on the Dock refresh path.
 pub(crate) fn recent_candidate(name: &str, spec: &str) -> bool {
+    let path = spec.trim().replace('/', "\\").to_lowercase();
+    let id = path.strip_prefix("shell:appsfolder\\");
+    let target = id.unwrap_or(&path);
+    if target.is_empty() || target.contains(['"', '\n', '\r', '\0']) { return false; }
+    if target.ends_with(".exe") {
+        if target.rsplit('\\').next() == Some(".exe") || target.starts_with("http:")
+            || target.contains(":\\\\") || target.contains(".exe ") { return false; }
+        if let Some((drive, rest)) = target.split_once(':') {
+            if drive.len() != 1 || !drive.as_bytes()[0].is_ascii_alphabetic()
+                || !rest.starts_with('\\') || rest.contains(':') { return false; }
+        }
+    } else if id.is_none() || target.contains(['\\', ':']) || target.trim().is_empty()
+        || matches!(target.rsplit('.').next().unwrap_or(""), "lnk"|"url"|"html"|"htm"|"chm"|"pdf"|
+            "doc"|"docx"|"xls"|"xlsx"|"ppt"|"pptx"|"txt"|"md"|"csv"|"json"|"zip"|"rar"|"7z"|
+            "png"|"jpeg"|"jpg"|"gif"|"mp3"|"mp4"|"bat"|"cmd"|"ps1"|"vbs"|"js"|"dll"|"scr") {
+        return false;
+    }
+    let leaf = target.rsplit('\\').next().unwrap_or("");
+    if matches!(leaf, "applicationframehost.exe"|"shellexperiencehost.exe"|"startmenuexperiencehost.exe"|
+        "searchhost.exe"|"textinputhost.exe"|"runtimebroker.exe"|"taskhostw.exe"|"backgroundtaskhost.exe"|
+        "wscript.exe"|"cscript.exe"|"mshta.exe"|"regsvr32.exe"|"install.exe"|"uninst.exe") {
+        return false;
+    }
+    non_transient_path(name, target)
+}
+
+pub(crate) fn recent_window(row: &serde_json::Value) -> bool {
+    let Some(launch) = row["Launch"].as_str() else { return false };
+    let name = row["Name"].as_str().unwrap_or("");
+    recent_candidate(name, launch)
+        && row["Exe"].as_str().is_none_or(|exe| exe.eq_ignore_ascii_case(launch) || recent_candidate("", exe))
+}
+
+pub(crate) fn non_transient(name: &str, spec: &str) -> bool {
     let path = spec.replace('/', "\\").to_lowercase();
+    non_transient_path(name, &path)
+}
+
+fn non_transient_path(name: &str, path: &str) -> bool {
     if path.is_empty() || [r"\appdata\local\temp\", r"\windows\temp\", r"\$recycle.bin\",
         r"\package cache\", r"\dependencies\native\powershell\", r"\squirreltemp\"]
         .iter().any(|s| path.contains(s)) { return false; }
@@ -199,14 +239,18 @@ pub(crate) fn load_recents() -> Vec<String> {
     std::fs::read_to_string(recents_path()).map(|s| s.lines().filter(|l| recent_candidate("", l)).map(String::from).collect()).unwrap_or_default()
 }
 
-pub(crate) fn remember(spec: &str) {
-    if !recent_candidate("", spec) { return; }
+pub(crate) static RECENT_EPOCH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn remember(name: &str, spec: &str) {
+    if !recent_candidate(name, spec) { return; }
     let mut r = load_recents();
     r.retain(|s| !s.eq_ignore_ascii_case(spec));
     r.insert(0, spec.to_string());
     r.truncate(14);
     let _ = std::fs::create_dir_all(crate::config::dir());
-    let _ = std::fs::write(recents_path(), r.join("\n"));
+    if std::fs::write(recents_path(), r.join("\n")).is_ok() {
+        RECENT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 const DEFAULT_W: f32 = 560.0;
@@ -455,7 +499,7 @@ impl Apps {
         if spec == "macdock:settings" {
             return Cmd::Settings;
         }
-        remember(&spec);
+        remember(&self.apps[ai].name, &spec);
         Cmd::Launch(spec)
     }
 
@@ -917,6 +961,33 @@ mod tests {
         a.arrange(2,0);
         assert_eq!(a.shown,vec![2,0,1]);
     }
+    #[test]
+    fn recent_targets_are_apps_only() {
+        for s in [r"D:\Docs", r"D:\Docs\a.pdf", "report.docx", "todo.lnk", "shell:Downloads",
+            "https://a/b.exe", "macdock:settings", "ms-settings:display", "test.cmd", "test.zip",
+            r"shell:AppsFolder\C:\Docs\readme.txt", r"shell:AppsFolder\foo.url",
+            r"shell:AppsFolder\setup.exe", r"shell:AppsFolder\https://x", "SearchHost.exe",
+            r"C:\Windows\System32\wscript.exe", "abc.exe --foo", "file.exe.bak"] {
+            assert!(!recent_candidate("",s),"{s}");
+        }
+        for s in [r"shell:AppsFolder\Microsoft.ScreenSketch_8wekyb3d8bbwe!App",
+            r"shell:AppsFolder\io.github.clash-verge-rev.clash-verge-rev",r"shell:AppsFolder\D:\Delta Force\launcher\delta_force_launcher.exe",
+            r"D:\便携应用\我的工具.EXE", "cmd.exe"] {
+            assert!(recent_candidate("",s),"{s}");
+        }
+        assert!(!recent_candidate("安装向导",r"shell:AppsFolder\Vendor.Client"));
+    }
+
+    #[test]
+    fn recent_window_checks_the_process_behind_the_app_id() {
+        let mut row = serde_json::json!({"Launch":r"shell:AppsFolder\Vendor.Client","Exe":"setup.exe"});
+        assert!(!recent_window(&row));
+        row["Exe"]="Client.exe".into();
+        assert!(recent_window(&row));
+        row["Launch"]="notes.txt".into();
+        assert!(!recent_window(&row));
+    }
+
     #[test]
     fn filters_transient_processes_without_losing_installed_apps() {
         for spec in [r"C:\Downloads\ChromeSetup_123.exe", "VSCodeUserSetup-x64-1.exe", "steamwebhelper.exe",

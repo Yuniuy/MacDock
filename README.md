@@ -1,14 +1,34 @@
 # MacDock · Windows 11 桌面程序坞
 
+![Windows 11](https://img.shields.io/badge/Windows-11%20x64-0078D4?logo=windows11&logoColor=white)
+![Rust](https://img.shields.io/badge/Rust-Native-CE422B?logo=rust&logoColor=white)
+![Direct3D 11](https://img.shields.io/badge/UI-Win32%20%2B%20Direct3D%2011-6E4FB8)
+[![Release](https://img.shields.io/github/v/release/Yuniuy/MacDock?label=Release&color=0A84FF)](https://github.com/Yuniuy/MacDock/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-34C759)](LICENSE)
+
 把鼠标沿着程序坞扫过去，图标会依次抬起。下雪时，再扫一次就能把玻璃边缘的积雪推开。
 
-**[下载 Windows 11 x64 便携版 · V49.2.4](https://github.com/Yuniuy/MacDock/releases/download/v49.2.4/MacDock-V49.2.4-Windows-x64.zip)**　·　[版本说明与校验值](https://github.com/Yuniuy/MacDock/releases/tag/v49.2.4)　·　[中文使用说明](docs/quick-start.zh-CN.txt)
+**[下载 Windows 11 x64 便携版 · V49.2.4](https://github.com/Yuniuy/MacDock/releases/download/v49.2.4/MacDock-V49.2.4-Windows-x64.zip)**　·　[版本说明与校验值](https://github.com/Yuniuy/MacDock/releases/tag/v49.2.4)　·　[中文使用说明](docs/quick-start.zh-CN.txt)　·　[问题反馈 (Issues)](https://github.com/Yuniuy/MacDock/issues)
 
 下载上面的 ZIP，右键选择「全部解压」，保留 `fonts` 文件夹，双击 **`macdock.exe`**。GitHub 绿色 Code 按钮下载的是源代码。想单独调某个应用的大小或换图，双击包里的 **`IconTool.exe`**。
+
+如果用着顺手，欢迎点一下右上角的 **⭐ Star** 收藏仓库，方便后续回来获取新版本；遇到问题或有功能建议，欢迎直接提 [Issue](https://github.com/Yuniuy/MacDock/issues)。
 
 > 首次启动默认隐藏 Windows 任务栏。想恢复时，点左上角菜单里的「退出程序坞」。AI 用量统计默认关闭。程序会在本机缓存部分窗口画面，详见下方的[数据说明](#本机数据与联网)。
 
 <p align="center"><img src="docs/cover.png" alt="MacDock · Windows 桌面，从未如此优雅" width="600"></p>
+
+<details>
+<summary>English Summary</summary>
+
+**MacDock** is a native **macOS-style Liquid Glass dock and menu bar for Windows 11 x64**, built with Rust, Win32, and Direct3D 11. Independently maintained by **Yuniuy** as an MIT-licensed fork of [GodrezJr2/MacDock 0.8.4](https://github.com/GodrezJr2/MacDock/tree/22c6498d3637e7d3de081573e7df2db1c25d77f4).
+
+- **Visuals & Effects**: Liquid Glass dock refraction, GPU Genie minimize with mid-animation bounce-back, interactive snow/rain accumulation on the dock edge, and desktop widgets.
+- **Icon Balancing & Tooling**: Automatic visual-size balancing by icon silhouette, plus a standalone GUI (`IconTool.exe`) and PowerShell script for per-app icon sizing and PNG overrides.
+- **Daily Workflow Enhancements**: Launcher/main-window grouping, single-window close, persistent tray context menus, WeChat tray recall, and multi-monitor dock layout polish.
+- **Download**: Grab the portable build from [Releases](https://github.com/Yuniuy/MacDock/releases/latest), extract all files (keep the `fonts` folder), and run `macdock.exe`. If you like this project, feel free to **⭐ Star** the repo or open an [Issue](https://github.com/Yuniuy/MacDock/issues) with feedback.
+
+</details>
 
 ## 项目来源与二次开发声明
 
@@ -117,4 +137,4 @@ Copy-Item -LiteralPath .\fonts -Destination .\target\x86_64-pc-windows-gnu\relea
 
 代码沿用 [MIT 许可证](LICENSE)，保留上游版权声明。字体按各自许可证分发。[Inter](fonts/Inter-OFL.txt) 及由它生成的 Plate Display 和 Plate Text、[思源黑体](fonts/SourceHanSans-OFL.txt) 均附有 SIL Open Font License。Plate 字体的生成脚本在 [scripts/make_widget_faces.py](scripts/make_widget_faces.py)。
 
-反馈问题时，请提供 Windows 版本、显示器缩放比例及复现步骤，先去掉截图里可识别个人的信息。
+欢迎在 [Issues](https://github.com/Yuniuy/MacDock/issues) 反馈问题或提交建议。反馈 Bug 时，请提供 Windows 版本、显示器缩放比例及复现步骤，先去掉截图里可识别个人的信息。

@@ -7,8 +7,11 @@
 use std::sync::Arc;
 
 use tiny_skia::Pixmap;
-use windows::core::{s, w, Interface, PCSTR};
+use windows::core::{s, w, Interface};
+#[cfg(not(genie_embedded))]
+use windows::core::PCSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+#[cfg(not(genie_embedded))]
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -24,36 +27,8 @@ const SAMPLES: u32 = 4;
 // Each mesh is the window plus a margin around it (uv runs past 0..1 there). In window pixels the pixel
 // shader cuts the rounded corners (antialiased) and draws a soft drop shadow in the margin, so the genie
 // starts and ends looking like the real window instead of a square cut-out without a shadow.
-const SHADER: &str = r#"
-cbuffer C : register(b0) { float2 size; float alpha; float radius; float2 win; float sigma; float shadow; float drop; float3 pad; };
-struct V { float2 pos : POSITION; float2 uv : TEXCOORD; };
-struct P { float4 pos : SV_POSITION; float2 uv : TEXCOORD; };
-P vs(V v) {
-    P o;
-    o.pos = float4(v.pos.x / size.x * 2.0 - 1.0, 1.0 - v.pos.y / size.y * 2.0, 0.0, 1.0);
-    o.uv = v.uv;
-    return o;
-}
-Texture2D tex : register(t0);
-SamplerState smp : register(s0);
-float box(float2 p, float2 half_, float r) {
-    float2 q = abs(p) - half_ + r;
-    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
-}
-float4 ps(P p) : SV_TARGET {
-    float2 px = p.uv * win;
-    float2 half_ = win * 0.5;
-    float d = box(px - half_, half_, radius);
-    float inside = saturate(0.5 - d / max(fwidth(d), 1e-4));
-    float3 c = tex.Sample(smp, saturate(p.uv)).rgb;
-    float sh = 0.0;
-    if (shadow > 0.0) {
-        float ds = box(px - half_ - float2(0.0, drop), half_, radius);
-        sh = shadow * (0.5 - 0.5 * tanh(0.8 * ds / sigma)); // a blurred edge, about erfc
-    }
-    return float4(c * inside, inside + (1.0 - inside) * sh) * alpha;
-}
-"#;
+#[cfg(not(genie_embedded))]
+const SHADER: &str = include_str!("genie.hlsl");
 
 unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
@@ -104,6 +79,7 @@ pub struct Gpu {
     tex: Vec<(usize, ID3D11ShaderResourceView)>, // keyed by the snapshot's address, newest last
 }
 
+#[cfg(not(genie_embedded))]
 fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<Vec<u8>> {
     unsafe {
         let mut code = None;
@@ -154,8 +130,11 @@ impl Gpu {
         target.SetRoot(&visual)?;
         dcomp.Commit()?;
 
-        let vsb = compile(s!("vs"), s!("vs_4_0"))?;
-        let psb = compile(s!("ps"), s!("ps_4_0"))?;
+        #[cfg(genie_embedded)]
+        let (vsb,psb) = (include_bytes!(concat!(env!("OUT_DIR"),"/genie.vs")).as_slice(),
+                         include_bytes!(concat!(env!("OUT_DIR"),"/genie.ps")).as_slice());
+        #[cfg(not(genie_embedded))]
+        let (vsb,psb) = (compile(s!("vs"), s!("vs_4_0"))?,compile(s!("ps"), s!("ps_4_0"))?);
         let mut vs = None;
         dev.CreateVertexShader(&vsb, None, Some(&mut vs))?;
         let mut ps = None;
@@ -285,7 +264,15 @@ impl Gpu {
     pub fn draw_many(&mut self, meshes: &[(&Arc<Pixmap>, &[(f64, f64, f64)], Look)], origin: (f64, f64), alpha: f32, vertical: bool) -> windows::core::Result<()> {
         let Some((msaa, rtv)) = self.msaa.clone() else { return Ok(()) };
         // upload first: a new snapshot's mip generation runs on the same context
-        let srvs = meshes.iter().map(|(img, _, _)| self.texture(img)).collect::<windows::core::Result<Vec<_>>>()?;
+        let mut single = None;
+        let mut multiple = Vec::new();
+        if let [(img,_,_)] = meshes {
+            single = Some(self.texture(img)?);
+        } else {
+            multiple.reserve(meshes.len());
+            for (img,_,_) in meshes { multiple.push(self.texture(img)?); }
+        }
+        let srvs = single.into_iter().chain(multiple);
         unsafe {
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             self.ctx.OMSetBlendState(&self.blend, None, 0xffff_ffff);

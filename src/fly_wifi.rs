@@ -21,10 +21,14 @@ use crate::menubar::net;
 static ADAPTER: Mutex<Option<WiFiAdapter>> = Mutex::new(None);
 static ASKED: Mutex<bool> = Mutex::new(false);
 
-fn mta() {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+pub(crate) struct Apartment(bool);
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        if self.0 {unsafe {windows::Win32::System::Com::CoUninitialize();}}
     }
+}
+pub(crate) fn mta()->Apartment {
+    Apartment(unsafe {CoInitializeEx(None,COINIT_MULTITHREADED)}.is_ok())
 }
 
 /// Blocking.
@@ -69,7 +73,7 @@ pub fn set_on(on: bool) -> bool {
 /// Run `f` on an MTA worker and wake the flyout when it is done.
 pub fn spawn(hwnd: isize, f: impl FnOnce() + Send + 'static) {
     std::thread::spawn(move || {
-        mta();
+        let _com=mta();
         f();
         unsafe {
             let _ = PostMessageW(HWND(hwnd as *mut _), WM_FLY_DATA, WPARAM(0), LPARAM(0));
@@ -554,7 +558,7 @@ mod tests {
     #[test]
     #[ignore = "requires an Ethernet connection and no Wi-Fi radio"]
     fn ethernet_only_flyout() {
-        mta();
+        let _com=mta();
         let mut fly = WifiFly::new();
         reload(&fly.st, true);
         {

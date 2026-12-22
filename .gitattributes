@@ -1,2 +1,12 @@
-*.sh text eol=lf
-*.yml text eol=lf
+* text=auto
+*.rs text eol=lf
+*.hlsl text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+*.py text eol=lf
+*.txt text eol=lf
+*.md text eol=lf
+*.ttf binary
+*.otf binary
+*.png binary
+*.ico binary

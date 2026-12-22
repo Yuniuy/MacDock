@@ -32,6 +32,9 @@ const ID_DISPLAY_TEXT: u32 = 13;
 const ID_SOUND_TEXT: u32 = 14;
 const ID_SAVER_DOT: u32 = 15;
 const ID_SAVER_TEXT: u32 = 16;
+const ID_MIXER: u32 = 17;
+const ID_NOTIFICATIONS: u32 = 18;
+const ID_OVERVIEW: u32 = 19;
 const ID_BACK: u32 = 20;
 const ID_FOOTER: u32 = 21;
 /// detail pages: power modes, output devices, monitor sliders, paired Bluetooth devices
@@ -64,6 +67,66 @@ pub(crate) fn session() -> Option<Session> {
     m.as_ref()?.GetCurrentSession().ok()
 }
 
+// Only explicitly recognised native players qualify. A browser can report
+// playback type Music even for a video, so never use that as a fallback.
+fn player(id:&str)->bool {
+    let id=id.to_ascii_lowercase();
+    let name=id.rsplit(['\\','/']).next().unwrap_or("");
+    let name=name.strip_suffix(".exe").unwrap_or(name);
+    matches!(name,"cloudmusic"|"netease.cloudmusic"|"qqmusic"|"kugou"|"kuwomusic"|"kwmusic"
+        |"spotify"|"applemusic"|"itunes"|"foobar2000"|"musicbee"|"aimp"|"aimp64"|"yesplaymusic"
+        |"lx-music-desktop"|"tidal"|"sodamusic"|"qishui"|"qishui_music"|"listen1")
+        || ["spotifyab.spotifymusic_","appleinc.applemusic_","netease.cloudmusic_",
+            "netease.163music_","tencent.qqmusic_","microsoft.zunemusic_","cloudmusic!"]
+            .iter().any(|p|id.starts_with(p))
+}
+
+pub(crate) fn music_session(bound:Option<&str>)->Option<Session> {
+    let manager={
+        let mut m=MANAGER.lock().unwrap();
+        if m.is_none(){*m=Manager::RequestAsync().and_then(|o|o.get()).ok();}
+        m.clone()?
+    };
+    let list=manager.GetSessions().ok()?;
+    let mut best=None;
+    let mut rank=0;
+    for i in 0..list.Size().ok()? {
+        let Ok(s)=list.GetAt(i) else{continue};
+        let Ok(source)=s.SourceAppUserModelId() else{continue};
+        let id=source.to_string();
+        if !player(&id) || bound.is_some_and(|b|b!=id) {continue;}
+        let playing=s.GetPlaybackInfo().and_then(|p|p.PlaybackStatus()).is_ok_and(|p|p==Playback::Playing);
+        let score=1+2*playing as u8+id.to_ascii_lowercase().contains("cloudmusic") as u8;
+        if score>rank {best=Some(s); rank=score;}
+    }
+    best
+}
+
+#[test]
+fn dock_player_excludes_browser_sessions() {
+    for id in ["chrome.exe","msedge.exe","firefox.exe","Chrome.123.Music","browser.cloudmusic.exe","", "Mozilla.Firefox_abc!spotify"] {
+        assert!(!player(id));
+    }
+    for id in ["cloudmusic.exe",r"D:\Music\cloudmusic.exe","QQMusic.exe","SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"] {
+        assert!(player(id));
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore]
+fn dock_player_probe() {
+    unsafe {let _=windows::Win32::System::Com::CoInitializeEx(None,windows::Win32::System::Com::COINIT_MULTITHREADED);}
+    let m=Manager::RequestAsync().unwrap().get().unwrap();
+    let list=m.GetSessions().unwrap();
+    println!("sessions {}",list.Size().unwrap());
+    for i in 0..list.Size().unwrap(){
+        let s=list.GetAt(i).unwrap();
+        println!("source={:?}",s.SourceAppUserModelId());
+    }
+    println!("native music selected={}",music_session(None).is_some());
+}
+
 struct Media {
     title: String,
     artist: String,
@@ -73,6 +136,8 @@ struct Media {
 
 #[derive(Default)]
 struct State {
+    revisions: [u64;2],
+    polling: [bool;3],
     wifi_on: Option<bool>,
     wifi_sub: String,
     bt: Option<bool>, // None = no radio
@@ -104,6 +169,9 @@ pub struct ControlCenter {
     saver: bool,
     /// slider values while dragging (the worker's reads must not fight the mouse)
     drag: Option<(u32, f32)>,
+    lift: Option<(u32, std::time::Instant, f32, bool)>,
+    hovered: Option<u32>,
+    wheel_delta: i32,
     bright_job: Job<u8>,
     vol_job: Job<f32>,
     mon_job: Job<(usize, u8)>,
@@ -124,7 +192,7 @@ fn wifi_sub(on: Option<bool>) -> String {
 
 fn read_media(st: &Mutex<State>) {
     let read = || -> Option<Media> {
-        let s = session()?;
+        let s = music_session(None).or_else(session)?;
         let p = s.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
         let title = p.Title().ok()?.to_string();
         if title.is_empty() {
@@ -137,7 +205,7 @@ fn read_media(st: &Mutex<State>) {
         }
         let playing = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|x| x == Playback::Playing);
         // keep the old art while the song is the same
-        let same = st.lock().unwrap().media.as_ref().is_some_and(|m| m.title == title);
+        let same = st.lock().unwrap().media.as_ref().is_some_and(|m| m.title == title && m.artist==artist && m.art.is_some());
         let art = if same {
             st.lock().unwrap().media.as_mut().and_then(|m| m.art.take())
         } else {
@@ -166,7 +234,8 @@ impl ControlCenter {
         let st = State { wifi_on: None, wifi_sub: LAST_WIFI.lock().unwrap().clone(), bt: None, ..Default::default() };
         ControlCenter {
             hwnd: 0, st: Arc::new(Mutex::new(st)), dark: sysctl::dark(), power: sysctl::power_mode(),
-            saver: LAST_SAVER.load(std::sync::atomic::Ordering::Relaxed), drag: None,
+            saver: LAST_SAVER.load(std::sync::atomic::Ordering::Relaxed), drag: None, lift: None,
+            hovered: None, wheel_delta: 0,
             bright_job: Arc::new(Mutex::new((None, false))), vol_job: Arc::new(Mutex::new((None, false))),
             mon_job: Arc::new(Mutex::new((None, false))), page: Page::Main,
         }
@@ -187,9 +256,7 @@ impl ControlCenter {
         if start {
             let slot = slot.clone();
             std::thread::spawn(move || {
-                unsafe {
-                    let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
-                }
+                let _com=fly_wifi::mta();
                 loop {
                     let next = {
                         let mut s = slot.lock().unwrap();
@@ -210,10 +277,25 @@ impl ControlCenter {
 
     fn slider_value(&self, id: u32, fx: f32, w: f32) -> f32 {
         let _ = id;
-        ((fx * w - 6.0) / (w - 12.0).max(1.0)).clamp(0.0, 1.0)
+        ((fx * w - TRACK_INSET - THUMB) / (w - TRACK_INSET - 2.*THUMB).max(1.)).clamp(0.,1.)
+    }
+
+    fn elevation(&self,id:u32)->f32 {
+        let Some((active,start,from,down))=self.lift else{return 0.};
+        if active!=id {return 0.}
+        let t=if crate::flyout::motion(){start.elapsed().as_secs_f32()}else{1.};
+        let target=if down {1.}else{0.};
+        if t>=0.21 {return target}
+        target+(from-target)*(-26.*t).exp()*(29.*t).cos()
     }
 
     fn set_slider(&mut self, id: u32, v: f32) {
+        if self.drag==Some((id,v)) {return;}
+        {
+            let mut st=self.st.lock().unwrap();
+            if id==ID_BRIGHT && st.brightness.is_none() && (st.polling[0] || st.monitors.as_ref().is_none_or(Vec::is_empty)) {return;}
+            st.revisions[usize::from(id==ID_VOL)]+=1;
+        }
         self.drag = Some((id, v));
         let pct = (v * 100.0).round() as u8;
         if id == ID_VOL {
@@ -242,6 +324,36 @@ impl ControlCenter {
         }
     }
 
+    // Do not let a slow read block the renderer or overwrite a newer user gesture.
+    fn sample_level(&self, volume:bool) {
+        let i=usize::from(volume);
+        if self.drag.is_some() || (if volume {self.vol_job.lock().unwrap().1} else {self.bright_job.lock().unwrap().1}) {return;}
+        let rev={
+            let mut s=self.st.lock().unwrap();
+            if s.polling[i] || (!volume && s.brightness.is_none() && s.monitors.is_some()) {return;}
+            s.polling[i]=true;
+            s.revisions[i]
+        };
+        self.work(move |st| {
+            let value=if volume {sysctl::volume()} else {sysctl::brightness().map(|v|v as f32/100.)};
+            let mut s=st.lock().unwrap();
+            s.polling[i]=false;
+            if rev==s.revisions[i] && value.is_some() {
+                if volume {s.volume=value;} else {s.brightness=value;}
+            }
+        });
+    }
+
+    fn refresh(&self) {
+        self.sample_level(true);
+        self.sample_level(false);
+        if std::mem::replace(&mut self.st.lock().unwrap().polling[2],true) {return;}
+        self.work(|st| {
+            read_media(st);
+            st.lock().unwrap().polling[2]=false;
+        });
+    }
+
     fn is_slider(id: u32) -> bool {
         id == ID_BRIGHT || id == ID_VOL || (ID_MON..ID_MON + MAX_ROWS as u32).contains(&id)
     }
@@ -268,7 +380,7 @@ impl ControlCenter {
 
     fn media_cmd(&self, id: u32) {
         self.work(move |st| {
-            if let Some(s) = session() {
+            if let Some(s) = music_session(None).or_else(session) {
                 let _ = match id {
                     ID_PREV => s.TrySkipPreviousAsync(),
                     ID_NEXT => s.TrySkipNextAsync(),
@@ -282,20 +394,25 @@ impl ControlCenter {
     }
 }
 
-const SLIDER_W: f32 = 330.0 - 26.0 - 20.0 - 20.0;
+const PANEL_W: f32 = 368.;
+const PAD: f32 = 12.;
+const SLIDER_W: f32 = PANEL_W - 2. * (crate::flyout::MARGIN + PAD + 10.);
+const TRACK_INSET: f32 = 0.;
+const THUMB: f32 = 13.;
 
 impl Content for ControlCenter {
     fn width(&self) -> f32 {
-        330.0
+        PANEL_W
     }
     fn padding(&self) -> (f32, f32) {
-        (10.0, 10.0)
+        (PAD, PAD)
     }
     fn period_ms(&self) -> u32 {
         2000
     }
     fn opened(&mut self, hwnd: isize) {
         self.hwnd = hwnd;
+        self.refresh();
         self.work(|st| {
             let on = fly_wifi::is_on();
             let sub = wifi_sub(on);
@@ -304,7 +421,6 @@ impl Content for ControlCenter {
                 let mut s = st.lock().unwrap();
                 s.wifi_on = on;
                 s.wifi_sub = sub;
-                s.volume = sysctl::volume();
             }
             let saver = sysctl::power_saver();
             LAST_SAVER.store(saver, std::sync::atomic::Ordering::Relaxed);
@@ -314,15 +430,14 @@ impl Content for ControlCenter {
                 s.saver = Some(saver);
                 s.saver_tile = tile;
             }
-            read_media(st);
             let bt = sysctl::bluetooth().map(|r| r.State().is_ok_and(|x| x == windows::Devices::Radios::RadioState::On));
             {
                 let mut s = st.lock().unwrap();
                 s.bt = bt;
                 s.bt_looked = true;
             }
-            let b = sysctl::brightness();
-            st.lock().unwrap().brightness = b.map(|b| b as f32 / 100.0);
+        });
+        self.work(|st| {
             let mons = sysctl::monitors();
             st.lock().unwrap().monitors = Some(mons);
         });
@@ -334,17 +449,55 @@ impl Content for ControlCenter {
                 let devs = sysctl::bt_paired();
                 st.lock().unwrap().bt_devs = Some(devs);
             }),
-            _ => self.work(read_media),
+            _ => self.refresh(),
         }
     }
-    fn key(&mut self, vk: u32) -> Cmd {
-        if vk == 0x1B && self.page != Page::Main {
-            self.page = Page::Main;
-        }
+    fn escape(&mut self)->Cmd {
+        if self.page==Page::Main {return Cmd::Close;}
+        self.page=Page::Main;
+        self.hover(None);
         Cmd::None
     }
 
+    fn hover(&mut self,id:Option<u32>) {
+        if id!=self.hovered {self.wheel_delta=0;}
+        self.hovered=id;
+    }
+
+    fn wheel(&mut self,delta:i32) {
+        let Some(id)=self.hovered.filter(|&id|Self::is_slider(id)) else{return};
+        if self.drag.is_some() {return;}
+        let value={
+            let s=self.st.lock().unwrap();
+            let monitor=|i:usize|s.monitors.as_ref()?.get(i).map(|m|m.level as f32/100.);
+            match id {
+                ID_VOL=>s.volume,
+                ID_BRIGHT=>s.brightness.or_else(||monitor(0)),
+                _=>monitor((id-ID_MON) as usize),
+            }
+        };
+        let Some(v)=value else{return};
+        self.wheel_delta=self.wheel_delta.saturating_add(delta);
+        let steps=self.wheel_delta/120;
+        self.wheel_delta%=120;
+        if steps!=0 {
+            let next=(v+steps as f32*0.02).clamp(0.,1.);
+            if next!=v {
+                self.set_slider(id,next);
+                self.drag=None;
+                self.lift=Some((id,std::time::Instant::now(),0.65,false));
+            }
+        }
+    }
+
+    fn animating(&self)->bool {
+        crate::flyout::motion() && self.lift.is_some_and(|(_,start,_,_)|start.elapsed().as_millis()<210)
+    }
+
     fn press(&mut self, id: u32, fx: f32) {
+        if Self::is_slider(id) {
+            self.lift=Some((id,std::time::Instant::now(),self.elevation(id),true));
+        }
         if Self::is_slider(id) {
             let v = self.slider_value(id, fx, SLIDER_W);
             self.set_slider(id, v);
@@ -356,7 +509,12 @@ impl Content for ControlCenter {
             self.set_slider(id, v);
         }
     }
-    fn release(&mut self, _id: u32, _fx: f32) {
+    fn release(&mut self, id: u32, fx: f32) {
+        if Self::is_slider(id) {
+            let v=self.slider_value(id,fx,SLIDER_W);
+            if self.drag!=Some((id,v)) {self.set_slider(id,v);}
+            self.lift=Some((id,std::time::Instant::now(),self.elevation(id),false));
+        }
         self.drag = None;
     }
 
@@ -407,6 +565,9 @@ impl Content for ControlCenter {
             ID_POWER_TEXT => self.open_page(Page::Power),
             ID_DISPLAY_TEXT => self.open_page(Page::Display),
             ID_SOUND_TEXT => self.open_page(Page::Sound),
+            ID_OVERVIEW => return Cmd::Overview,
+            ID_MIXER => return Cmd::Launch("ms-settings:apps-volume".into()),
+            ID_NOTIFICATIONS => return Cmd::Launch("ms-settings:notifications".into()),
             ID_BACK => self.page = Page::Main,
             ID_FOOTER => {
                 return Cmd::Launch(
@@ -490,63 +651,36 @@ impl Content for ControlCenter {
 impl ControlCenter {
     fn draw_main(&mut self, ui: &mut Ui, st: &State) -> f32 {
         let w = ui.w;
-        let col = (w - 8.0) / 2.0;
-        let row_h = 32.0;
-
-        // connectivity tile (two rows) and two square tiles beside it
-        let right_h = 2.0 * (10.0 + row_h + 10.0) + 8.0;
-        tile(ui, 0.0, 0.0, col, right_h);
-        let wifi_sub = st.wifi_sub.clone();
-        toggle(ui, 10.0, 10.0, col - 20.0, '\u{E701}', "Wi-Fi", &wifi_sub, st.wifi_on == Some(true), ID_WIFI_DOT, ID_WIFI_TEXT);
-        let bt_sub = match st.bt {
-            None if st.bt_looked => crate::i18n::t("Unavailable"),
-            None => "",
-            Some(true) => crate::i18n::t("On"),
-            Some(false) => crate::i18n::t("Off"),
-        };
-        toggle(ui, 10.0, 10.0 + row_h + 10.0, col - 20.0, '\u{E702}', crate::i18n::t("Bluetooth"), bt_sub, st.bt == Some(true), ID_BT_DOT, ID_BT_TEXT);
-
-        let rx = col + 8.0;
-        let th = 10.0 + row_h + 10.0;
-        tile(ui, rx, 0.0, col, th);
-        toggle(ui, rx + 10.0, 10.0, col - 20.0, '\u{E708}', crate::i18n::t("Dark Mode"), if self.dark { crate::i18n::t("On") } else { crate::i18n::t("Off") }, self.dark, ID_DARK, ID_DARK);
-        tile(ui, rx, th + 8.0, col, th);
-        let mode = crate::i18n::t(sysctl::POWER_MODES[self.power].0);
-        let saver = st.saver.unwrap_or(self.saver);
-        let power_sub = if saver { format!("{mode} · {}", crate::i18n::t("Saver")) } else { mode.to_string() };
-        let pg = match self.power {
-            0 => '\u{EC0A}',
-            _ => '\u{E945}',
-        };
-        toggle(ui, rx + 10.0, th + 8.0 + 10.0, col - 20.0, pg, crate::i18n::t("Power Mode"), &power_sub, self.power != 1 || saver, ID_POWER_DOT, ID_POWER_TEXT);
-        let mut y = right_h + 8.0;
-
-        // Energy Saver: a full-width row, only on machines that have one (laptops)
-        if let Some(on) = st.saver_tile {
-            let h = 10.0 + 32.0 + 10.0;
-            tile(ui, 0.0, y, w, h);
-            let state = if on { crate::i18n::t("On") } else { crate::i18n::t("Off") };
-            toggle(ui, 10.0, y + 10.0, w - 20.0, '\u{EC0A}', crate::i18n::t("Energy Saver"), state, on, ID_SAVER_DOT, ID_SAVER_TEXT);
-            y += h + 8.0;
-        }
-
+        let zh=crate::i18n::lang()==crate::i18n::Lang::ZhCn;
+        let col=w*0.5;
+        let state=|on| crate::i18n::t(if on {"On"} else {"Off"});
+        let wifi=if st.wifi_sub==crate::i18n::t("Not connected · Ethernet") {
+            if zh {"有线网络"} else {"Ethernet"}
+        } else {&st.wifi_sub};
+        let bt=st.bt.map(state).unwrap_or(if st.bt_looked {crate::i18n::t("Unavailable")} else {"…"});
+        toggle(ui,0.,0.,col-4.,'\u{E701}',"Wi-Fi",wifi,st.wifi_on==Some(true),ID_WIFI_DOT,ID_WIFI_TEXT);
+        toggle(ui,col+4.,0.,col-4.,'\u{E702}',crate::i18n::t("Bluetooth"),bt,st.bt==Some(true),ID_BT_DOT,ID_BT_TEXT);
+        toggle(ui,0.,65.,col-4.,'\u{E708}',crate::i18n::t("Dark Mode"),state(self.dark),self.dark,ID_DARK,ID_DARK);
+        let saver=st.saver.unwrap_or(self.saver);
+        let mode=crate::i18n::t(if saver {"Saver"} else {sysctl::POWER_MODES[self.power].0});
+        toggle(ui,col+4.,65.,col-4.,'\u{E945}',crate::i18n::t("Power Mode"),mode,self.power!=1||saver,ID_POWER_DOT,ID_POWER_TEXT);
+        let mut y=130.;
         // display and sound
         let title_h = ui.line_h(12.5, 600);
         // a desktop has no panel brightness: the tile then drives the external monitors (DDC/CI)
         let ext = st.monitors.as_ref().and_then(|m| m.first()).map(|m| m.level as f32 / 100.0);
         for (id, text_id, title, v) in [(ID_BRIGHT, ID_DISPLAY_TEXT, "Display", st.brightness.or(ext)), (ID_VOL, ID_SOUND_TEXT, "Sound", st.volume)] {
-            if id == ID_BRIGHT && v.is_none() && st.monitors.is_some() {
+            if id == ID_BRIGHT && v.is_none() && !st.polling[0] && st.monitors.is_some() {
                 continue; // nothing adjustable (a monitor without DDC/CI)
             }
             let h = 10.0 + title_h + 8.0 + 26.0 + 10.0;
-            tile(ui, 0.0, y, w, h);
-            // the title row opens the page (chevron on the right, as macOS)
-            if ui.hit(text_id, 4.0, y + 4.0, w - 8.0, title_h + 12.0) {
-                ui.fill(4.0, y + 4.0, w - 8.0, title_h + 12.0, 8.0, white(0x10));
-            }
-            ui.text(12.0, y + 10.0, crate::i18n::t(title), 12.5, 600, white(0xF2), 0.0);
-            ui.glyph(w - 16.0, y + 10.0 + title_h / 2.0, '', 9.0, white(0x80));
+            tile(ui,0.,y,w,h);
+            // One material for the title and slider. Keep their actions separate.
+            ui.hit(text_id, 4.0, y + 4.0, w - 8.0, title_h + 12.0);
+            ui.heading(14.,y+10.+title_h/2.,crate::i18n::t(title),14.,None);
+            chevron(ui,w-16.,y+10.+title_h/2.);
             let sy = y + 10.0 + title_h + 8.0;
+            let ready=v.is_some();
             let v = self.drag.filter(|d| d.0 == id).map(|d| d.1).or(v).unwrap_or(0.0);
             let g = if id == ID_BRIGHT {
                 '\u{E706}'
@@ -559,9 +693,13 @@ impl ControlCenter {
             } else {
                 '\u{E995}'
             };
-            slider(ui, id, 10.0, sy, SLIDER_W, v, g);
-            y += h + 8.0;
+            let percent=if ready {format!("{:.0}%",v*100.)} else {"–".to_string()};
+            let tw=ui.smooth_label_width(&percent,12.);
+            ui.smooth_label_mid(w-31.-tw,y+10.+title_h/2.,&percent,12.,white(188),None);
+            slider(ui, id, 10.0, sy, SLIDER_W, v, g, self.elevation(id));
+            y += h+8.;
         }
+
 
         // now playing
         if let Some(m) = &st.media {
@@ -574,30 +712,58 @@ impl ControlCenter {
                 let side = a.width().min(a.height()) as f32;
                 let (sw, sh) = (40.0 * a.width() as f32 / side, 40.0 * a.height() as f32 / side);
                 ui.image_rounded(a, ax - (sw - 40.0) / 2.0, ay - (sh - 40.0) / 2.0, sw, sh, (ax, ay, 40.0, 40.0), 7.0);
+            } else {
+                ui.fill(ax,ay,40.,40.,8.,(54,115,229,215));
+                ui.glyph(ax+20.,ay+20.,'\u{E8D6}',20.,white(245));
             }
             let ctrl_w = 3.0 * 28.0;
             let tx = ax + 40.0 + 10.0;
             let tw = w - tx - ctrl_w - 10.0 - 6.0;
-            let (h1, h2) = (ui.line_h(13.0, 600), ui.line_h(11.5, 400));
-            let ty = y + (h - h1 - h2) / 2.0;
-            ui.text(tx, ty, &m.title, 13.0, 600, white(0xF2), tw);
-            ui.text(tx, ty + h1, &m.artist, 11.5, 400, white(0x99), tw);
+            ui.heading(tx,y+21.,&m.title,13.5,Some(tw));
+            ui.smooth_label_mid(tx,y+40.,&m.artist,12.,white(194),Some(tw));
             let mut bx = w - 10.0 - ctrl_w;
-            for (id, g, size) in [
-                (ID_PREV, '\u{E892}', 13.0),
-                (ID_PLAY, if m.playing { '\u{E769}' } else { '\u{E768}' }, 15.0),
-                (ID_NEXT, '\u{E893}', 13.0),
-            ] {
+            for id in [ID_PREV,ID_PLAY,ID_NEXT] {
                 let by = y + (h - 28.0) / 2.0;
-                if ui.hit(id, bx, by, 28.0, 28.0) {
-                    ui.fill(bx, by, 28.0, 28.0, 14.0, white(0x1C));
+                ui.hit(id,bx,by,28.,28.);
+                let (x,y)=(bx+14.,by+14.);
+                if id==ID_PLAY && m.playing {
+                    for dx in [-6.,1.5] {ui.fill(x+dx,y-7.,4.5,14.,1.3,white(255));}
+                }else{
+                    let dir=if id==ID_PREV {-1.}else{1.};
+                    let size=if id==ID_PLAY {7.5}else{5.4};
+                    let mut p=tiny_skia::PathBuilder::new();
+                    p.move_to(x-dir*size*0.72,y-size);
+                    p.line_to(x+dir*size*0.93,y);
+                    p.line_to(x-dir*size*0.72,y+size);
+                    p.close();
+                    ui.mark(p,white(249),0.);
+                    if id!=ID_PLAY {ui.line(x+dir*5.6,y-4.8,x+dir*5.6,y+4.8,2.,white(246));}
                 }
-                ui.glyph(bx + 14.0, by + 14.0, g, size, white(0xF2));
                 bx += 28.0;
             }
             y += h + 8.0;
         }
-        y - 8.0
+        y+=1.;
+        let actions=[
+            (ID_OVERVIEW,'\u{E7C4}',if zh {"窗口概览"} else {"Overview"}),
+            (ID_NOTIFICATIONS,'\u{EA8F}',if zh {"通知设置"} else {"Notifications"}),
+            (ID_MIXER,'\u{E9E9}',if zh {"混音器"} else {"Mixer"}),
+            (ID_SAVER_DOT,'\u{EC0A}',if zh {"节能模式"} else {"Saver"}),
+        ];
+        let count=if st.saver_tile.is_some(){4}else{3};
+        let step=w/count as f32;
+        for (i,&(id,g,label)) in actions[..count].iter().enumerate() {
+            let x=(i as f32+0.5)*step;
+            let cy=y+27.;
+            let hot=ui.hit(id,x-step/2.,y,step,70.);
+            let on=id==ID_SAVER_DOT && st.saver_tile==Some(true);
+            if on {ui.circle(x,cy,22.,(50,191,107,255));}
+            else {ui.inset(x-22.,cy-22.,44.,44.,false,hot);}
+            symbol(ui,id,x,cy,g);
+            let tw=ui.smooth_label_width(label,11.5).min(step-2.);
+            ui.smooth_label_mid(x-tw/2.,cy+36.,label,11.5,white(226),Some(step-2.));
+        }
+        y+73.
     }
 
     fn draw_power(&mut self, ui: &mut Ui, st: &State) -> f32 {
@@ -618,7 +784,7 @@ impl ControlCenter {
         let w = ui.w;
         let mut y = header(ui, crate::i18n::t("Sound"));
         let v = self.drag.filter(|d| d.0 == ID_VOL).map(|d| d.1).or(st.volume).unwrap_or(0.0);
-        slider(ui, ID_VOL, 10.0, y, SLIDER_W, v, vol_glyph(v));
+        slider(ui, ID_VOL, 10.0, y, SLIDER_W, v, vol_glyph(v), self.elevation(ID_VOL));
         y += 26.0 + 12.0;
         y = section(ui, y, crate::i18n::t("Output"));
         match &st.outputs {
@@ -645,7 +811,7 @@ impl ControlCenter {
             ui.text(10.0, y, crate::i18n::t("Built-in Display"), 11.5, 600, white(0x99), w - 20.0);
             y += lh + 4.0;
             let v = self.drag.filter(|d| d.0 == ID_BRIGHT).map(|d| d.1).unwrap_or(b);
-            slider(ui, ID_BRIGHT, 10.0, y, SLIDER_W, v, '\u{E706}');
+            slider(ui, ID_BRIGHT, 10.0, y, SLIDER_W, v, '\u{E706}', self.elevation(ID_BRIGHT));
             y += 26.0 + 10.0;
         }
         for (i, m) in st.monitors.iter().flatten().take(MAX_ROWS).enumerate() {
@@ -654,7 +820,7 @@ impl ControlCenter {
             ui.text(10.0, y, &m.name, 11.5, 600, white(0x99), w - 20.0);
             y += lh + 4.0;
             let v = self.drag.filter(|d| d.0 == id).map(|d| d.1).unwrap_or(m.level as f32 / 100.0);
-            slider(ui, id, 10.0, y, SLIDER_W, v, '\u{E706}');
+            slider(ui, id, 10.0, y, SLIDER_W, v, '\u{E706}', self.elevation(id));
             y += 26.0 + 10.0;
         }
         if !any {
@@ -759,10 +925,10 @@ fn choice_row(ui: &mut Ui, id: u32, y: f32, w: f32, g: char, title: &str, sub: O
     let tw = w - tx - 30.0;
     match sub {
         Some(s) => {
-            let (h1, h2) = (ui.line_h(12.5, 500), ui.line_h(11.0, 400));
+            let (h1, h2) = (ui.line_h(13.0, 500), ui.line_h(11.5, 400));
             let ty = cy - (h1 + h2) / 2.0;
-            ui.text(tx, ty, title, 12.5, 500, white(0xF2), tw);
-            ui.text(tx, ty + h1, s, 11.0, 400, white(0x99), tw);
+            ui.text(tx, ty, title, 13.0, 500, white(0xF2), tw);
+            ui.text(tx, ty + h1, s, 11.5, 400, white(0xBB), tw);
         }
         None => {
             ui.text_mid(tx, cy, title, 12.5, 500, white(0xF2), tw);
@@ -784,39 +950,208 @@ fn footer(ui: &mut Ui, y: f32, w: f32, label: &str) -> f32 {
 }
 
 fn tile(ui: &mut Ui, x: f32, y: f32, w: f32, h: f32) {
-    ui.fill(x, y, w, h, 12.0, white(0x14));
-    ui.outline(x, y, w, h, 12.0, 1.0, white(0x14));
+    let r = (h*0.5).min(19.);
+    ui.fill(x,y,w,h,r,(7,16,37,48));
+    ui.inset(x,y,w,h,false,false);
+}
+
+fn chevron(ui:&mut Ui,x:f32,y:f32) {
+    let mut p=tiny_skia::PathBuilder::new();
+    p.move_to(x-1.6,y-3.5);p.line_to(x+1.6,y);p.line_to(x-1.6,y+3.5);
+    ui.mark(p,white(169),1.45);
+}
+
+fn symbol(ui:&mut Ui,id:u32,x:f32,y:f32,fallback:char){
+    let ink=white(252);
+    let mut p=tiny_skia::PathBuilder::new();
+    match id {
+        ID_WIFI_DOT=>ui.wifi(x-10.,y-7.,20.,15.,3,false),
+        ID_BT_DOT=>{
+            p.move_to(x-5.,y-5.);p.line_to(x+5.,y+4.);p.line_to(x,y+9.);
+            p.line_to(x,y-9.);p.line_to(x+5.,y-4.);p.line_to(x-5.,y+5.);
+            ui.mark(p,ink,1.85);
+        }
+        ID_DARK=>{
+            p.move_to(x+8.,y+2.);
+            p.cubic_to(x+5.,y+12.,x-9.,y+9.,x-8.,y-1.);
+            p.quad_to(x-7.,y-8.,x-1.,y-8.);
+            p.cubic_to(x-4.,y-1.,x+2.,y+4.,x+8.,y+2.);
+            p.close();ui.mark(p,ink,0.);
+        }
+        ID_POWER_DOT=>{
+            p.move_to(x+3.,y-10.);p.line_to(x-7.,y+1.);p.line_to(x-1.,y+1.);
+            p.line_to(x-3.,y+10.);p.line_to(x+7.,y-2.);p.line_to(x+1.,y-2.);
+            p.close();ui.mark(p,ink,0.);
+        }
+        ID_OVERVIEW=>{
+            for (a,b,w,h) in [(-10.,-8.,11.,9.),(3.,-8.,7.,9.),(-10.,3.,7.,5.),(-1.,3.,11.,5.)] {
+                ui.fill(x+a,y+b,w,h,1.6,ink);
+            }
+        }
+        ID_NOTIFICATIONS=>{
+            p.move_to(x-8.,y+5.);p.cubic_to(x-4.,y+1.,x-8.,y-8.,x,y-8.);
+            p.cubic_to(x+8.,y-8.,x+4.,y+1.,x+8.,y+5.);p.close();
+            ui.mark(p,ink,0.);ui.line(x-1.,y+7.5,x+1.,y+7.5,2.4,ink);
+        }
+        ID_MIXER=>for (a,b) in [(-7.,2.),(0.,-4.),(7.,3.)] {
+            ui.line(x+a,y-8.,x+a,y+8.,1.6,ink);ui.circle(x+a,y+b,2.7,ink);
+        },
+        ID_SAVER_DOT=>{
+            p.move_to(x-6.,y+5.);p.quad_to(x-9.,y-5.,x+9.,y-9.);
+            p.quad_to(x+9.,y+10.,x-4.,y+6.);p.line_to(x+4.,y-4.);
+            p.close();ui.mark(p,ink,0.);ui.line(x-9.,y+9.,x-4.,y+3.,1.8,ink);
+        }
+        _=>ui.glyph(x,y,fallback,18.,ink),
+    }
 }
 
 /// Round icon button (toggles) and title/subtitle beside it (opens more).
 #[allow(clippy::too_many_arguments)]
 fn toggle(ui: &mut Ui, x: f32, y: f32, w: f32, g: char, title: &str, sub: &str, on: bool, dot_id: u32, text_id: u32) {
-    let row_h = 32.0;
-    let cy = y + row_h / 2.0;
-    ui.hit(text_id, x, y, w, row_h);
-    ui.hit(dot_id, x, cy - 14.0, 28.0, 28.0);
-    ui.circle(x + 14.0, cy, 14.0, if on { ACCENT4 } else { OFF });
-    ui.glyph(x + 14.0, cy, g, 13.0, white(0xFF));
-    let tx = x + 28.0 + 9.0;
-    let (h1, h2) = (ui.line_h(12.5, 600), ui.line_h(11.0, 400));
-    let ty = cy - (h1 + h2) / 2.0;
-    ui.text(tx, ty, title, 12.5, 600, white(0xF2), w - (tx - x));
-    ui.text(tx, ty + h1, sub, 11.0, 400, white(0x99), w - (tx - x));
+    let cy=y+28.5;
+    ui.hit(text_id,x,y,w,57.);
+    ui.hit(dot_id,x+4.,y+6.,44.,45.);
+    ui.inset(x,y,w,57.,false,false);
+    let cx=x+26.;
+    let active=match dot_id {ID_DARK=>(125,91,235,255),ID_POWER_DOT=>(48,177,105,255),_=>ACCENT4};
+    ui.circle(cx,cy,18.,if on {active}else{(14,26,47,90)});
+    // The icon is part of the card. Only the outer glass carries a rim.
+    symbol(ui,dot_id,cx,cy,g);
+    if text_id!=dot_id {chevron(ui,x+w-12.,cy);}
+    ui.heading(x+51.,cy-9.,title,13.5,Some(w-70.));
+    ui.smooth_label_mid(x+51.,cy+10.,sub,12.,white(204),Some(w-70.));
 }
 
-/// macOS slider: thick rounded track, white fill that never shrinks below a circle, icon inside on the left.
-fn slider(ui: &mut Ui, id: u32, x: f32, y: f32, w: f32, v: f32, g: char) {
-    let h = 26.0;
-    ui.hit(id, x, y, w, h);
-    ui.fill(x, y, w, h, 13.0, OFF);
-    let fw = h + (w - h) * v.clamp(0.0, 1.0);
-    ui.fill(x, y, fw, h, 13.0, white(0xFF));
-    ui.glyph(x + 8.0 + 6.0, y + h / 2.0, g, 12.0, (0x55, 0x55, 0x5A, 0xFF));
+/// Keep the whole 26 DIP row interactive, including the glyph and the track ends.
+fn slider(ui: &mut Ui, id: u32, x: f32, y: f32, w: f32, v: f32, g: char, lift:f32) {
+    ui.hit(id,x,y-3.,w,32.);
+    let v=v.clamp(0.,1.);
+    let sun=g=='\u{E706}';
+    let cy=y+13.;
+    let left=x+TRACK_INSET;
+    let span=w-TRACK_INSET;
+    let cx=left+THUMB+(span-2.*THUMB)*v;
+    let r=THUMB+2.8*lift;
+    let track=(left+THUMB-r,cy-r,span+2.*(r-THUMB),2.*r);
+    let (tx,ty,tw,th)=track;
+    let width=cx+r-tx;
+    let (a,b,c)=if sun {(255,193,69)} else {(90,186,255)};
+    let energy=lift.max(0.);
+    ui.fill(tx,ty,tw,th,r,(3,8,20,119));
+    ui.outline(tx,ty,tw,th,r,0.9,white(52));
+    ui.fill(tx,ty,width,th,r,(247,249,255,243));
+    ui.light((tx,ty,width,th),r,(cx,cy),94.,(a,b,c,(19.+energy*100.) as u8),0);
+    if energy>0. {
+        ui.light(track,r,(cx,cy),58.,(a,b,c,(energy*76.) as u8),205);
+        // A convex highlight stays centred at the actual input point even at 0 and 100%.
+        let lens=r-1.6;
+        ui.circle(cx,cy,lens,white((90.*energy) as u8));
+        ui.outline(cx-lens,cy-lens,2.*lens,2.*lens,lens,1.2,white((235.*energy) as u8));
+        ui.light((cx-lens,cy-lens,2.*lens,2.*lens),lens,(cx-3.,cy-lens),lens*1.5,
+            white((187.*energy) as u8),0);
+    }
+    let x=left+THUMB;
+    let ink=(38,49,67,255);
+    if sun {
+        let core=2.45+1.5*v+0.45*lift;
+        ui.circle(x,cy,core,ink);
+        for i in 0..8 {
+            let (dy,dx)=(i as f32*std::f32::consts::FRAC_PI_4+v*0.68).sin_cos();
+            let start=core+1.7;
+            let end=start+1.05+1.65*v+lift;
+            ui.line(x+start*dx,cy+start*dy,x+end*dx,cy+end*dy,1.35,ink);
+        }
+    } else {
+        let k=1.+0.12*lift;
+        let mut p=tiny_skia::PathBuilder::new();
+        p.move_to(x-7.*k,cy-2.5*k);p.line_to(x-4.*k,cy-2.5*k);p.line_to(x,cy-6.*k);
+        p.line_to(x,cy+6.*k);p.line_to(x-4.*k,cy+2.5*k);p.line_to(x-7.*k,cy+2.5*k);p.close();
+        ui.mark(p,ink,0.);
+        if v<=0.001 {
+            ui.line(x+3.,cy-2.,x+7.,cy+2.,1.4,ink);ui.line(x+3.,cy+2.,x+7.,cy-2.,1.4,ink);
+        }else{
+            for i in 0..3 {
+                let strength=(3.*v-i as f32).clamp(0.,1.);
+                if i>0 && strength==0. {break}
+                let r=(1.7+i as f32*2.1+0.65*strength)*k;
+                let mut p=tiny_skia::PathBuilder::new();
+                p.move_to(x+1.+r*0.79,cy-r);
+                p.quad_to(x+1.+r*1.48,cy,x+1.+r*0.79,cy+r);
+                ui.mark(p,(38,49,67,if i==0 {255}else{(strength*255.) as u8}),1.36);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_and_escape_do_not_leak_between_controls() {
+        let mut cc=ControlCenter::new();
+        cc.page=Page::Display;
+        cc.st.lock().unwrap().volume=Some(0.5);
+        cc.hover(Some(ID_VOL));
+        cc.wheel(60);
+        assert_eq!(cc.wheel_delta,60);
+        cc.hover(Some(ID_BRIGHT));
+        assert_eq!(cc.wheel_delta,0);
+        cc.set_slider(ID_BRIGHT,0.2);
+        assert!(cc.drag.is_none());
+        assert!(matches!(cc.escape(),Cmd::None));
+        assert!(cc.hovered.is_none());
+        assert!(matches!(cc.escape(),Cmd::Close));
+    }
+
+    #[test]
+    #[ignore = "render control center to local preview"]
+    fn tahoe_controls_live() {
+        crate::i18n::set("zh-CN");
+        let mut cc=ControlCenter::new();
+        {
+            let mut st=cc.st.lock().unwrap();
+            st.wifi_on=Some(true);
+            st.wifi_sub="Tahoe_5G".into();
+            st.bt=Some(true);
+            st.saver_tile=Some(false);
+            st.brightness=Some(0.7);
+            st.volume=Some(0.42);
+            st.media=Some(Media{title:"夜曲".into(),artist:"周杰伦".into(),playing:false,art:None});
+        }
+        for scale in [1.,1.25,1.5,2.] {
+            let (pm,spots)=crate::flyout::control_preview(&mut cc,scale);
+            for id in [ID_BRIGHT,ID_VOL,ID_MIXER,ID_OVERVIEW,ID_NOTIFICATIONS,ID_PLAY,ID_POWER_DOT,ID_WIFI_DOT,ID_BT_DOT,ID_SAVER_DOT] {
+                let hit=spots.iter().find(|s|s.id==id).unwrap();
+                assert!(hit.x>=0. && hit.x+hit.w<=PANEL_W-2.*(PAD+crate::flyout::MARGIN)+0.1);
+                assert_eq!(spots.iter().rev().find(|s| (hit.x+hit.w/2.-s.x).abs()<=s.w && hit.x+hit.w/2.>=s.x &&
+                    hit.y+hit.h/2.>=s.y && hit.y+hit.h/2.<s.y+s.h).unwrap().id,id);
+            }
+            if scale==1.5 {
+                assert!(crate::gfx::save_png("target/cc-tahoe.png",pm.width(),pm.height(),pm.data()));
+                for (id,file) in [(ID_BT_DOT,"hover"),(ID_DARK,"moon"),(ID_DISPLAY_TEXT,"display"),(ID_BRIGHT,"sun"),(ID_VOL,"volume")] {
+                    let s=spots.iter().find(|s|s.id==id).unwrap();
+                    let down=ControlCenter::is_slider(id).then_some(id);
+                    let x=if id==ID_DARK {s.x+26.}else if down.is_none(){s.x+s.w/2.}else{s.x+THUMB+(s.w-2.*THUMB)*if id==ID_VOL{0.42}else{0.7}};
+                    cc.lift=down.map(|key|(key,std::time::Instant::now(),1.,true));
+                    let (lit,hits)=crate::flyout::pointer_preview(&mut cc,scale,Some((x,s.y+s.h/2.)),down);
+                    assert_eq!(hits.len(),spots.len());
+                    assert_ne!(pm.data(),lit.data());
+                    assert!(crate::gfx::save_png(&format!("target/cc-{file}.png"),lit.width(),lit.height(),lit.data()));
+                }
+                cc.lift=None;
+            }
+        }
+    }
+
+    #[test]
+    fn slider_thumb_and_pointer_agree() {
+        let cc = ControlCenter::new();
+        for v in [0.,0.02,0.25,0.5,0.9,1.] {
+            let fx=(TRACK_INSET+THUMB+(SLIDER_W-TRACK_INSET-2.*THUMB)*v)/SLIDER_W;
+            assert!((cc.slider_value(ID_VOL,fx,SLIDER_W)-v).abs()<0.0001);
+        }
+    }
 
     /// Render every page with this machine's real devices to target/cc_<page>.png
     /// (cargo test --release cc_snapshot -- --ignored --nocapture).

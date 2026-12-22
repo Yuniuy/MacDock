@@ -4,7 +4,7 @@
 //! The list and the icons are read on a worker thread and kept for the next open, so only the very first
 //! open waits; each open refreshes the list in the background for apps installed since.
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tiny_skia::Pixmap;
@@ -28,9 +28,51 @@ pub(crate) struct App {
     pub(crate) icon: Option<Arc<Pixmap>>,
 }
 
+// A small offline dictionary for common localized names, without a background indexer.
+fn alias_match(name: &str, query: &str) -> bool {
+    if query.len() < 2 { return false; }
+    const GROUPS: &[&[&str]] = &[
+        &["微信","wechat","weixin","wx"], &["企业微信","wecom","qywx"],
+        &["飞书","feishu","lark","fs"], &["钉钉","dingding","dingtalk"],
+        &["浏览器","browser"], &["谷歌浏览器","chrome","guge"], &["火狐","firefox"],
+        &["微软浏览器","edge"], &["记事本","notepad","jishiben","jsb"],
+        &["计算器","calculator","jisuanqi","jsq"], &["截图工具","snipping tool","jietu","jtgj"],
+        &["文件资源管理器","file explorer","zyglq"], &["任务管理器","task manager","rwglq"],
+        &["终端","terminal","zhongduan"], &["设置","settings","shezhi"],
+        &["网易云音乐","netease cloud music","wyy"], &["哔哩哔哩","bilibili","b站"],
+        &["visual studio code","vscode"], &["chatgpt","openai","gpt"],
+        &["百度网盘","baidunetdisk","bdwp"], &["剪映","jianying","capcut"],
+        &["画图","paint","huatu"], &["照片","photos","zhaopian"],
+    ];
+    GROUPS.iter().any(|g| g.iter().any(|a| a.starts_with(query))
+        && g.iter().any(|a| name == *a || name.strip_prefix("microsoft ") == Some(*a)
+            || name.strip_prefix("google ") == Some(*a)))
+}
+
+fn swapped_prefix(name: &str, q: &str) -> bool {
+    if !q.is_ascii() || q.len() < 4 { return false; }
+    let Some(n) = name.as_bytes().get(..q.len()) else { return false };
+    let q = q.as_bytes();
+    let Some(i) = n.iter().zip(q).position(|(a,b)| a != b) else { return false };
+    i + 1 < q.len() && n[i] == q[i+1] && n[i+1] == q[i] && n[i+2..] == q[i+2..]
+}
+
+#[test]
+fn localized_queries_and_typos() {
+    assert!(alias_match("微信", "wx") && alias_match("google chrome", "谷歌"));
+    assert!(!alias_match("企业微信", "wx"));
+    assert!(swapped_prefix("chatgpt", "chagtpt"));
+    assert!(!swapped_prefix("微信", "abcd"));
+}
+
 impl App {
     pub(crate) fn search_rank(&self, query: &str) -> Option<u8> {
-        let original = rank(&self.name.to_lowercase(), query);
+        let original = rank(&self.name, query).or_else(|| {
+            let name = self.name.to_lowercase();
+            if alias_match(&name, query) { Some(2) }
+            else if swapped_prefix(&name, query) { Some(4) }
+            else { None }
+        });
         if self.spec == "macdock:settings" {
             original.into_iter().chain(rank(&self.display_name().to_lowercase(), query)).min()
         } else {
@@ -39,12 +81,51 @@ impl App {
     }
 
     pub(crate) fn display_name(&self) -> &str {
-        if self.spec == "macdock:settings" { t("MacDock Settings") } else { &self.name }
+        if self.spec == "macdock:settings" { t("Dock Settings") } else { &self.name }
     }
 }
 
 pub(crate) static CATALOG: Mutex<Vec<App>> = Mutex::new(Vec::new());
-static LOADING: AtomicBool = AtomicBool::new(false);
+// One worker shared by all three app surfaces. Requests are made only for
+// visible cells. Closing a panel cancels the queue, including on a fast reopen.
+struct Requests {
+    active:bool,
+    running:bool,
+    todo:std::collections::VecDeque<String>,
+    seen:std::collections::HashSet<String>,
+}
+static REQUESTS:std::sync::LazyLock<Mutex<Requests>>=std::sync::LazyLock::new(||Mutex::new(Requests{
+    active:false,running:false,todo:Default::default(),seen:Default::default()
+}));
+static WAKE:std::sync::Condvar=std::sync::Condvar::new();
+
+pub(crate) fn want_icon(spec:&str){
+    let mut q=REQUESTS.lock().unwrap();
+    if !q.active || q.seen.contains(spec) {return;}
+    if q.todo.len()>=128 {
+        if let Some(old)=q.todo.pop_front(){q.seen.remove(&old);}
+    }
+    q.seen.insert(spec.to_owned());
+    q.todo.push_back(spec.to_owned());
+    WAKE.notify_one();
+}
+
+pub(crate) fn close_catalog(){
+    NOTIFY.store(0,Ordering::Relaxed);
+    let mut q=REQUESTS.lock().unwrap();
+    q.active=false;
+    q.todo.clear();
+    q.seen.clear();
+    WAKE.notify_one();
+}
+
+pub(crate) fn trim_icons(){
+    if NOTIFY.load(Ordering::Relaxed)!=0 {return;}
+    if let Ok(mut cat)=CATALOG.try_lock(){
+        // Retain one row for a fast reopen, never a full installed-app atlas.
+        for a in cat.iter_mut().skip(12){a.icon=None;}
+    }
+}
 /// the open panel's window, which the worker tells about new data (0 = none)
 pub(crate) static NOTIFY: AtomicIsize = AtomicIsize::new(0);
 
@@ -127,8 +208,7 @@ pub(crate) const BLINK_MS: u128 = 530;
 pub(crate) const RESULTS_IN_MS: f32 = 200.0;
 
 pub(crate) fn ease_out(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(3)
+    crate::gfx::reveal(t)
 }
 
 pub(crate) fn notify() {
@@ -145,7 +225,9 @@ fn junk(name: &str, id: &str) -> bool {
     let n = name.to_lowercase();
     let id = id.to_lowercase();
     const WORDS: [&str; 9] = ["uninstall", "readme", "read me", "release notes", "documentation", "help file", "website", "license", "changelog"];
-    WORDS.iter().any(|w| n.contains(w)) || id.starts_with("http:") || id.starts_with("https:") || id.ends_with(".url") || id.ends_with(".txt") || id.ends_with(".pdf") || id.ends_with(".chm") || id.ends_with(".html")
+    n.starts_with("卸载") || n.starts_with("反安装") || n.starts_with("install additional tools")
+        || ["用户手册", "使用说明书", "发行说明", "user manual", "module docs", " manuals ", "support center", "faqs ("].iter().any(|k| n.contains(k))
+        || WORDS.iter().any(|w| n.contains(w)) || id.starts_with("http:") || id.starts_with("https:") || id.ends_with(".url") || id.ends_with(".txt") || id.ends_with(".pdf") || id.ends_with(".chm") || id.ends_with(".html")
 }
 
 unsafe fn shell_name(it: &IShellItem, kind: windows::Win32::UI::Shell::SIGDN) -> Option<String> {
@@ -157,7 +239,7 @@ unsafe fn shell_name(it: &IShellItem, kind: windows::Win32::UI::Shell::SIGDN) ->
 
 fn enumerate() -> Vec<(String, String)> {
     let mut out = Vec::new();
-    out.push(("MacDock Settings".to_string(), "macdock:settings".to_string()));
+    out.push(("Dock Settings".to_string(), "macdock:settings".to_string()));
     unsafe {
         let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(w!("shell:AppsFolder"), None) else { return out };
         let Ok(en) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else { return out };
@@ -175,6 +257,10 @@ fn enumerate() -> Vec<(String, String)> {
         }
     }
     out.sort_by_key(|a| a.0.to_lowercase());
+    // Start may append "(1)" to a duplicate shortcut. Keep numbered
+    // applications unless the unnumbered title is actually present.
+    let titles: std::collections::HashSet<_> = out.iter().map(|a| a.0.to_lowercase()).collect();
+    out.retain(|(name, _)| !name.strip_suffix("(1)").is_some_and(|s| titles.contains(&s.trim().to_lowercase())));
     out.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
     out
 }
@@ -189,19 +275,20 @@ pub(crate) fn load_now() {
         } else {
             crate::shell::icon(&spec, ICON_PX)
         };
-        App { icon: pm.map(Arc::new), name, spec }
+        App { icon: pm.map(|p| Arc::new(crate::tile::native(p, ICON_PX))), name, spec }
     }).collect();
     *CATALOG.lock().unwrap() = apps;
 }
 
 pub(crate) fn refresh() {
-    if LOADING.swap(true, Ordering::AcqRel) {
-        return;
+    {
+        let mut q=REQUESTS.lock().unwrap();
+        q.active=true;
+        if q.running {return;}
+        q.running=true;
     }
     let ok = std::thread::Builder::new().name("launchpad".into()).spawn(|| {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
+        let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
         let list = enumerate();
         {
             let mut cat = CATALOG.lock().unwrap();
@@ -209,29 +296,29 @@ pub(crate) fn refresh() {
             *cat = list.into_iter().map(|(name, spec)| App { icon: old.get(&spec).cloned().flatten(), name, spec }).collect();
         }
         notify();
-        let todo: Vec<String> = CATALOG.lock().unwrap().iter().filter(|a| a.icon.is_none()).map(|a| a.spec.clone()).collect();
-        for (i, spec) in todo.iter().enumerate() {
-            let pm = if spec == "macdock:settings" {
-                std::env::current_exe().ok().and_then(|e| crate::shell::icon(&e.to_string_lossy(), ICON_PX))
-            } else {
-                crate::shell::icon(spec, ICON_PX)
-            };
-            if let Some(pm) = pm {
-                let pm = Arc::new(pm);
-                if let Some(a) = CATALOG.lock().unwrap().iter_mut().find(|a| &a.spec == spec) {
-                    a.icon = Some(pm);
+        let mut batch=0;
+        loop {
+            let spec={
+                let mut q=REQUESTS.lock().unwrap();
+                while q.active && q.todo.is_empty() {
+                    q=WAKE.wait(q).unwrap();
                 }
+                if !q.active {q.running=false;break;}
+                q.todo.pop_front().unwrap()
+            };
+            let pm=if spec=="macdock:settings" {
+                std::env::current_exe().ok().and_then(|e|crate::shell::icon(&e.to_string_lossy(),ICON_PX))
+            }else{crate::shell::icon(&spec,ICON_PX)};
+            if let Some(pm)=pm {
+                let pm=Arc::new(crate::tile::native(pm, ICON_PX));
+                if let Some(a)=CATALOG.lock().unwrap().iter_mut().find(|a|a.spec==spec){a.icon=Some(pm);}
             }
-            if i % 14 == 13 {
-                notify();
-            }
+            batch+=1;
+            if batch>=10 || REQUESTS.lock().unwrap().todo.is_empty(){notify();batch=0;}
         }
-        notify();
-        LOADING.store(false, Ordering::Release);
+        if initialized {unsafe{windows::Win32::System::Com::CoUninitialize()};}
     });
-    if ok.is_err() {
-        LOADING.store(false, Ordering::Release);
-    }
+    if ok.is_err(){REQUESTS.lock().unwrap().running=false;}
 }
 
 const COLS: usize = 7;
@@ -256,6 +343,7 @@ pub struct Launchpad {
     wheel: i32,
     /// where the pages are, in pages (2.4 = 40% of the way from page 2 to page 3); eases to `page`
     pos: f32,
+    page_velocity: f64,
     /// a touchpad swipe in progress: the pages follow the fingers until they stop
     swipe: Option<Swipe>,
     /// the screen in DIPs
@@ -296,7 +384,7 @@ impl Launchpad {
 
     fn empty(apps: Vec<App>, motion: bool) -> Launchpad {
         Launchpad {
-            apps, query: String::new(), shown: Vec::new(), page: 0, sel: 0, wheel: 0, pos: 0.0, swipe: None,
+            apps, query: String::new(), shown: Vec::new(), page: 0, sel: 0, wheel: 0, pos: 0.0, page_velocity: 0., swipe: None,
             screen: (1536.0, 864.0), last_tick: None, motion, focus: false, focus_t: 0.0,
             blink: std::time::Instant::now(), changed: None,
         }
@@ -326,6 +414,7 @@ impl Launchpad {
         self.page = self.page.min(pages - 1);
         self.sel = self.sel.min(self.shown.len().saturating_sub(1));
         self.pos = self.page as f32;
+        self.page_velocity = 0.;
         self.swipe = None;
     }
 
@@ -364,6 +453,7 @@ impl Launchpad {
             self.last_tick = None;
         } else {
             self.pos = p as f32;
+            self.page_velocity = 0.;
         }
     }
 
@@ -378,7 +468,9 @@ impl Launchpad {
         let step = d / SWIPE_UNITS;
         if !fresh {
             // pages per second, smoothed; the first step has no time before it to measure against
-            sw.vel = sw.vel * 0.6 + step / dt * 0.4;
+            if step * sw.vel < 0.0 { sw.vel = 0.0; }
+            let alpha = 1.0 - (-dt / 0.036).exp();
+            sw.vel += (step / dt - sw.vel) * alpha;
         }
         // one page per swipe, as on macOS: the fingers can pull up to the neighbour and no further
         let lo = (sw.start as f32 - 1.0).max(0.0);
@@ -386,7 +478,8 @@ impl Launchpad {
         sw.raw = (sw.raw + step).clamp(lo - 0.5, hi + 0.5);
         // past the first or last page it gives a little, like a rubber band
         let over = if sw.raw < lo { sw.raw - lo } else if sw.raw > hi { sw.raw - hi } else { 0.0 };
-        self.pos = sw.raw.clamp(lo, hi) + over * 0.3;
+        // Continuous resistance, with unit slope as the fingers cross the edge.
+        self.pos = sw.raw.clamp(lo, hi) + over / (1.0 + 4.8 * over.abs());
         self.last_tick = None;
     }
 
@@ -395,9 +488,11 @@ impl Launchpad {
         let Some(sw) = self.swipe.take() else { return };
         let last = self.pages() as i32 - 1;
         let moved = self.pos - sw.start as f32;
-        let dir = if moved > 0.12 || sw.vel > 1.2 {
+        // A reversal cancels a drag before it can accidentally turn the opposite page.
+        let projected = moved + (sw.vel * 0.075).clamp(-0.18, 0.18);
+        let dir = if projected > 0.12 && moved > 0.025 {
             1
-        } else if moved < -0.12 || sw.vel < -1.2 {
+        } else if projected < -0.12 && moved < -0.025 {
             -1
         } else {
             0
@@ -407,6 +502,11 @@ impl Launchpad {
             self.sel = p * PER_PAGE;
         }
         self.page = p;
+        // Preserve release velocity only toward the destination and bound
+        // it by the critical damping envelope to avoid crossing a page.
+        let distance = p as f32 - self.pos;
+        self.page_velocity = (distance.signum() * (sw.vel * distance.signum())
+            .clamp(0., (distance.abs()*30.).min(7.))) as f64;
     }
 
     fn turn(&mut self, d: i32) {
@@ -437,13 +537,15 @@ impl Launchpad {
         let target = self.page as f32;
         if (self.pos - target).abs() <= 0.0005 {
             self.pos = target;
+            self.page_velocity = 0.;
             self.last_tick = Some(now);
             return;
         }
         let dt = self.last_tick.map_or(0.016, |t| (now - t).as_secs_f32()).min(0.05);
         self.last_tick = Some(now);
-        // ease out: about 300 ms to settle
-        self.pos = target + (self.pos - target) * (-dt * 14.0).exp();
+        let dt = dt as f64;
+        self.pos = crate::gfx::glide(self.pos as f64, target as f64, &mut self.page_velocity,
+            (dt,30.,(-dt*30.).exp())) as f32;
     }
 
     /// The grid on screen: left edge, top, cell size, icon size.
@@ -481,6 +583,7 @@ impl Launchpad {
                 ui.fill(ix - 10.0, iy - 8.0, icon + 20.0, icon + 20.0, 22.0, white(0x33));
             }
             let a = &self.apps[ai];
+            if a.icon.is_none(){want_icon(&a.spec);}
             match &a.icon {
                 Some(img) => ui.image(img, ix, iy, icon, icon),
                 None => ui.fill(ix + icon * 0.08, iy + icon * 0.08, icon * 0.84, icon * 0.84, icon * 0.22, white(0x1F)),
@@ -556,7 +659,7 @@ impl Content for Launchpad {
     }
 
     fn closing(&mut self) {
-        NOTIFY.store(0, Ordering::Relaxed);
+        close_catalog();
     }
 
     fn data(&mut self) {
@@ -775,7 +878,7 @@ mod tests {
     #[test]
     fn settings_button_and_search_open_settings() {
         let mut l = Launchpad::empty(vec![
-            App { name: "MacDock Settings".into(), spec: "macdock:settings".into(), icon: None },
+            App { name: "Dock Settings".into(), spec: "macdock:settings".into(), icon: None },
             App { name: "Calculator".into(), spec: "shell:AppsFolder\\calc".into(), icon: None },
         ], false);
         l.filter();
@@ -814,6 +917,9 @@ mod tests {
     #[test]
     fn junk_is_skipped() {
         assert!(junk("Uninstall Foo", "x"));
+        assert!(junk("卸载微信", "x"));
+        assert!(junk("ST-LINK V2 User Manual", "x"));
+        assert!(!junk("微信", "x"));
         assert!(junk("Foo website", "x"));
         assert!(junk("Foo", "https://foo"));
         assert!(!junk("Visual Studio Code", "Microsoft.VisualStudioCode"));
@@ -849,6 +955,22 @@ mod tests {
         for _ in 0..200 {
             l.tick();
             l.last_tick = l.last_tick.map(|t| t - std::time::Duration::from_millis(16));
+        }
+    }
+
+    #[test]
+    fn rapid_page_reversal_settles_across_refresh_rates() {
+        for hz in [60,120,144,165] {
+            let mut pad=swipe_pad();
+            pad.go(1);
+            let mut now=std::time::Instant::now();
+            for frame in 0..hz {
+                if frame==hz/12 { pad.go(0); }
+                now+=std::time::Duration::from_secs_f64(1./hz as f64);
+                pad.tick_pages(now);
+                assert!((0.0..=1.0).contains(&pad.pos));
+            }
+            assert_eq!((pad.pos,pad.page_velocity),(0.,0.));
         }
     }
 
@@ -906,7 +1028,7 @@ mod tests {
         }
         let apps: Vec<App> = enumerate()
             .into_iter()
-            .map(|(name, spec)| App { icon: crate::shell::icon(&spec, ICON_PX).map(Arc::new), name, spec })
+            .map(|(name, spec)| App { icon: crate::shell::icon(&spec, ICON_PX).map(|p| Arc::new(crate::tile::native(p, ICON_PX))), name, spec })
             .collect();
         assert!(apps.len() > 10, "only {} apps", apps.len());
         let mut l = Launchpad::empty(apps, false);

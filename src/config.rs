@@ -1,4 +1,4 @@
-//! %APPDATA%\MacDock\config.json, shared with the C# build (same keys, same defaults as Config.cs).
+//! Preview settings use %APPDATA%\MacDock-Preview-V2\config.json, separate from the installed app.
 
 use serde_json::{json, Map, Value};
 
@@ -49,6 +49,7 @@ pub struct Config {
     pub seasonal: String,
     /// snow drifting through the menu bar while the Christmas theme is on
     pub snow: bool,
+    pub precipitation: String,
     /// A Downloads folder item before the Trash; click lists the newest files.
     pub downloads_stack: bool,
     /// A Batteries tile before Downloads: the charge of wireless mice, keyboards and headsets (wireless.rs).
@@ -210,14 +211,13 @@ impl Config {
         }
     }
 
-    /// Snow is falling: the theme is on, snow is wanted and motion is not reduced.
+    /// Resolved mode shared by all displays.
     pub fn snowing(&self) -> bool {
-        self.snow && !self.reduce_motion && self.festive()
+        !self.reduce_motion && crate::snow::snowing()
     }
 
-    pub fn genie_secs(&self, restore: bool) -> f64 {
-        let s = if self.reduce_motion { 0.15 } else { self.genie_ms / 1000.0 };
-        if restore { s * 0.5 / 0.56 } else { s }
+    pub fn genie_secs(&self, _restore: bool) -> f64 {
+        if self.reduce_motion { 0.15 } else { self.genie_ms / 1000.0 }
     }
 }
 
@@ -228,7 +228,7 @@ pub fn dir() -> String {
     if cfg!(test) {
         return std::env::temp_dir().join(format!("macdock-test-{}", std::process::id())).to_string_lossy().into_owned();
     }
-    format!("{}\\MacDock", std::env::var("APPDATA").unwrap_or_default())
+    format!("{}\\MacDock-Preview-V2", std::env::var("APPDATA").unwrap_or_default())
 }
 
 pub fn path() -> String {
@@ -316,30 +316,31 @@ impl Default for Config {
             .iter()
             .map(|s| s.to_string())
             .collect(),
-            icon_size: 52.0,
-            magnify: 1.75,
-            dock_gap: 6.0,
+            icon_size: 38.0,
+            magnify: 1.55,
+            dock_gap: 5.0,
             dock_position: "bottom".into(),
             hide_taskbar: true,
             menu_bar: true,
             genie: true,
-            icon_tiles: true,
+            icon_tiles: false,
             auto_hide: false,
             badges: true,
             tray_icons: true,
             menu_bar_solid: false,
-            ai_usage: true,
+            ai_usage: false, // Local agent logs are opt-in.
             claude_limit_5h: None,
             claude_usage_oauth: false,
             icon_overrides: Map::new(),
             recent: Vec::new(),
             show_recents: true,
-            update_check: true,
+            update_check: false,
             window_fan: true,
             win_spotlight: false,
             spotlight_hotkey: true, // as it has always been; Flow Launcher and the like can ask for the key off
             seasonal: "auto".into(),
             snow: true,
+            precipitation: "weather".into(),
             downloads_stack: true,
             dock_batteries: true,
             desktop_widgets: true,
@@ -349,7 +350,7 @@ impl Default for Config {
             alt_backtick: true,
             battery_percent: false,
             secondary_docks: true,
-            genie_ms: 560.0,
+            genie_ms: 500.0,
             magnify_speed: 1.0,
             hide_delay_ms: 350.0,
             hide_speed: 1.0,
@@ -385,8 +386,18 @@ fn write_atomic(s: &str) {
 }
 
 impl Config {
+    fn clean_visuals(v: &mut Value) {
+        if let Some(m) = v.as_object_mut() {
+            for key in ["IconSize","Magnify","DockGap","DockPosition","IconTiles","IconOverrides",
+                "InterfaceFont","LaunchpadStyle","DockTint","DockTintColor","DockTintStrength",
+                "LiveGlass","DockLiquidGlass","Seasonal","GenieDuration","MagnifySpeed",
+                "AutoHideSpeed","AutoHideDelay","BounceUntilOpened","WindowDots","WindowPreview",
+                "MenuBarSolidWhenMaximized"] { m.remove(key); }
+        }
+    }
+
     pub fn load() -> Config {
-        let Some(c) = Self::from_value(std::fs::read_to_string(path()).ok().and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok())) else {
+        let Some(c) = Self::from_value(std::fs::read_to_string(path()).ok().and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok()).map(|mut v| { Self::clean_visuals(&mut v); v })) else {
             let mut c = Config::default();
             c.extra.insert("AppsInDock".into(), Value::Bool(true));
             c.save();
@@ -414,7 +425,7 @@ impl Config {
         b("AiUsage", &mut c.ai_usage);
         b("ClaudeUsageOAuth", &mut c.claude_usage_oauth);
         b("ShowRecents", &mut c.show_recents);
-        b("UpdateCheck", &mut c.update_check);
+        c.update_check = false; // Local builds never call the upstream updater.
         b("WindowFan", &mut c.window_fan);
         b("WinKeySpotlight", &mut c.win_spotlight);
         b("SpotlightHotkey", &mut c.spotlight_hotkey);
@@ -438,6 +449,9 @@ impl Config {
         b("WindowDots", &mut c.window_dots);
         b("ClickCycles", &mut c.click_cycles);
         b("MenuBarFullscreen", &mut c.menu_bar_fullscreen);
+        c.precipitation = v.remove("Precipitation").and_then(|v| v.as_str().map(String::from))
+            .filter(|s| matches!(s.as_str(), "weather" | "rain" | "snow" | "off"))
+            .unwrap_or_else(|| if c.snow { "weather".into() } else { "off".into() });
         if let Some(s) = v.remove("Seasonal").and_then(|x| x.as_str().map(String::from)) {
             if ["auto", "on", "off"].contains(&s.as_str()) {
                 c.seasonal = s;
@@ -548,6 +562,7 @@ impl Config {
             "SpotlightHotkey": self.spotlight_hotkey,
             "Seasonal": self.seasonal,
             "Snow": self.snow,
+            "Precipitation": self.precipitation,
             "DownloadsStack": self.downloads_stack,
             "DockBatteries": self.dock_batteries,
             "BatteryPercent": self.battery_percent,
@@ -601,6 +616,7 @@ impl Config {
             }
         }
         let _ = std::fs::create_dir_all(dir());
+        Self::clean_visuals(&mut val);
         if let Ok(s) = serde_json::to_string_pretty(&val) {
             write_atomic(&s);
         }
@@ -638,6 +654,27 @@ pub fn save_key(key: &str, value: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ai_usage_is_opt_in_and_preserves_the_users_choice() {
+        let fresh = Config::default();
+        assert!(!fresh.ai_usage && !fresh.claude_usage_oauth);
+        assert_eq!(fresh.to_value()["AiUsage"], Value::Bool(false));
+        for settings in [
+            json!({"AppsInDock": true}),
+            json!({"AppsInDock": true, "AiUsage": null}),
+            json!({"AppsInDock": true, "AiUsage": "true"}),
+        ] {
+            assert!(!Config::from_value(Some(settings)).unwrap().ai_usage);
+        }
+        for on in [false, true] {
+            let cfg = Config::from_value(Some(json!({"AppsInDock": true, "AiUsage": on}))).unwrap();
+            assert_eq!(cfg.ai_usage, on);
+            let reloaded = Config::from_value(Some(cfg.to_value())).unwrap();
+            assert_eq!(reloaded.ai_usage, on);
+            assert!(!reloaded.claude_usage_oauth);
+        }
+    }
 
     #[test]
     fn spotlight_hotkey_and_alt_backtick_round_trip() {
@@ -785,4 +822,15 @@ mod tests {
         let both = Config::from_value(Some(json!({ "DockLiquidGlass": false, "LiveGlass": true, "AppsInDock": true }))).unwrap();
         assert!(both.live_glass);
     }
+}
+
+#[test]
+fn clean_preset_preserves_features() {
+    let mut v = json!({"IconSize":90,"IconTiles":true,"Magnify":2,"DockGap":25,
+        "IconOverrides":{"test":"icon.png"},"Precipitation":"rain","AutoHide":true,"AppsInDock":true});
+    Config::clean_visuals(&mut v);
+    let c = Config::from_value(Some(v)).unwrap();
+    assert_eq!((c.icon_size,c.magnify,c.dock_gap),(38.,1.55,5.));
+    assert!(c.auto_hide && !c.icon_tiles && c.icon_overrides.is_empty());
+    assert_eq!(c.precipitation,"rain");
 }

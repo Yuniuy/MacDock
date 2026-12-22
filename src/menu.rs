@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::gfx::{self, Font, Surface};
 
 pub enum Entry {
-    Item { text: String, gesture: String, enabled: bool, checked: bool },
+    Item { text: String, gesture: String, enabled: bool, checked: bool, symbol: Option<&'static str>, danger: bool },
     Sep,
 }
 
@@ -28,7 +28,15 @@ impl Entry {
     /// A filename or window title supplied by the user or another application.
     pub fn named(text: impl Into<String>) -> Entry {
         let text = text.into();
-        Entry::Item { text, gesture: String::new(), enabled: true, checked: false }
+        Entry::Item { text, gesture: String::new(), enabled: true, checked: false, symbol: None, danger: false }
+    }
+    pub fn symbol(mut self, glyph:&'static str)->Self {
+        if let Self::Item{symbol,..}=&mut self {*symbol=Some(glyph);}
+        self
+    }
+    pub fn delete_button(mut self)->Self {
+        if let Self::Item{danger,..}=&mut self {*danger=true;}
+        self.symbol("\u{E74D}")
     }
     pub fn gesture(mut self, g: &str) -> Entry {
         if let Entry::Item { gesture, .. } = &mut self {
@@ -65,13 +73,15 @@ pub enum Anchor {
 }
 
 const MARGIN: f64 = 14.0; // room for the shadow around the panel
-const PAD: f64 = 5.0;
+const PAD: f64 = 7.0;
+const MENU_RADIUS:f32=20.;
 const ITEM_H: f64 = 28.0;
-const SEP_H: f64 = 11.0;
-const MIN_W: f64 = 200.0;
+const SEP_H: f64 = 9.0;
+const MIN_W: f64 = 222.0;
 
 struct State {
     hover: Option<usize>,
+    pointer:Option<(i32,i32)>,
     result: Option<Option<usize>>, // Some(_) once the menu is done
     rows: Vec<(f64, f64, bool)>,    // (top, height, selectable) per entry, DIPs inside the panel's content
     dpi: f64,
@@ -101,7 +111,10 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     let content_w = |st: &State| rc.right as f64 / st.dpi - 2.0 * (MARGIN + PAD);
     match msg {
         WM_MOUSEMOVE => {
-            with(|st| st.hover = row_at(st, x, y, content_w(st)));
+            with(|st| {
+                st.hover = row_at(st, x, y, content_w(st));
+                st.pointer=st.hover.map(|_|(x/4*4,y/4*4));
+            });
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN if !inside => {
             with(|st| st.result = Some(None));
@@ -175,50 +188,29 @@ fn register() {
 pub enum MenuResult {
     Chosen(usize),
     BarClick(i32),
+    Step(bool),
     Dismissed,
 }
 
 pub fn popup(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64) -> Option<usize> {
-    match track(owner, entries, at, dpi, false) {
+    match track(owner, entries, at, dpi, None) {
         MenuResult::Chosen(i) => Some(i),
         _ => None,
     }
 }
 
-pub fn bar_popup(owner: HWND, entries: &[Entry], left: i32, top: i32, dpi: f64) -> MenuResult {
-    track(owner, entries, Anchor::Below(left, top), dpi, true)
+pub fn bar_popup(owner: HWND, entries: &[Entry], left: i32, top: i32, dpi: f64, neighbour: &dyn Fn(i32)->bool) -> MenuResult {
+    track(owner, entries, Anchor::Below(left, top), dpi, Some(neighbour))
 }
 
-fn track(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64, from_bar: bool) -> MenuResult {
+fn track(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64, neighbour: Option<&dyn Fn(i32)->bool>) -> MenuResult {
+    crate::flyout::finish_exit(None);
+    let from_bar=neighbour.is_some();
     if entries.is_empty() {
         return MenuResult::Dismissed;
     }
     register();
-    let font = Font { face: gfx::ui_face(), px: (14.0 * dpi).round() as i32, weight: 400 };
-    // texts first: their widths size the panel
-    let mut texts: Vec<Option<(Pixmap, Option<Pixmap>)>> = Vec::new();
-    let mut rows = Vec::new();
-    let (mut y, mut text_w, mut gest_w) = (0.0, 0.0f64, 0.0f64);
-    for e in entries {
-        match e {
-            Entry::Item { text, gesture, enabled, .. } => {
-                let t = gfx::smooth_text(text, font);
-                let g = if gesture.is_empty() { None } else { gfx::smooth_text(gesture, font) };
-                text_w = text_w.max(t.as_ref().map(|p| p.width() as f64 / dpi).unwrap_or(0.0));
-                gest_w = gest_w.max(g.as_ref().map(|p| p.width() as f64 / dpi + 28.0).unwrap_or(0.0));
-                texts.push(t.map(|t| (t, g)));
-                rows.push((y, ITEM_H, *enabled));
-                y += ITEM_H;
-            }
-            Entry::Sep => {
-                texts.push(None);
-                rows.push((y, SEP_H, false));
-                y += SEP_H;
-            }
-        }
-    }
-    let content_w = (6.0 + 18.0 + text_w + gest_w + 12.0).max(MIN_W).ceil();
-    let (pw, ph) = (content_w + 2.0 * (PAD + MARGIN), y + 2.0 * (PAD + MARGIN));
+    let (texts,rows,content_w,pw,ph)=layout(entries,dpi,from_bar);
     let (wpx, hpx) = ((pw * dpi).ceil() as i32, (ph * dpi).ceil() as i32);
 
     // place it, kept on the monitor's work area
@@ -232,8 +224,12 @@ fn track(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64, from_bar: bool) -
             (left, y - hpx / 2)
         }
     };
+    let point = match at {
+        Anchor::Point(x, y) | Anchor::Above(x, y) | Anchor::Below(x, y) | Anchor::Beside { x, y, .. } => POINT { x, y },
+    };
     unsafe {
-        let mon = MonitorFromPoint(POINT { x: x + m, y: yy + m }, MONITOR_DEFAULTTONEAREST);
+        // The provisional top left can be on a neighbouring monitor.
+        let mon = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         if GetMonitorInfoW(mon, &mut mi).as_bool() {
             let r = mi.rcMonitor;
@@ -247,7 +243,7 @@ fn track(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64, from_bar: bool) -
         }
     }
 
-    STATE.with(|s| *s.borrow_mut() = Some(State { hover: None, result: None, rows, dpi }));
+    STATE.with(|s| *s.borrow_mut() = Some(State { hover: None, pointer:None,result: None, rows, dpi }));
     let mut surface = Surface::new(wpx as u32, hpx as u32);
     let hwnd = unsafe {
         CreateWindowExW(
@@ -260,21 +256,63 @@ fn track(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64, from_bar: bool) -
         return MenuResult::Dismissed;
     };
     let mut drawn_hover = None;
+        let mut drawn_pointer=None;
     let mut result = MenuResult::Dismissed;
     unsafe {
-        let draw = |surface: &mut Option<Surface>, hover: Option<usize>| {
+        let mut seed = surface.as_ref().and_then(|sf| gfx::capture_screen(x, yy, sf.w, sf.h));
+        let mut background = surface.as_mut().map(|sf| {
+            let under = if crate::backdrop::PANEL_LIVE.load(std::sync::atomic::Ordering::Relaxed) {seed.clone()} else {seed.take()};
+            paint_panel(sf, dpi, under);
+            sf.bytes().to_vec()
+        });
+        let check = gfx::smooth_text("✓", Font { face: gfx::ui_face(), px: (12.0 * dpi).round() as i32, weight: 400 });
+        let draw = |surface: &mut Option<Surface>, hover: Option<usize>, background:&Option<Vec<u8>>| {
             if let Some(sf) = surface.as_mut() {
-                paint(sf, entries, &texts, hover, content_w, dpi);
-                sf.present(hwnd, x, yy);
+                if let Some(bg) = &background { sf.bytes().copy_from_slice(bg); }
+                paint(sf, entries, &texts, hover, content_w, dpi, check.as_ref());
+
             }
         };
-        draw(&mut surface, None);
+        draw(&mut surface, None, &background);
+        // Keep hit targets fixed. Only scale the cached pixels until the first input.
+        let mut opening = if crate::flyout::motion() && wpx as i64*hpx as i64 <= 1_400_000 {
+            surface.as_mut().and_then(|sf| Pixmap::from_vec(if from_bar {background.clone()?} else {sf.bytes().to_vec()},
+                tiny_skia::IntSize::from_wh(wpx as u32,hpx as u32)?))
+        } else { None };
+        let began = std::time::Instant::now();
+        let show = |sf: &mut Surface, image: Option<&Pixmap>, t: f32| {
+            if let Some(img) = image.filter(|_| t<1.) {
+                let remain = 1. - crate::gfx::reveal(t);
+                let scale = 1.-remain*if from_bar {0.018} else {0.036};
+                // Hold the actual trigger steady even after monitor clamping,
+                // upward flips and side-Dock placement.
+                let dx = (point.x-x).clamp(0,wpx) as f32*(1.-scale);
+                let dy = (point.y-yy).clamp(0,hpx) as f32*(1.-scale);
+                sf.bytes().fill(0);
+                sf.pixmap().draw_pixmap(0,0,img.as_ref(),&PixmapPaint { quality:tiny_skia::FilterQuality::Bilinear, ..Default::default() },
+                    Transform::from_row(scale,0.,0.,scale,dx,dy),None);
+                if from_bar {paint(sf,entries,&texts,None,content_w,dpi,check.as_ref());}
+                sf.present_alpha(hwnd,x,yy,(255.-remain*115.) as u8);
+            } else {
+                if let Some(img) = image {
+                    sf.bytes().copy_from_slice(img.data());
+                    if from_bar {paint(sf,entries,&texts,None,content_w,dpi,check.as_ref());}
+                }
+                sf.present(hwnd,x,yy);
+            }
+        };
+        if opening.is_some() && SetTimer(hwnd,1,15,None)==0 { opening=None; }
+        if let Some(sf)=surface.as_mut() { show(sf,opening.as_ref(),0.); }
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let previous = GetForegroundWindow();
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(hwnd);
         SetCapture(hwnd);
         let mut pressed_bar = false;
+        let mut last_pointer = POINT::default();
+        let _ = GetCursorPos(&mut last_pointer);
+        let mut feed = crate::backdrop::PanelFeed::default();
+        crate::backdrop::PanelFeed::arm(hwnd);
         let mut msg = MSG::default();
         loop {
             if let Some(r) = with(|st| st.result).flatten() {
@@ -288,6 +326,17 @@ fn track(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64, from_bar: bool) -
             if !GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
                 PostQuitMessage(msg.wParam.0 as i32);
                 break;
+            }
+            // A synthetic move after a keyboard switch must not switch back.
+            if from_bar && msg.hwnd==hwnd && msg.message==WM_MOUSEMOVE && msg.pt!=last_pointer {
+                last_pointer=msg.pt;
+                let mut bar = windows::Win32::Foundation::RECT::default();
+                if !pressed_bar && msg.wParam.0 & 1 == 0 && GetWindowRect(owner,&mut bar).is_ok()
+                    && msg.pt.y>=bar.top && msg.pt.y<bar.bottom
+                    && neighbour.is_some_and(|accept|accept(msg.pt.x-bar.left)) {
+                    result=MenuResult::BarClick(msg.pt.x-bar.left);
+                    break;
+                }
             }
             // The popup owns capture, including over its shadow and neighbouring bar titles.
             if from_bar && msg.hwnd == hwnd && matches!(msg.message, WM_LBUTTONDOWN | WM_LBUTTONUP) {
@@ -305,14 +354,50 @@ fn track(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64, from_bar: bool) -
             }
             // keys go to the menu even if the owner still has focus
             if msg.message == WM_KEYDOWN {
+                use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT, VK_HOME, VK_END};
+                let k = msg.wParam.0 as u16;
+                let enabled = |e: &Entry| matches!(e, Entry::Item { enabled: true, .. });
+                if k == VK_HOME.0 || k == VK_END.0 {
+                    with(|s| s.hover = if k == VK_HOME.0 { entries.iter().position(enabled) } else { entries.iter().rposition(enabled) });
+                    msg.message = WM_NULL;
+                }
+                if k == VK_RIGHT.0 || k == VK_LEFT.0 {
+                    let row = if k == VK_LEFT.0 { Some(0) } else { with(|s| s.hover).flatten() };
+                    if let Some(i) = row {
+                        let arrow = if k == VK_LEFT.0 { "‹" } else { "›" };
+                        if matches!(entries.get(i), Some(Entry::Item { gesture, enabled: true, .. }) if gesture == arrow) {
+                            result = MenuResult::Chosen(i);
+                            break;
+                        }
+                    }
+                    if from_bar { result = MenuResult::Step(k == VK_RIGHT.0); break; }
+                }
                 msg.hwnd = hwnd;
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
             let hover = with(|st| st.hover).flatten();
-            if hover != drawn_hover {
+            let mut refreshed = false;
+            if msg.hwnd==hwnd && msg.message==WM_TIMER && msg.wParam.0==crate::backdrop::PANEL_TIMER {
+                if let Some(sf)=surface.as_mut() {
+                    if let Some(pm)=feed.frame(hwnd,(x,yy),sf.w,sf.h,seed.as_ref()) {
+                        paint_panel(sf,dpi,Some(pm));
+                        if let Some(bg)=background.as_mut(){bg.copy_from_slice(sf.bytes());}
+                        refreshed=true;
+                    }
+                }
+            }
+            let point_light=if from_bar {with(|st|st.pointer).flatten()}else{None};
+            if refreshed || hover != drawn_hover || point_light!=drawn_pointer {
+                drawn_pointer=point_light;
                 drawn_hover = hover;
-                draw(&mut surface, hover);
+                if opening.take().is_some() { let _ = KillTimer(hwnd,1); }
+                draw(&mut surface, hover, &background);
+                if let Some(sf)=surface.as_ref() { sf.present(hwnd,x,yy); }
+            } else if opening.is_some() && msg.hwnd == hwnd && msg.message == WM_TIMER {
+                let t = (began.elapsed().as_secs_f32()/0.115).min(1.);
+                if let Some(sf)=surface.as_mut() { show(sf,opening.as_ref(),t); }
+                if t>=1. { opening=None; let _ = KillTimer(hwnd,1); }
             }
         }
         STATE.with(|s| *s.borrow_mut() = None);
@@ -329,12 +414,76 @@ fn track(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64, from_bar: bool) -
     result
 }
 
-fn paint(sf: &mut Surface, entries: &[Entry], texts: &[Option<(Pixmap, Option<Pixmap>)>], hover: Option<usize>, cw: f64, dpi: f64) {
+#[test]
+fn menu_glass_keeps_rounded_transparency_and_fallback() {
+    for dpi in [1., 1.5, 2.] {
+        let mut sf = Surface::new(460,320).unwrap();
+        for c in [None,Some(0),Some(255)] {
+            let under = c.map(|v| {
+                let mut p = Pixmap::new(460,320).unwrap();
+                p.fill(Color::from_rgba8(v,v,v,255));
+                p
+            });
+            paint_panel(&mut sf,dpi,under);
+            let bytes = sf.bytes();
+            assert!(bytes[3] < 20);
+            let center = (460*160+230)*4;
+            assert!(bytes[center+3] >= 220 && bytes[center] < 150);
+            assert!(bytes.chunks_exact(4).all(|p| p[..3].iter().all(|&v|v<=p[3])));
+        }
+    }
+}
+
+type Labels=Vec<Option<(Pixmap,Option<Pixmap>)>>;
+fn layout(entries:&[Entry],dpi:f64,from_bar:bool)->(Labels,Vec<(f64,f64,bool)>,f64,f64,f64) {
+    let font = Font { face: gfx::ui_face(), px: (if from_bar {14.5} else {14.0} * dpi).round() as i32, weight: 500 };
+    let label=|s:&str|gfx::panel_text(s,Font{px:font.px*2,..font},(255,255,255));
+    // texts first: their widths size the panel
+    let mut texts: Vec<Option<(Pixmap, Option<Pixmap>)>> = Vec::new();
+    let mut rows = Vec::new();
+    let (mut y, mut text_w, mut gest_w) = (0.0, 0.0f64, 0.0f64);
+    for e in entries {
+        match e {
+            Entry::Item { text, gesture, enabled, danger, .. } => {
+                let t = if *danger {gfx::panel_text(text,Font{px:font.px*2,..font},(255,132,132))}else{label(text)};
+                let g = if gesture.is_empty() { None } else { label(gesture) };
+                text_w = text_w.max((if matches!(e,Entry::Item{symbol:Some(_),..}) {12.} else {0.}) + t.as_ref().map(|p| p.width() as f64 / dpi).unwrap_or(0.0));
+                gest_w = gest_w.max(g.as_ref().map(|p| p.width() as f64 / dpi + 28.0).unwrap_or(0.0));
+                texts.push(t.map(|t| (t, g)));
+                rows.push((y, ITEM_H, *enabled));
+                y += ITEM_H;
+            }
+            Entry::Sep => {
+                texts.push(None);
+                rows.push((y, SEP_H, false));
+                y += SEP_H;
+            }
+        }
+    }
+    let content_w = (6.0 + 18.0 + text_w + gest_w + 12.0).max(if from_bar { 238. } else if entries.iter().any(|e|matches!(e,Entry::Item{symbol:Some(_),..})) {172.} else { MIN_W }).ceil();
+    let (pw, ph) = (content_w + 2.0 * (PAD + MARGIN), y + 2.0 * (PAD + MARGIN));
+    (texts,rows,content_w,pw,ph)
+}
+
+#[cfg(test)]
+pub fn preview_widget(entries:&[Entry]) {
+    let dpi=2.;
+    let (texts,_,cw,pw,ph)=layout(entries,dpi,false);
+    let (w,h)=((pw*dpi) as u32,(ph*dpi) as u32);
+    let mut sf=Surface::new(w,h).unwrap();
+    let mut bg=Pixmap::new(w,h).unwrap();
+    bg.fill(Color::from_rgba8(136,90,84,255));
+    paint_panel(&mut sf,dpi,Some(bg));
+    paint(&mut sf,entries,&texts,Some(0),cw,dpi,None);
+    assert!(gfx::save_png("target/widget-menu.png",w,h,sf.bytes()));
+}
+
+fn paint_panel(sf: &mut Surface, dpi: f64, under: Option<Pixmap>) {
     let (pw, ph) = (sf.w as f64 / dpi - 2.0 * MARGIN, sf.h as f64 / dpi - 2.0 * MARGIN);
     let mut pm = sf.pixmap();
     pm.fill(Color::TRANSPARENT);
     let base = Transform::from_scale(dpi as f32, dpi as f32);
-    let Some(panel) = gfx::rrect(MARGIN as f32, MARGIN as f32, pw as f32, ph as f32, 10.0) else { return };
+    let Some(panel) = gfx::rrect(MARGIN as f32, MARGIN as f32, pw as f32, ph as f32, MENU_RADIUS) else { return };
     // shadow: blur 20, 5 down, 45% black
     if let Some(sp) = panel.clone().transform(base.pre_translate(0.0, 5.0)) {
         if let Some((sh, ox, oy)) = gfx::shadow(&sp, (20.0 * dpi) as f32 / 2.0, (0, 0, 0, 0x73)) {
@@ -347,42 +496,80 @@ fn paint(sf: &mut Surface, entries: &[Entry], texts: &[Option<(Pixmap, Option<Pi
     paint.blend_mode = tiny_skia::BlendMode::Clear;
     pm.fill_path(&panel, &paint, FillRule::Winding, base, None);
     paint.blend_mode = tiny_skia::BlendMode::SourceOver;
-    paint.set_color(Color::from_rgba8(0x2E, 0x2A, 0x2A, 0xEE));
-    pm.fill_path(&panel, &paint, FillRule::Winding, base, None);
-    paint.set_color(Color::from_rgba8(255, 255, 255, 0x4D));
+    let s = dpi as f32;
+    let glass = under.and_then(|mut pixels| {
+        gfx::blur(&mut pixels, 18.*s);
+        let pad = MARGIN as f32*s;
+        gfx::panel_glass(&pixels,pad,pad,pw as f32*s,ph as f32*s,MENU_RADIUS*s,14.*s)
+    });
+    if let Some((layer, gx, gy)) = glass {
+        gfx::blit_over(&mut pm,&layer,gx,gy);
+        gfx::panel_sheen(&mut pm,MARGIN as f32*s,MARGIN as f32*s,pw as f32*s,ph as f32*s,MENU_RADIUS*s);
+    } else {
+        paint.set_color(Color::from_rgba8(0x30, 0x2D, 0x2C, 0xE7));
+        pm.fill_path(&panel, &paint, FillRule::Winding, base, None);
+    }
+    gfx::dock_edge(&mut pm,base,(MARGIN as f32,MARGIN as f32,pw as f32,ph as f32),MENU_RADIUS,s);
+    paint.set_color(Color::from_rgba8(255, 255, 255, 0x21));
     pm.stroke_path(&panel, &paint, &Stroke { width: 0.8, ..Default::default() }, base, None);
 
+}
+fn paint(sf: &mut Surface, entries: &[Entry], texts: &[Option<(Pixmap, Option<Pixmap>)>], hover: Option<usize>, cw: f64, dpi: f64, check: Option<&Pixmap>) {
+    let base = Transform::from_scale(dpi as f32, dpi as f32);
+    let mut pm = sf.pixmap();
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
     let (left, top) = (MARGIN + PAD, MARGIN + PAD);
     let mut y = top;
-    let check = gfx::smooth_text("✓", Font { face: gfx::ui_face(), px: (12.0 * dpi).round() as i32, weight: 400 });
     for (i, e) in entries.iter().enumerate() {
         match e {
             Entry::Sep => {
-                if let Some(r) = tiny_skia::Rect::from_xywh((left + 10.0) as f32, (y + 5.0) as f32, (cw - 20.0) as f32, 1.0) {
+                if let Some(r) = tiny_skia::Rect::from_xywh((left + 10.0) as f32, (y + 4.0) as f32, (cw - 20.0) as f32, 1.0 / dpi as f32) {
                     paint.set_color(Color::from_rgba8(255, 255, 255, 0x2E));
                     pm.fill_rect(r, &paint, base, None);
                 }
                 y += SEP_H;
             }
-            Entry::Item { enabled, checked, .. } => {
+            Entry::Item { enabled, checked, symbol, danger, .. } => {
                 let op = if *enabled { 1.0 } else { 0.4 };
                 if hover == Some(i) && *enabled {
-                    if let Some(hl) = gfx::rrect(left as f32, y as f32, cw as f32, ITEM_H as f32, 5.0) {
-                        paint.set_color(Color::from_rgba8(0xFF, 0x84, 0x0A, 0xFF));
+                    if let Some(hl) = gfx::rrect(left as f32, y as f32, cw as f32, ITEM_H as f32, 12.0) {
+                        paint.set_color(Color::from_rgba8(255, 108, 6, 246));
+                        if let Some(shader) = tiny_skia::LinearGradient::new(
+                            tiny_skia::Point::from_xy(0.,y as f32),tiny_skia::Point::from_xy(0.,(y+ITEM_H) as f32),
+                            vec![tiny_skia::GradientStop::new(0.,Color::from_rgba8(255,133,21,250)),
+                                 tiny_skia::GradientStop::new(1.,Color::from_rgba8(238,87,5,247))],
+                            tiny_skia::SpreadMode::Pad,Transform::identity()) { paint.shader=shader; }
+                        if symbol.is_some() {
+                            paint.set_color(if *danger {Color::from_rgba8(36,38,166,105)} else {Color::from_rgba8(255,255,255,38)});
+                        }
                         pm.fill_path(&hl, &paint, FillRule::Winding, base, None);
+                        if let Some((x,py))=with(|st|st.pointer).flatten(){
+                            gfx::glass_light(&mut pm,base,(left as f32,y as f32,cw as f32,ITEM_H as f32),
+                                12.,(x as f32/dpi as f32,py as f32/dpi as f32),92.,(212,237,255,59),171);
+                        }
                     }
                 }
                 if let Some((t, g)) = &texts[i] {
                     let ty = ((y + (ITEM_H - t.height() as f64 / dpi) / 2.0) * dpi).round() as f32;
                     let pp = PixmapPaint { opacity: op, ..Default::default() };
-                    pm.draw_pixmap(0, 0, t.as_ref(), &pp, Transform::from_translate(((left + 24.0) * dpi).round() as f32, ty), None);
+                    let inset=if symbol.is_some(){36.}else{24.};
+                    if let Some(s)=symbol {
+                        let rgb=if *danger {(255,132,132)}else{(246,248,255)};
+                        if let Some(icon)=gfx::panel_text(s,Font{face:"Segoe MDL2 Assets",px:(28.*dpi).round() as i32,weight:400},rgb) {
+                            let x=((left+18.)*dpi-icon.width() as f64/2.).round() as f32;
+                            let y=((y+ITEM_H/2.)*dpi-icon.height() as f64/2.).round() as f32;
+                            pm.draw_pixmap(0,0,icon.as_ref(),&pp,Transform::from_translate(x,y),None);
+                        }
+                    }
+                    pm.draw_pixmap(0, 0, t.as_ref(), &pp, Transform::from_translate(((left + inset) * dpi).round() as f32, ty), None);
                     if let Some(g) = g {
                         let gx = ((left + cw - 12.0) * dpi).round() as f32 - g.width() as f32;
-                        let gp = PixmapPaint { opacity: op * 0.72, ..Default::default() };
+                        let gp = PixmapPaint { opacity: op * if hover==Some(i){1.}else{0.70}, ..Default::default() };
                         pm.draw_pixmap(0, 0, g.as_ref(), &gp, Transform::from_translate(gx, ty), None);
                     }
                     if *checked {
-                        if let Some(c) = &check {
+                        if let Some(c) = check {
                             let cx = ((left + 6.0 + 9.0) * dpi).round() as f32 - c.width() as f32 / 2.0;
                             let cy = ((y + ITEM_H / 2.0) * dpi).round() as f32 - c.height() as f32 / 2.0;
                             pm.draw_pixmap(0, 0, c.as_ref(), &pp, Transform::from_translate(cx, cy), None);

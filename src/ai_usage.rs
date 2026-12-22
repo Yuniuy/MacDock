@@ -1,4 +1,4 @@
-//! AI coding-agent usage read from the agents' own local logs (nothing leaves the machine):
+//! Optional local AI usage statistics. Claude limit requests require a separate opt-in.
 //!
 //! - Claude Code: `%USERPROFILE%\.claude\projects\**\*.jsonl`, one line per API message with `message.usage`.
 //!   A message streamed in several blocks repeats the same usage on several lines, so lines are deduped by
@@ -21,6 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+mod antigravity;
 const KEEP_SECS: i64 = 7 * 86400;
 const BLOCK_SECS: i64 = 5 * 3600;
 
@@ -95,13 +96,15 @@ pub struct Summary {
     pub now: i64,
     pub claude: Option<Provider>,
     pub codex: Option<Provider>,
+    pub antigravity: Option<Provider>,
+    pub ag_stats: antigravity::Stats,
     /// sessions with tokens in the last 30 minutes, newest first
     pub sessions: Vec<Session>,
 }
 
 impl Summary {
     pub fn providers(&self) -> impl Iterator<Item = &Provider> {
-        self.claude.iter().chain(self.codex.iter())
+        self.codex.iter().chain(self.antigravity.iter()).chain(self.claude.iter())
     }
     pub fn rate5(&self) -> f64 {
         self.providers().map(|p| p.rate5()).sum()
@@ -123,6 +126,14 @@ static SUMMARY: Mutex<Option<Arc<Summary>>> = Mutex::new(None);
 static GEN: AtomicU64 = AtomicU64::new(0);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static STARTED: OnceLock<()> = OnceLock::new();
+// The user's choice is independent of temporary fullscreen power saving.
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub fn disable() {
+    ENABLED.store(false, Ordering::Release);
+    *SUMMARY.lock().unwrap() = None;
+    GEN.fetch_add(1, Ordering::Relaxed);
+}
 
 pub fn summary() -> Option<Arc<Summary>> {
     SUMMARY.lock().ok()?.clone()
@@ -142,6 +153,7 @@ pub fn set_paused(on: bool) {
 /// `claude_oauth` = ask Anthropic for the real limits (claude_oauth.rs).
 /// `notify` is called after each publish that changed something.
 pub fn start(claude_limit: Option<u64>, claude_oauth: bool, notify: impl Fn() + Send + 'static) {
+    ENABLED.store(true, Ordering::Release);
     if STARTED.set(()).is_err() {
         return;
     }
@@ -152,10 +164,19 @@ pub fn start(claude_limit: Option<u64>, claude_oauth: bool, notify: impl Fn() + 
             st.oauth = claude_oauth;
             let mut last_key = None;
             loop {
-                if !PAUSED.load(Ordering::Relaxed) {
+                if ENABLED.load(Ordering::Acquire) && !PAUSED.load(Ordering::Relaxed) {
                     let s = st.pass();
                     let key = s.key();
-                    *SUMMARY.lock().unwrap() = Some(Arc::new(s));
+                    {
+                        let mut current = SUMMARY.lock().unwrap();
+                        // An in-flight read might finish after the user switched it off.
+                        if !ENABLED.load(Ordering::Acquire) {
+                            last_key = None;
+                            continue;
+                        }
+                        if current.is_none() { last_key = None; }
+                        *current = Some(Arc::new(s));
+                    }
                     if Some(key) != last_key {
                         last_key = Some(key);
                         GEN.fetch_add(1, Ordering::Relaxed);
@@ -272,6 +293,7 @@ impl SessState {
 
 struct State {
     home: PathBuf,
+    ag: antigravity::Reader,
     /// key "c:<sessionId>" (Claude) / "x:<thread id>" (Codex)
     sessions: HashMap<String, SessState>,
     /// Codex file -> its thread id (from the file's session_meta line)
@@ -303,6 +325,7 @@ impl State {
         let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
         State {
             home,
+            ag: Default::default(),
             sessions: HashMap::new(),
             codex_ids: HashMap::new(),
             codex_titles: HashMap::new(),
@@ -403,6 +426,7 @@ impl State {
                 total: st.total.iter().map(|e| e.1).sum(),
             });
         }
+        self.ag.update(&self.home,&mut s,off);
         s.sessions.sort_by(|a, b| b.last.cmp(&a.last));
         if self.oauth && now >= self.oauth_next {
             match crate::claude_oauth::fetch(&self.home, now) {

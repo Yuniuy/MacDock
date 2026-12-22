@@ -21,6 +21,7 @@ const ID_TILE: u32 = 1000; // + 10 * tile + part (0 row, 1..=3 size, 4 up, 5 dow
 const ID_SWATCH: u32 = 1400;
 const ID_FIELD: u32 = 1420;
 const ID_ADD: u32 = 1500;
+const ID_GALLERY: u32 = 1515;
 const ID_COLS: u32 = 1600; // + columns
 const ID_SCALE: u32 = 1610;
 const ID_GLASS: u32 = 1620;
@@ -42,6 +43,8 @@ pub struct EditWidgets {
     /// the corner was picked here (else a drag on the desktop owns it)
     pos_changed: bool,
     confirm_reset: bool,
+    gallery: bool,
+    previews: Vec<Option<tiny_skia::Pixmap>>,
     /// [`widget_cfg::saves`] when `cfg` was last read or written here
     seen: u32,
 }
@@ -50,7 +53,7 @@ impl EditWidgets {
     pub fn new(sel: usize) -> EditWidgets {
         let cfg = WidgetCfg::load();
         let sel = (sel < cfg.tiles.len()).then_some(sel);
-        EditWidgets { cfg, sel, edit: None, scale_drag: None, pos_changed: false, confirm_reset: false, seen: widget_cfg::saves() }
+        EditWidgets { gallery: sel.is_none(), previews: Vec::new(), cfg, sel, edit: None, scale_drag: None, pos_changed: false, confirm_reset: false, seen: widget_cfg::saves() }
     }
 
     /// Take the layout from disk if something else saved it since (a widget removed, resized or moved from its
@@ -213,24 +216,38 @@ impl EditWidgets {
         y
     }
 
-    fn draw_add(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32) -> f32 {
-        let y = Self::header(ui, x, y, "Add Widget");
-        let full = self.cfg.tiles.len() >= MAX_TILES;
-        let (mut cx, mut cy) = (x, y);
-        let h = 26.0;
-        for (k, (_, name, _)) in KINDS.iter().enumerate() {
-            let label = format!("+  {}", t(name));
-            let cw = ui.text_w(&label, 12.0, 500) + 20.0;
-            if cx + cw > x + w {
-                cx = x;
-                cy += h + 6.0;
-            }
-            let over = !full && ui.hit(ID_ADD + k as u32, cx, cy, cw, h);
-            ui.fill(cx, cy, cw, h, 13.0, white(if over { 0x2C } else { 0x18 }));
-            ui.text_mid(cx + 10.0, cy + h / 2.0, &label, 12.0, 500, white(if full { 0x50 } else { 0xD8 }), 0.0);
-            cx += cw + 6.0;
+    fn gallery(&mut self, ui: &mut Ui, y: f32) -> f32 {
+        if self.previews.is_empty() {
+            self.previews = KINDS.iter().map(|(kind, _, _)| crate::widgets::preview(kind)).collect();
         }
-        cy + h
+        let full = self.cfg.tiles.len() >= MAX_TILES;
+        let columns = KINDS.len().div_ceil(3);
+        let cell = ui.w / columns as f32;
+        let side = (cell - 32.).min(118.);
+        let pitch = side + 38.;
+        for (k, (_, name, _)) in KINDS.iter().enumerate() {
+            let x = (k % columns) as f32 * cell;
+            let top = y + (k / columns) as f32 * pitch;
+            let left = x + (cell - side) / 2.;
+            let hover = !full && ui.hit(ID_ADD + k as u32, x + 2., top, cell - 4., pitch - 3.);
+            if hover { ui.fill(x + 2., top, cell - 4., pitch - 3., 18., white(0x18)); }
+            if let Some(image) = &self.previews[k] {
+                ui.image(image, left, top + 7., side, side);
+            }
+            if !full {
+                let (cx, cy) = (left + side - 6., top + 14.);
+                ui.circle(cx, cy, 10., if hover { (ACCENT.0, ACCENT.1, ACCENT.2, 255) } else { (55, 62, 78, 245) });
+                ui.fill(cx - 5., cy - 0.8, 10., 1.6, 0.8, white(255));
+                ui.fill(cx - 0.8, cy - 5., 1.6, 10., 0.8, white(255));
+            }
+            let label = t(name);
+            let tw = ui.text_w(label, 12., 500).min(cell - 10.);
+            ui.text_mid(x + (cell - tw)/2., top + side + 21., label, 12., 500, white(0xF2), cell - 10.);
+        }
+        let bottom = y + pitch * KINDS.len().div_ceil(columns) as f32 + 6.;
+        button(ui, ID_GALLERY, 0., bottom, 140., t("Edit Widgets"), false);
+        button(ui, ID_DONE, ui.w - 110., bottom, 110., t("Done"), true);
+        bottom + 30.
     }
 
     fn draw_selected(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32) -> f32 {
@@ -336,12 +353,13 @@ impl Content for EditWidgets {
         let cw = ui.w;
         let col = (cw - COL_GAP) / 2.0;
         traffic_lights(ui, TITLE_H / 2.0);
-        let title = t("Edit Widgets");
+        let title = t(if self.gallery { "Widget Gallery" } else { "Edit Widgets" });
         let tw = ui.text_w(title, 13.0, 600);
         ui.text_mid((cw - tw) / 2.0, TITLE_H / 2.0, title, 13.0, 600, white(0xD9), 0.0);
         let top = TITLE_H + 14.0;
-        let mut ly = self.draw_list(ui, 0.0, top, col);
-        ly = self.draw_add(ui, 0.0, ly + 18.0, col);
+        if self.gallery { return self.gallery(ui, top); }
+        button(ui, ID_GALLERY, 0., top, col, t("+ Add Widget"), false);
+        let ly = self.draw_list(ui, 0.0, top + 44., col);
         let x = col + COL_GAP;
         let mut ry = self.draw_selected(ui, x, top, col);
         ry = self.draw_layout(ui, x, ry + 18.0, col);
@@ -397,6 +415,7 @@ impl Content for EditWidgets {
         let n = self.cfg.tiles.len();
         let changed = match id {
             ID_CLOSE | ID_DONE => return Cmd::Close,
+            ID_GALLERY => { self.gallery = !self.gallery; false }
             ID_MIN => return Cmd::Minimize,
             ID_ZOOM => return Cmd::Zoom,
             ID_RESET if !confirming => {
@@ -427,7 +446,7 @@ impl Content for EditWidgets {
                     1..=3 => {
                         let sz = Size::ALL[part as usize - 1];
                         let ch = self.cfg.tiles[i].size != sz;
-                        self.cfg.tiles[i].size = sz;
+                        self.cfg.resize_group(i, sz);
                         self.sel = Some(i);
                         ch
                     }
@@ -442,6 +461,7 @@ impl Content for EditWidgets {
                         }
                     }
                     6 => {
+                        crate::widgets::preserve_positions(&mut self.cfg);
                         self.cfg.tiles.remove(i);
                         self.sel = match self.sel {
                             Some(s) if s == i => None,
@@ -471,6 +491,7 @@ impl Content for EditWidgets {
             }
             _ if (ID_ADD..ID_ADD + KINDS.len() as u32).contains(&id) => {
                 if n < MAX_TILES {
+                    self.gallery = false;
                     self.cfg.tiles.push(Tile::new(KINDS[(id - ID_ADD) as usize].0));
                     self.sel = Some(self.cfg.tiles.len() - 1);
                     true
@@ -493,6 +514,7 @@ impl Content for EditWidgets {
             _ if (ID_POS..ID_POS + POSITIONS.len() as u32).contains(&id) => {
                 self.cfg.position = POSITIONS[(id - ID_POS) as usize].into();
                 self.cfg.offset = None;
+                for tile in &mut self.cfg.tiles { tile.origin = None; }
                 self.pos_changed = true;
                 true
             }
@@ -528,6 +550,7 @@ impl Content for EditWidgets {
     }
 
     fn escape(&mut self) -> Cmd {
+        if self.gallery { self.gallery = false; return Cmd::None; }
         if self.edit.take().is_some() {
             return Cmd::None; // Esc in a field drops the typing, a second one closes
         }
@@ -535,6 +558,7 @@ impl Content for EditWidgets {
     }
 
     fn closing(&mut self) {
+        crate::widgets::editing(false);
         self.commit_and_apply();
     }
 }
@@ -559,8 +583,9 @@ mod tests {
         }
         let mut e = EditWidgets::new(0);
         e.cfg = WidgetCfg::default();
-        e.cfg.tiles.push(Tile { kind: "countdown".into(), size: Size::Wide, accent: 1, text: "Christmas".into(), date: String::new() });
+        e.cfg.tiles.push(Tile { kind: "countdown".into(), stack: 0, origin: None, size: Size::Wide, accent: 1, text: "Christmas".into(), date: String::new() });
         e.cfg.tiles.push(Tile::new("weather"));
+        e.gallery = false;
         e.sel = Some(4);
         e.edit = Some((1, "12-2".into()));
         let (w, h, px) = crate::flyout::snapshot(&mut e, 1.5);
@@ -568,6 +593,9 @@ mod tests {
         crate::i18n::set("zh-CN");
         e.cfg.tiles[4].text.clear();
         let (w, h, px) = crate::flyout::snapshot(&mut e, 1.5);
+        e.gallery = true;
+        let (gw, gh, gallery) = crate::flyout::snapshot(&mut e, 1.5);
+        assert!(crate::gfx::save_png("target/widgets_gallery.png", gw, gh, &gallery));
         crate::i18n::set("en");
         assert!(crate::gfx::save_png("target/edit_widgets_zh.png", w, h, &px));
     }

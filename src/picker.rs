@@ -47,9 +47,9 @@ const MARGIN: f32 = 28.0; // room for the shadow around the panel
 const RADIUS: f32 = 18.0;
 const CELL_R: f32 = 12.0;
 const CLOSE_R: f32 = 9.0; // the close button
-const RISE: f32 = 10.0; // it comes up this far as it fades in
+const RISE: f32 = 7.0; // it comes up this far as it fades in
 const MIN_SHRINK: f32 = 0.5; // cells shrink this far to fit a screen before windows are left out
-const OPEN_SECS: f32 = 0.16;
+const OPEN_SECS: f32 = 0.145;
 const LINGER_SECS: f32 = 0.30; // off the picker this long and it closes
 const CHECK_SECS: f32 = 0.12; // how often the windows are looked at again (one closed? minimized?)
 const CLOSING_SECS: f32 = 3.0; // a window asked to close stays dimmed this long, then counts as staying
@@ -200,7 +200,7 @@ fn with<R>(f: impl FnOnce(&mut Picker) -> R) -> Option<R> {
 
 fn ease_out(x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0);
-    1.0 - (1.0 - x).powi(3)
+    gfx::reveal(x)
 }
 
 fn paint_rgba(r: u8, g: u8, b: u8, a: u8) -> Paint<'static> {
@@ -284,13 +284,7 @@ fn build_glass(under: Option<&Pixmap>, size: (u32, u32), s: f32, panel: (f32, f3
             &flat
         }
     };
-    let (mut g, gx, gy) = gfx::liquid_glass(under, x, y, pw, ph, r, 16.0 * s, (0.0, 0.0), (0.0, 0.0))?;
-    if let Some(p) = gfx::rrect(x - gx as f32, y - gy as f32, pw, ph, r) {
-        // a dark veil so titles read over any wallpaper, then the thin light rim of the dock's other panels
-        let mut veil = Pixmap::new(g.width(), g.height())?;
-        veil.fill_path(&p, &paint_rgba(0x18, 0x18, 0x1A, 0x8C), FillRule::Winding, Transform::identity(), None);
-        g.draw_pixmap(0, 0, veil.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-    }
+    let (g, gx, gy) = gfx::panel_glass(under,x,y,pw,ph,r,12.*s)?;
     // the shadow shows only around the panel: clear what is under the glass before putting it down
     if let Some(p) = gfx::rrect(x, y, pw, ph, r) {
         let mut clear = Paint::default();
@@ -299,9 +293,8 @@ fn build_glass(under: Option<&Pixmap>, size: (u32, u32), s: f32, panel: (f32, f3
         pm.fill_path(&p, &clear, FillRule::Winding, Transform::identity(), None);
     }
     pm.draw_pixmap(gx, gy, g.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-    if let Some(rim) = gfx::rrect(x + 0.5, y + 0.5, pw - 1.0, ph - 1.0, r - 0.5) {
-        pm.stroke_path(&rim, &paint_rgba(255, 255, 255, 0x3A), &Stroke { width: 1.0, ..Default::default() }, Transform::identity(), None);
-    }
+    gfx::panel_sheen(&mut pm.as_mut(),x,y,pw,ph,r);
+    gfx::dock_edge(&mut pm.as_mut(),Transform::identity(),(x,y,pw,ph),r,1.);
     Some(pm)
 }
 
@@ -680,7 +673,7 @@ impl Picker {
             if c.text.as_ref().is_some_and(|t| t.0 == key) {
                 continue;
             }
-            c.text = gfx::text_ex(&crate::fan::fit(c.title.trim(), font, room), font, (255, 255, 255)).map(|p| (key, p));
+            c.text = gfx::smooth_text(&crate::fan::fit(c.title.trim(), Font { px: font.px * 2, ..font }, room * 2.0), font).map(|p| (key, p));
         }
     }
 
@@ -860,10 +853,14 @@ pub fn start() {
             if open() {
                 // one step per screen refresh, as the fan does
                 let t = Instant::now();
-                if with(|p| t.duration_since(p.last).as_millis() >= 10).unwrap_or(false) {
+                if with(|p| p.closing || p.open < 1.0 || t.duration_since(p.last).as_millis() >= 12).unwrap_or(false) {
                     with(|p| p.tick());
                 }
-                let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+                if with(|p| p.open == 1.0 && !p.closing).unwrap_or(false) {
+                    let _ = MsgWaitForMultipleObjectsEx(None, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                } else {
+                    let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+                }
                 // no compositor wait (screen off, remote session): don't spin
                 if let Some(rest) = std::time::Duration::from_millis(4).checked_sub(t.elapsed()) {
                     std::thread::sleep(rest);

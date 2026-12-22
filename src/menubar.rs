@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use tiny_skia::{Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, Transform};
+use tiny_skia::{Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY};
@@ -25,14 +25,13 @@ use crate::shell::{self, Shell};
 use crate::{push, Ev};
 
 const H: f64 = 30.0;
-const FONT_PX: f64 = 14.0;
+const FONT_PX: f64 = 13.75;
 const GLYPH_PX: f64 = 15.0;
-const PAD_X: f64 = 9.0; // inside each button
+const PAD_X: f64 = 9.5; // inside each button
 const GAP: f64 = 1.0; // between buttons
 const SIDE: f64 = 10.0; // from the screen edges
 const CB_APPBAR: u32 = WM_APP + 21;
-/// an update worker finished (update::take_install has its result)
-const WM_UPDATE_DONE: u32 = WM_APP + 22;
+
 const TIMER_TICK: usize = 1;
 const TIMER_DISPLAY: usize = 2;
 /// a new wallpaper has faded in: read the desktop again
@@ -48,8 +47,9 @@ const VK_LWIN: u8 = 0x5B;
 const VK_F11: u8 = 0x7A;
 
 pub enum BarEv {
-    UpdateDone,
-    Move(i32),
+
+    Move(i32,i32),
+    Down(i32),
     Leave,
     Up(i32),
     RightUp(i32),
@@ -61,9 +61,9 @@ pub enum BarEv {
 
 /// What the bar asks the app to do.
 pub enum BarAct {
+    Overview,
     Quit,
-    /// an update was put in place: start it and quit
-    Restart,
+
     ToggleAutoHide,
     Fullscreen,
     /// a menu bar setting was switched; the app saves it to config.json
@@ -88,6 +88,7 @@ pub enum Extra {
     Wifi,
     ControlCenter,
     Calendar,
+    Notifications,
     Settings,
     Launchpad,
     Spotlight,
@@ -118,6 +119,16 @@ enum Item {
     Search,
     Cc,
     Clock,
+}
+
+const TIMER_LIGHT:usize=5;
+#[derive(Default)]
+struct BarLight {
+    base:Option<Pixmap>,
+    capsule:Option<(f32,f32)>,
+    pointer:(f32,f32),
+    down:bool,
+    ticking:bool,
 }
 
 struct Slot {
@@ -281,19 +292,71 @@ pub fn key(vks: &[u8]) {
     }
 }
 
-fn confirm(owner: HWND, q: &str) -> bool {
-    let t = shell::wide(q);
+// Enable only the privilege already assigned to this user, for one sleep request.
+fn with_sleep_privilege(request: impl FnOnce() -> windows::core::Result<()>) -> windows::core::Result<()> {
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, ERROR_SUCCESS};
+    use windows::Win32::Security::*;
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    struct Guard(HANDLE, TOKEN_PRIVILEGES);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe {
+                if self.1.PrivilegeCount != 0 {
+                    let _ = AdjustTokenPrivileges(self.0, false, Some(&self.1), 0, None, None);
+                }
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
     unsafe {
-        MessageBoxW(owner, windows::core::PCWSTR(t.as_ptr()), w!("MacDock"), MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST) == IDOK
+        let mut desired = TOKEN_PRIVILEGES::default();
+        desired.PrivilegeCount = 1;
+        LookupPrivilegeValueW(None, SE_SHUTDOWN_NAME, &mut desired.Privileges[0].Luid)?;
+        desired.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token)?;
+        let mut guard = Guard(token, TOKEN_PRIVILEGES::default());
+        let mut returned = 0;
+        AdjustTokenPrivileges(token, false, Some(&desired), std::mem::size_of_val(&guard.1) as u32,
+                              Some(&mut guard.1), Some(&mut returned))?;
+        let status = GetLastError();
+        if status != ERROR_SUCCESS { return Err(status.into()); }
+        request()
     }
 }
 
-fn inform(owner: HWND, msg: &str) {
-    let t = shell::wide(msg);
+#[test]
+#[ignore = "checks the local token without suspending the machine"]
+fn sleep_privilege_live() {
+    use windows::Win32::Foundation::{BOOL, CloseHandle, HANDLE};
+    use windows::Win32::Security::*;
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let enabled = || unsafe {
+        let mut set = PRIVILEGE_SET::default();
+        set.PrivilegeCount = 1;
+        LookupPrivilegeValueW(None, SE_SHUTDOWN_NAME, &mut set.Privilege[0].Luid).unwrap();
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).unwrap();
+        let mut result = BOOL::default();
+        PrivilegeCheck(token, &mut set, &mut result).unwrap();
+        CloseHandle(token).unwrap();
+        result.as_bool()
+    };
+    let before = enabled();
+    with_sleep_privilege(|| { assert!(enabled()); Ok(()) }).unwrap();
+    assert_eq!(enabled(), before);
+    assert!(with_sleep_privilege(|| { assert!(enabled()); Err(windows::core::Error::from(windows::core::HRESULT(0x80004005u32 as i32))) }).is_err());
+    assert_eq!(enabled(), before);
+}
+
+fn confirm(owner: HWND, q: &str) -> bool {
+    let t = shell::wide(q);
     unsafe {
-        MessageBoxW(owner, windows::core::PCWSTR(t.as_ptr()), w!("MacDock"), MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
+        MessageBoxW(owner, windows::core::PCWSTR(t.as_ptr()), w!("Dock"), MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_DEFBUTTON2) == IDOK
     }
 }
+
+
 
 const RUN_KEY: windows::core::PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 
@@ -386,20 +449,25 @@ pub fn heal_login() {
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let x = (l.0 & 0xFFFF) as i16 as i32;
     match msg {
-        WM_MOUSEMOVE => push(Ev::Bar(BarEv::Move(x))),
+        WM_MOUSEMOVE => push(Ev::Bar(BarEv::Move(x,(l.0>>16) as i16 as i32))),
+        WM_LBUTTONDOWN => push(Ev::Bar(BarEv::Down(x))),
         WM_MOUSELEAVE => push(Ev::Bar(BarEv::Leave)),
         WM_LBUTTONUP => push(Ev::Bar(BarEv::Up(x))),
         WM_RBUTTONUP => push(Ev::Bar(BarEv::RightUp(x))),
         WM_TIMER => push(Ev::Bar(BarEv::Timer(w.0))),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_DISPLAYCHANGE => push(Ev::Bar(BarEv::Display)),
+        WM_POWERBROADCAST if matches!(w.0, 7 | 18) => {
+            push(Ev::Bar(BarEv::Display));
+            return LRESULT(1);
+        }
         WM_SETTINGCHANGE if w.0 == SPI_SETDESKWALLPAPER.0 as usize => push(Ev::Bar(BarEv::Wallpaper)),
         WM_DPICHANGED => {
             push(Ev::Bar(BarEv::Display));
             return LRESULT(0); // we place ourselves
         }
         CB_APPBAR => push(Ev::Bar(BarEv::AppBar(w.0, l.0))),
-        WM_UPDATE_DONE => push(Ev::Bar(BarEv::UpdateDone)),
+
         _ => {}
     }
     DefWindowProcW(h, msg, w, l)
@@ -418,13 +486,114 @@ pub fn create_window() -> HWND {
         RegisterClassW(&wc);
         CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-            w!("MacDockMenuBar"), w!("MacDock Menu Bar"), WS_POPUP, 0, 0, 1, 1, HWND::default(), HMENU::default(), hinst, None,
+            w!("MacDockMenuBar"), w!("Menu Bar"), WS_POPUP, 0, 0, 1, 1, HWND::default(), HMENU::default(), hinst, None,
         )
         .unwrap()
     }
 }
 
 // ------------------------------------------------------------------ the bar
+
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+enum AppMenu {
+    #[default] Generic, Chromium, Firefox, Code, Files,
+}
+
+impl AppMenu {
+    fn detect(exe:&str)->Self {
+        match exe.rsplit(['\\','/']).next().unwrap_or("").to_ascii_lowercase().as_str() {
+            "msedge.exe"|"chrome.exe"|"brave.exe"|"vivaldi.exe"|"chromium.exe"=>Self::Chromium,
+            "firefox.exe"=>Self::Firefox,
+            "code.exe"|"code - insiders.exe"|"cursor.exe"|"antigravity.exe"|"windsurf.exe"=>Self::Code,
+            "explorer.exe"=>Self::Files,
+            _=>Self::Generic,
+        }
+    }
+    fn titles(self)->&'static [&'static str] {
+        match self {
+            Self::Chromium|Self::Firefox=>&["History","Bookmarks","Tabs"],
+            Self::Code=>&["Go","Terminal"],
+            Self::Files=>&["Go","Tabs"],
+            Self::Generic=>&[],
+        }
+    }
+    fn commands(self, name:&str)->Option<Vec<(Entry,Do)>> {
+        if !self.titles().contains(&name) {return None;}
+        let zh=crate::i18n::lang()==crate::i18n::Lang::ZhCn;
+        let row=|cn:&str,en:&str,gesture:&str,keys:&'static [u8]| {
+            (Entry::named(if zh {cn}else{en}).gesture(gesture),Do::Keys(keys))
+        };
+        let sep=||(Entry::Sep,Do::None);
+        let mut rows=Vec::new();
+        match name {
+            "History"=>{
+                rows.push(row("后退","Back","Alt+←",&[0x12,0x25]));
+                rows.push(row("前进","Forward","Alt+→",&[0x12,0x27]));
+                rows.push(row("重新加载","Reload","Ctrl+R",&[VK_CONTROL,b'R']));
+                rows.push(sep());
+                rows.push(row("浏览历史记录","History","Ctrl+H",&[VK_CONTROL,b'H']));
+                rows.push(row("下载记录","Downloads","Ctrl+J",&[VK_CONTROL,b'J']));
+                rows.push(row("重新打开关闭的标签页","Reopen closed tab","Ctrl+Shift+T",&[VK_CONTROL,VK_SHIFT,b'T']));
+            }
+            "Bookmarks"=>{
+                rows.push(row("将此页加入书签","Bookmark this page","Ctrl+D",&[VK_CONTROL,b'D']));
+                rows.push(row("显示或隐藏书签栏","Toggle bookmarks bar","Ctrl+Shift+B",&[VK_CONTROL,VK_SHIFT,b'B']));
+                if self==Self::Chromium {rows.push(row("管理书签","Manage bookmarks","Ctrl+Shift+O",&[VK_CONTROL,VK_SHIFT,b'O']));}
+            }
+            "Tabs"=>{
+                rows.push(row("新建标签页","New tab","Ctrl+T",&[VK_CONTROL,b'T']));
+                rows.push(row("下一个标签页","Next tab","Ctrl+Tab",&[VK_CONTROL,9]));
+                rows.push(row("上一个标签页","Previous tab","Ctrl+Shift+Tab",&[VK_CONTROL,VK_SHIFT,9]));
+                rows.push(sep());
+                rows.push(row("关闭当前标签页","Close current tab","Ctrl+W",&[VK_CONTROL,b'W']));
+            }
+            "Go" if self==Self::Files=>{
+                rows.push(row("后退","Back","Alt+←",&[0x12,0x25]));
+                rows.push(row("前进","Forward","Alt+→",&[0x12,0x27]));
+                rows.push(row("上一级文件夹","Up one level","Alt+↑",&[0x12,0x26]));
+                rows.push(sep());
+                rows.push(row("前往地址栏","Address bar","Ctrl+L",&[VK_CONTROL,b'L']));
+                rows.push(row("搜索此文件夹","Search folder","Ctrl+F",&[VK_CONTROL,b'F']));
+            }
+            "Go"=>{
+                rows.push(row("快速打开文件","Quick open","Ctrl+P",&[VK_CONTROL,b'P']));
+                rows.push(row("转到行","Go to line","Ctrl+G",&[VK_CONTROL,b'G']));
+                rows.push(row("转到定义","Go to definition","F12",&[0x7B]));
+                rows.push(sep());
+                rows.push(row("命令面板","Command palette","Ctrl+Shift+P",&[VK_CONTROL,VK_SHIFT,b'P']));
+                rows.push(row("全局搜索","Find in files","Ctrl+Shift+F",&[VK_CONTROL,VK_SHIFT,b'F']));
+                rows.push(row("关闭当前编辑器","Close editor","Ctrl+W",&[VK_CONTROL,b'W']));
+            }
+            "Terminal"=>{
+                rows.push(row("显示或隐藏终端","Toggle terminal","Ctrl+\u{60}",&[VK_CONTROL,0xC0]));
+                rows.push(row("新建终端","New terminal","Ctrl+Shift+\u{60}",&[VK_CONTROL,VK_SHIFT,0xC0]));
+            }
+            _=>return None,
+        }
+        Some(rows)
+    }
+}
+fn bar_caption(name:&'static str)->&'static str {
+    if crate::i18n::lang()==crate::i18n::Lang::ZhCn {
+        match name {
+            "History"=>"历史记录","Bookmarks"=>"书签","Tabs"=>"标签页",
+            "Go"=>"前往","Terminal"=>"终端",_=>crate::i18n::t(name),
+        }
+    } else {crate::i18n::t(name)}
+}
+
+#[test]
+fn contextual_menus_follow_executable() {
+    for (exe,names) in [(r"C:\Program Files\Edge\MSedge.exe",&["History","Bookmarks","Tabs"][..]),
+        ("Code.exe",&["Go","Terminal"][..]),("explorer.exe",&["Go","Tabs"][..]),
+        ("unknown.exe",&[][..])] {
+        let app=AppMenu::detect(exe);
+        assert_eq!(app.titles(),names);
+        for &title in names {assert!(!app.commands(title).unwrap().is_empty());}
+    }
+    assert!(AppMenu::Files.commands("Terminal").is_none());
+    assert!(AppMenu::Generic.commands("Tabs").is_none());
+}
 
 pub struct MenuBar {
     pub hwnd: HWND,
@@ -440,7 +609,7 @@ pub struct MenuBar {
     ai: bool,
     battery_pct: bool,
     ai_gen: u64,
-    ai_label: String,
+
     ai_pct: Option<f64>,
     ai_available: bool,
     ai_active: bool,
@@ -448,17 +617,21 @@ pub struct MenuBar {
     dark_text: bool, // the wallpaper behind the bar is bright, so the content is drawn black
     slots: Vec<Slot>,
     hover: Option<usize>,
+    light:BarLight,
     open: Option<usize>,  // its menu or flyout is up
     target: HWND,         // the last foreground window that isn't ours
     app_name: String,
+    profile: AppMenu,
+    target_pid: u32,
     names: HashMap<u32, String>,
     clock: String,
-    update: bool, // a newer release is out: dot on the logo, item in its menu
+
     battery: Option<(u8, bool, bool)>,
     net: Net,
     tracking: bool,
     dirty: bool,
     pub auto_hide_dock: bool,
+    pub effect: usize,
     solid_opt: bool,      // Settings: go solid while a maximized window is under the bar
     covered: bool,        // such a window is under the bar now
     solid_mix: f32,       // 0 = the usual bar, 1 = solid; crossfades to `covered`
@@ -474,10 +647,10 @@ impl MenuBar {
         watch_net();
         MenuBar {
             hwnd, shell: Shell::default(), dpi, screen_w: sw, screen_h: sh, appbar: false, hidden: false, over_app: false, tray, battery_pct,
-            ai, ai_gen: u64::MAX, ai_label: String::new(), ai_pct: None, ai_available: false, ai_active: false,
-            surface: None, dark_text: false, slots: Vec::new(), hover: None, open: None, target: HWND::default(),
-            app_name: "File Explorer".into(), names: HashMap::new(), clock: clock_text(), update: false, battery: b, net: n,
-            tracking: false, dirty: true, auto_hide_dock: false,
+            ai, ai_gen: u64::MAX, ai_pct: None, ai_available: false, ai_active: false,
+            surface: None, dark_text: false, slots: Vec::new(), light:BarLight::default(), hover: None, open: None, target: HWND::default(),
+            profile: AppMenu::Generic, target_pid:0, app_name: "File Explorer".into(), names: HashMap::new(), clock: clock_text(), battery: b, net: n,
+            tracking: false, dirty: true, auto_hide_dock: false, effect: 0,
             solid_opt: false, covered: false, solid_mix: 0.0, solid_dark: false, reduce_motion: false,
         }
     }
@@ -607,6 +780,15 @@ impl MenuBar {
             return;
         }
         self.target = h;
+        self.target_pid=pid;
+        let mut profile=AppMenu::detect(self.shell.process_info(pid).0.as_deref().unwrap_or(""));
+        if profile==AppMenu::Files {
+            let mut buf=[0u16;64];
+            let n=unsafe{GetClassNameW(h,&mut buf)} as usize;
+            if !matches!(String::from_utf16_lossy(&buf[..n]).as_str(),"CabinetWClass"|"ExploreWClass") {
+                profile=AppMenu::Generic;
+            }
+        }
         let name = match self.names.get(&pid) {
             Some(n) => n.clone(),
             None => {
@@ -631,7 +813,8 @@ impl MenuBar {
                 name
             }
         };
-        if name != self.app_name {
+        if name != self.app_name || self.profile!=profile {
+            self.profile=profile;
             self.app_name = name;
             self.dirty = true;
             self.render();
@@ -640,16 +823,16 @@ impl MenuBar {
 
     /// Clock every second; battery too; the network every 5 s.
     fn tick(&mut self) {
+        // The compositor owns the last presented frame. Recreate staging on demand.
+        if !self.tracking && self.open.is_none() && !self.light.ticking && !self.dirty {
+            self.surface=None;
+        }
         let c = clock_text();
         if c != self.clock {
             self.clock = c;
             self.dirty = true;
         }
-        let u = crate::update::available().is_some();
-        if u != self.update {
-            self.update = u;
-            self.dirty = true;
-        }
+
         let b = power();
         if b != self.battery {
             self.battery = b;
@@ -674,14 +857,10 @@ impl MenuBar {
         let Some(s) = crate::ai_usage::summary() else { return };
         let rate = s.active_rate();
         let pct = s.worst_pct();
-        let label = if let Some(r) = rate {
-            crate::i18n::fmt!("{}/s", "{}/秒", crate::ai_usage::compact(r))
-        } else {
-            pct.map(|p| format!("{p:.0}%")).unwrap_or_default()
-        };
+
         let available = s.providers().next().is_some();
-        if label != self.ai_label || pct != self.ai_pct || available != self.ai_available || rate.is_some() != self.ai_active {
-            self.ai_label = label;
+        if pct != self.ai_pct || available != self.ai_available || rate.is_some() != self.ai_active {
+
             self.ai_pct = pct;
             self.ai_available = available;
             self.ai_active = rate.is_some();
@@ -691,7 +870,14 @@ impl MenuBar {
 
     pub fn handle(&mut self, e: BarEv) -> Option<BarAct> {
         match e {
-            BarEv::Move(x) => {
+            BarEv::Down(x) => {
+                if self.light_slot(self.slot_at(x)).is_some(){
+                    self.light.down=true;
+                    self.hover=self.slot_at(x);
+                    self.paint_light();
+                }
+            }
+            BarEv::Move(x,y) => {
                 if !self.tracking {
                     let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
                     unsafe {
@@ -700,12 +886,21 @@ impl MenuBar {
                     self.tracking = true;
                 }
                 let h = self.slot_at(x);
-                if h != self.hover {
-                    self.hover = h;
-                    self.dirty = true;
-                }
+                let left=self.light_slot(h).is_some();
+                let was_left=self.light_slot(self.hover).is_some();
+                if h!=self.hover && (!left || !was_left) {self.dirty=true;}
+                self.hover=h;
+                if left {
+                    self.light.pointer=(x as f32/self.dpi as f32,y as f32/self.dpi as f32);
+                    if !self.light.ticking {
+                        self.light.ticking=unsafe{SetTimer(self.hwnd,TIMER_LIGHT,12,None)!=0};
+                        if !self.light.ticking {self.dirty=true;}
+                    }
+                } else {self.end_light();}
             }
+            BarEv::Timer(TIMER_LIGHT) => self.paint_light(),
             BarEv::Leave => {
+                self.end_light();
                 self.tracking = false;
                 if self.hover.is_some() {
                     self.hover = None;
@@ -713,6 +908,7 @@ impl MenuBar {
                 }
             }
             BarEv::Up(x) => {
+                self.light.down=false;
                 let i = self.slot_at(x)?;
                 return self.click(i);
             }
@@ -750,7 +946,7 @@ impl MenuBar {
             }
             BarEv::AppBar(2 /* ABN_FULLSCREENAPP */, _) => return Some(BarAct::Fullscreen),
             BarEv::AppBar(..) => {}
-            BarEv::UpdateDone => return self.update_done(),
+
             BarEv::Wallpaper => {
                 crate::gfx::forget_desktop();
                 crate::flyout::forget_backdrop();
@@ -863,7 +1059,7 @@ impl MenuBar {
             Extra::Battery => Item::Battery,
             Extra::Wifi => Item::Net,
             Extra::ControlCenter => Item::Cc,
-            Extra::Calendar => Item::Clock,
+            Extra::Calendar | Extra::Notifications => Item::Clock,
             Extra::Settings => Item::Logo,
             Extra::Launchpad => Item::Apps,
             Extra::Spotlight => Item::Search,
@@ -903,16 +1099,45 @@ impl MenuBar {
     // -------------------------------------------------------------- menus
 
     fn show_menu(&mut self, mut i: usize) -> Option<BarAct> {
+        let mut path = Vec::new();
         loop {
-            let (entries, acts) = self.menu_entries(self.slots[i].item);
+            let (entries, acts) = if path.is_empty() {
+                self.menu_entries(self.slots[i].item)
+            } else if matches!(self.slots[i].item, Item::Logo) {
+                let mut rows = vec![(Entry::item("‹  Rain & Snow"), Do::Parent), (Entry::Sep, Do::None)];
+                for (n, label) in crate::fly_settings::EFFECT_NAMES.iter().enumerate() {
+                    rows.push((Entry::item(*label).checked(self.effect == n), Do::Effect(n)));
+                }
+                split(rows)
+            } else {
+                let Item::Menu(name) = self.slots[i].item else { return None };
+                let Some(rows) = native_level(self.target, name, &path) else {
+                    path.pop();
+                    continue;
+                };
+                split(rows)
+            };
+            self.end_light();
             self.open = Some(i);
             self.dirty = true;
             self.render();
-            let result = menu::bar_popup(self.hwnd, &entries, self.px(self.slots[i].x), self.px(H) + 1, self.dpi);
+            let neighbour = |x| self.slot_at(x).is_some_and(|n| n!=i &&
+                matches!(self.slots[n].item, Item::Logo | Item::App | Item::Menu(_)));
+            let result = menu::bar_popup(self.hwnd, &entries, self.px(self.slots[i].x), self.px(H)+2, self.dpi, &neighbour);
             self.open = None;
             self.hover = None;
             self.dirty = true;
+            if let menu::MenuResult::Step(right) = result {
+                path.clear();
+                let n = self.slots.len();
+                for _ in 0..n {
+                    i = if right { (i + 1) % n } else { (i + n - 1) % n };
+                    if matches!(self.slots[i].item, Item::Logo | Item::App | Item::Menu(_)) { break; }
+                }
+                continue;
+            }
             if let menu::MenuResult::BarClick(x) = result {
+                path.clear();
                 if let Some(next) = self.slot_at(x).filter(|&next| next != i) {
                     if matches!(self.slots[next].item, Item::Logo | Item::App | Item::Menu(_)) {
                         i = next;
@@ -924,14 +1149,24 @@ impl MenuBar {
             }
             self.render();
             return match result {
-                menu::MenuResult::Chosen(row) => self.run(acts.into_iter().nth(row)?),
+                menu::MenuResult::Chosen(row) => match acts.into_iter().nth(row)? {
+                    Do::Child(index, label) => { path.push((index, label)); continue; }
+                    Do::Parent => { path.pop(); continue; }
+                    action => self.run(action),
+                },
                 _ => None,
             };
         }
     }
 
-    fn menu_entries(&self, item: Item) -> (Vec<Entry>, Vec<Do>) {
+    fn menu_entries(&mut self, item: Item) -> (Vec<Entry>, Vec<Do>) {
         let app = self.display_app_name().to_string();
+        if let Item::Menu(name) = item {
+            if self.target_ok() {
+                if let Some(rows) = native_menu(self.target, name) { return split(rows); }
+                if let Some(rows)=self.profile.commands(name) {return split(rows);}
+            }
+        }
         match item {
             Item::Logo => self.system_menu(),
             Item::App => split(vec![
@@ -971,15 +1206,32 @@ impl MenuBar {
                 (Entry::item("Zoom Out").gesture("Ctrl+-"), Do::Keys(&[VK_CONTROL, 0xBD])),
                 (Entry::item("Actual Size").gesture("Ctrl+0"), Do::Keys(&[VK_CONTROL, b'0'])),
             ]),
-            Item::Menu("Window") => split(vec![
-                (Entry::item("Minimize").gesture("Win+↓"), Do::Minimize),
-                (Entry::item("Zoom"), Do::Zoom),
-                (Entry::Sep, Do::None),
-                (Entry::item("Move to Left Half").gesture("Win+←"), Do::Keys(&[VK_LWIN, 0x25])),
-                (Entry::item("Move to Right Half").gesture("Win+→"), Do::Keys(&[VK_LWIN, 0x27])),
-                (Entry::Sep, Do::None),
-                (Entry::item("Mission Control").gesture("Win+Tab"), Do::KeysNow(&[VK_LWIN, 0x09])),
-            ]),
+            Item::Menu("Window") => {
+                let mut rows = vec![
+                    (Entry::item("Minimize").gesture("Win+↓"), Do::Minimize),
+                    (Entry::item("Zoom"), Do::Zoom),
+                    (Entry::Sep, Do::None),
+                    (Entry::item("Move to Left Half").gesture("Win+←"), Do::Keys(&[VK_LWIN, 0x25])),
+                    (Entry::item("Move to Right Half").gesture("Win+→"), Do::Keys(&[VK_LWIN, 0x27])),
+                    (Entry::Sep, Do::None),
+                    (Entry::item("Mission Control"), Do::Overview),
+                    (Entry::item("通知中心").gesture("Ctrl+Alt+N"), Do::Notifications),
+                    (Entry::item("Show Desktop").gesture("Win+D"), Do::KeysNow(&[VK_LWIN, b'D'])),
+                    (Entry::item("New Desktop").gesture("Win+Ctrl+D"), Do::KeysNow(&[VK_LWIN, VK_CONTROL, b'D'])),
+                    (Entry::item("Previous Desktop").gesture("Win+Ctrl+←"), Do::KeysNow(&[VK_LWIN, VK_CONTROL, 0x25])),
+                    (Entry::item("Next Desktop").gesture("Win+Ctrl+→"), Do::KeysNow(&[VK_LWIN, VK_CONTROL, 0x27])),
+                ];
+                if self.target_ok() {
+                    let pid = shell::window_pid(self.target);
+                    let windows = self.shell.app_windows();
+                    for (n, w) in windows.iter().filter(|w| w.pid == pid && !w.title.is_empty()).take(8).enumerate() {
+                        if n == 0 { rows.push((Entry::Sep, Do::None)); }
+                        let title: String = w.title.chars().take(48).collect();
+                        rows.push((Entry::named(title).checked(w.hwnd == self.target), Do::Raise(w.hwnd, pid)));
+                    }
+                }
+                split(rows)
+            },
             Item::Menu(_) => split(vec![
                 (Entry::item(crate::i18n::fill("{} Help", &app)).gesture("F1"), Do::Keys(&[0x70])),
                 (Entry::item("Windows Tips"), Do::Launch("ms-get-started:")),
@@ -991,12 +1243,11 @@ impl MenuBar {
     fn system_menu(&self) -> (Vec<Entry>, Vec<Do>) {
         split(vec![
             (Entry::item("About This PC"), Do::Launch("ms-settings:about")),
-            match crate::update::available() {
-                Some((v, _)) => (Entry::item(crate::i18n::fill("Update Available: MacDock {}…", &v.to_string())), Do::OpenUpdate),
-                None => (Entry::item("Check for MacDock Updates…"), Do::CheckUpdate),
-            },
+
             (Entry::Sep, Do::None),
             (Entry::item("System Settings…"), Do::Launch("ms-settings:")),
+            (Entry::item("Edit Widgets…"), Do::Widgets),
+            (Entry::item("Rain & Snow").gesture("›"), Do::Child(0, String::new())),
             (Entry::item("Microsoft Store…"), Do::Launch("ms-windows-store:")),
             (Entry::Sep, Do::None),
             (Entry::item("Force Quit…").gesture("Ctrl+Shift+Esc"), Do::Launch("taskmgr.exe")),
@@ -1012,39 +1263,60 @@ impl MenuBar {
             (Entry::item("Show Tray Icons").checked(self.tray), Do::Opt(BarOpt::TrayIcons)),
             (Entry::Sep, Do::None),
             (Entry::item("Automatically Hide Dock").checked(self.auto_hide_dock), Do::AutoHide),
-            (Entry::item("Open MacDock at Login").checked(at_login()), Do::Login),
-            (Entry::item("MacDock Settings…"), Do::Settings),
-            (Entry::item("Quit MacDock"), Do::Quit),
+            (Entry::item("Open Dock at Login").checked(at_login()), Do::Login),
+            (Entry::item("Dock Settings…"), Do::Settings),
+            (Entry::item("Quit Dock"), Do::Quit),
         ])
     }
 
     fn target_ok(&self) -> bool {
-        !self.target.0.is_null() && unsafe { IsWindow(self.target) }.as_bool()
+        !self.target.0.is_null() && unsafe { IsWindow(self.target) }.as_bool() && self.target_pid!=0 && shell::window_pid(self.target)==self.target_pid
     }
 
     fn run(&mut self, d: Do) -> Option<BarAct> {
         match d {
-            Do::None => {}
+            Do::None | Do::Child(..) | Do::Parent => {}
+            Do::Native(hwnd, pid, name, index, id, label, path) => {
+                // Native File > Exit must have the same guard as the Dock.
+                let command = label.split('\t').next().unwrap_or("").replace('&', "").to_lowercase();
+                if ["exit", "quit", "退出", "結束", "关闭所有", "close all"].iter().any(|s| command.starts_with(s)) {
+                    let app = self.display_app_name();
+                    if !confirm(self.hwnd, &crate::i18n::fmt!("Run {command} for {app}?", "确定对 {app} 执行“{command}”吗？")) { return None; }
+                }
+                // Recheck identity, command and enabled state after the popup.
+                if hwnd == self.target && self.target_ok() && shell::window_pid(hwnd) == pid {
+                    if let Some(rows) = native_level(hwnd, name, &path) {
+                        if matches!(rows.get(index), Some((_, Do::Native(_, _, _, _, now, text, _))) if *now == id && *text == label) {
+                            unsafe { let _ = PostMessageW(hwnd, WM_COMMAND, WPARAM(id as usize), LPARAM(0)); }
+                        }
+                    }
+                }
+            }
             Do::Keys(k) => {
                 // hand focus back to the app the user was in, then send it the shortcut
                 if self.target_ok() {
                     shell::activate(self.target);
-                    std::thread::sleep(Duration::from_millis(90));
-                    key(k);
+                    if unsafe { GetForegroundWindow() } == self.target { key(k); }
                 }
             }
+            Do::Raise(h, pid) => if pid != 0 && shell::window_pid(h) == pid { shell::activate(h); },
+            Do::Overview => return Some(BarAct::Overview),
+            Do::Notifications =>return Some(BarAct::Flyout(Extra::Notifications,0,unsafe{GetSystemMetrics(SM_CXSCREEN)}-10)),
             Do::KeysNow(k) => key(k),
             Do::Launch(t) => shell::launch(t),
             Do::HideApp | Do::QuitApp | Do::HideOthers => {
                 if self.target_ok() {
                     let pid = shell::window_pid(self.target);
-                    for w in self.shell.app_windows() {
-                        match d {
-                            Do::HideApp if w.pid == pid => shell::minimize(w.hwnd),
-                            Do::HideOthers if w.pid != pid => shell::minimize(w.hwnd),
-                            Do::QuitApp if w.pid == pid => shell::close(w.hwnd),
-                            _ => {}
+                    let others = matches!(d, Do::HideOthers);
+                    let wins: Vec<_> = self.shell.app_windows().into_iter()
+                        .filter(|w| (w.pid != pid) == others).map(|w| w.hwnd).collect();
+                    if matches!(d, Do::QuitApp) {
+                        if crate::dock::confirm_close_all(self.hwnd, self.display_app_name(), wins.len()) {
+                            for h in wins { if shell::window_pid(h) == pid { shell::close(h); } }
                         }
+                    } else {
+                        crate::genie::remember_hidden(&wins);
+                        crate::genie::minimize_all(&wins);
                     }
                 }
             }
@@ -1067,7 +1339,13 @@ impl MenuBar {
                 }
             }
             Do::Sleep => unsafe {
-                let _ = SetSuspendState(false, false, false);
+                if let Err(err) = with_sleep_privilege(|| {
+                    if SetSuspendState(false, false, false).as_bool() { Ok(()) }
+                    else { Err(windows::core::Error::from_win32()) }
+                }) {
+                    let msg: Vec<u16> = format!("Windows 未能进入睡眠。\n{err}").encode_utf16().chain(Some(0)).collect();
+                    MessageBoxW(self.hwnd, windows::core::PCWSTR(msg.as_ptr()), w!("Dock"), MB_OK | MB_ICONWARNING | MB_TOPMOST);
+                }
             },
             Do::Restart => {
                 if confirm(self.hwnd, crate::i18n::t("Restart now?")) {
@@ -1099,88 +1377,25 @@ impl MenuBar {
                 return Some(BarAct::Option(o, on));
             }
             Do::Login => toggle_login(),
+            Do::Widgets => push(Ev::Settings(crate::fly_settings::Change::EditWidgets(usize::MAX))),
+            Do::Effect(n) => push(Ev::Settings(crate::fly_settings::Change::Set(crate::fly_settings::Key::Snow,n as f64,true))),
             Do::Settings => return Some(BarAct::OpenSettings),
-            Do::OpenUpdate => {
-                if let Some((v, url)) = crate::update::available() {
-                    return self.offer_update(&v, &url);
-                }
-            }
-            Do::CheckUpdate => {
-                let cur = crate::update::CURRENT;
-                match crate::update::check() {
-                    Ok(Some((v, url))) => {
-                        self.update = true;
-                        return self.offer_update(&v, &url);
-                    }
-                    Ok(None) => inform(self.hwnd, &crate::i18n::fmt!("MacDock {cur} is the latest version.", "MacDock {cur} 已是最新版本。")),
-                    Err(e) => inform(self.hwnd, &crate::i18n::fmt!("Could not check for updates: {e}.", "检查更新失败：{e}。")),
-                }
-                self.update = crate::update::available().is_some();
-                self.dirty = true;
-                self.render();
-            }
-            Do::Quit => return Some(BarAct::Quit),
+
+            Do::Quit => if crate::dock::confirm_exit(self.hwnd) { return Some(BarAct::Quit); },
         }
         None
     }
 
-    /// "Install and restart" (the exe is swapped in place, see update::install), or the release page.
-    fn offer_update(&mut self, v: &str, url: &str) -> Option<BarAct> {
-        let cur = crate::update::CURRENT;
-        let q = crate::i18n::fmt!("MacDock {v} is available (you have {cur}).
 
-Install it now? MacDock downloads it, checks it and restarts.
-
-Yes: install and restart
-No: open the release page", "发现新版本 MacDock {v}，当前版本为 {cur}。
-
-是否立即安装？MacDock 将下载并校验更新，然后重新启动。
-
-是：安装并重启
-否：打开发布页面");
-        let t = shell::wide(&q);
-        let answer = unsafe { MessageBoxW(self.hwnd, windows::core::PCWSTR(t.as_ptr()), w!("MacDock"), MB_YESNOCANCEL | MB_ICONQUESTION | MB_TOPMOST) };
-        if answer == IDNO {
-            shell::launch(url);
-        }
-        if answer != IDYES {
-            return None;
-        }
-        // the download takes seconds: a worker does it and posts WM_UPDATE_DONE back, so the bar and dock keep going
-        let (h, v, url) = (self.hwnd.0 as isize, v.to_string(), url.to_string());
-        if !crate::update::begin_install() {
-            return None; // one is already on its way
-        }
-        std::thread::spawn(move || {
-            let r = crate::update::install(&v);
-            crate::update::finish_install(r.map(|()| v.clone()).map_err(|e| (v, url, e)));
-            unsafe {
-                let _ = PostMessageW(HWND(h as *mut _), WM_UPDATE_DONE, WPARAM(0), LPARAM(0));
-            }
-        });
-        None
-    }
-
-    fn update_done(&mut self) -> Option<BarAct> {
-        match crate::update::take_install()? {
-            Ok(_) => Some(BarAct::Restart),
-            Err((v, url, e)) => {
-                if confirm(self.hwnd, &crate::i18n::fmt!("Could not install MacDock {v}: {e}.
-
-Open the release page to update by hand?", "安装 MacDock {v} 失败：{e}。
-
-是否打开发布页面手动更新？")) {
-                    shell::launch(&url);
-                }
-                None
-            }
-        }
-    }
 
     // -------------------------------------------------------------- layout and drawing
 
     fn display_app_name(&self) -> &str {
-        if self.app_name == "File Explorer" { crate::i18n::t("File Explorer") } else { &self.app_name }
+        match (self.app_name.as_str(), crate::i18n::lang()) {
+            ("File Explorer", crate::i18n::Lang::ZhCn) => "访达",
+            ("File Explorer", _) => crate::i18n::t("File Explorer"),
+            _ => &self.app_name,
+        }
     }
 
     fn font(&self, weight: i32) -> Font {
@@ -1206,27 +1421,29 @@ Open the release page to update by hand?", "安装 MacDock {v} 失败：{e}。
     /// Content width (DIPs) of each item.
     fn content_w(&self, it: Item) -> f64 {
         match it {
-            Item::Logo => 13.0,
+            Item::Logo => 15.0,
             Item::App => self.text_w(self.display_app_name(), self.font(600)),
-            Item::Menu(m) => self.text_w(crate::i18n::t(m), self.font(400)),
-            Item::Chevron => self.text_w("\u{E70E}", self.glyph_font(11.0)),
-            Item::Ai => 14.0 + if self.ai_label.is_empty() { 0.0 } else { 5.0 + self.text_w(&self.ai_label, self.font(400)) },
+            Item::Menu(m) => self.text_w(bar_caption(m), self.font(500)),
+            Item::Chevron => 18.,
+            Item::Ai => 19.,
             Item::Battery => {
                 let t = self.battery_text();
                 if t.is_empty() { 26.0 } else { self.text_w(&t, self.font(400)) + 6.0 + 26.0 }
             }
             Item::Net => if matches!(self.net, Net::WifiLimited | Net::WiredLimited) { 17.0 + NET_BANG } else { 17.0 },
             Item::Search => self.text_w("\u{E721}", self.glyph_font(GLYPH_PX)),
-            Item::Apps => self.text_w("\u{F0E2}", self.glyph_font(GLYPH_PX)),
-            Item::Cc => 17.0,
-            Item::Clock => self.text_w(&self.clock, self.font(400)),
+            Item::Apps => 16.,
+            Item::Cc => 19.0,
+            Item::Clock => self.text_w(&self.clock, self.font(500)),
         }
     }
 
     fn layout(&mut self) {
         let mut slots = Vec::new();
         let mut x = SIDE;
-        for it in [Item::Logo, Item::App, Item::Menu("File"), Item::Menu("Edit"), Item::Menu("View"), Item::Menu("Window"), Item::Menu("Help")] {
+        for it in [Item::Logo, Item::App, Item::Menu("File"), Item::Menu("Edit"), Item::Menu("View")].into_iter()
+            .chain(self.profile.titles().iter().copied().map(Item::Menu))
+            .chain([Item::Menu("Window"),Item::Menu("Help")]) {
             let w = self.content_w(it) + PAD_X * 2.0;
             slots.push(Slot { item: it, x: x + GAP, w });
             x += w + GAP * 2.0;
@@ -1245,11 +1462,58 @@ Open the release page to update by hand?", "安装 MacDock {v} 失败：{e}。
         let mut x = self.screen_w - SIDE;
         for it in right.into_iter().rev() {
             let w = self.content_w(it) + PAD_X * 2.0;
-            x -= w + GAP;
+            let gap=if matches!(it,Item::Clock|Item::Battery){2.5}else{0.5};
+            x -= w + gap;
             slots.push(Slot { item: it, x, w });
-            x -= GAP;
+            x -= gap;
         }
+        // Right-hand status controls take priority over trailing menus on narrow displays.
+        slots.retain(|s| !matches!(s.item, Item::Menu(_) | Item::App) || s.x + s.w + GAP <= x);
         self.slots = slots;
+    }
+
+    fn light_slot(&self,i:Option<usize>)->Option<(f32,f32)> {
+        if self.open.is_some() || self.hidden {return None;}
+        let s=self.slots.get(i?)?;
+        Some((s.x as f32,s.w as f32))
+    }
+
+    fn end_light(&mut self){
+        if self.light.ticking {unsafe{let _=KillTimer(self.hwnd,TIMER_LIGHT);}}
+        self.light=BarLight::default();
+    }
+
+    // A short-lived strip cache avoids relayout, font rasterization and shadow blur per move.
+    fn paint_light(&mut self) {
+        let Some((x,w))=self.light_slot(self.hover).filter(|_|!self.hidden && self.open.is_none()) else{
+            self.end_light();return
+        };
+        let Some((sf,bg))=self.surface.as_mut().zip(self.light.base.as_ref()) else{
+            self.end_light();self.dirty=true;return
+        };
+        let (a,b)=self.light.capsule.unwrap_or((x,w));
+        let snap=self.reduce_motion || (x-a).abs()>150. || !self.light.ticking || (x-a).abs()+(w-b).abs()<0.42;
+        let (u,v)=if snap {(x,w)}else{(a+(x-a)*0.47,b+(w-b)*0.47)};
+        self.light.capsule=Some((u,v));
+        if snap && self.light.ticking {
+            unsafe{let _=KillTimer(self.hwnd,TIMER_LIGHT);}
+            self.light.ticking=false;
+        }
+        sf.bytes().copy_from_slice(bg.data());
+        let d=self.dpi as f32;
+        let tf=Transform::from_scale(d,d);
+        let cut=if self.light.down {2.}else{0.};
+        let rect=(u+cut,2.+cut*0.5,v-cut*2.,H as f32-4.-cut);
+        let dark=!self.over_app && if self.solid_mix>=0.5 {!self.solid_dark}else{self.dark_text};
+        let mut pm=sf.pixmap();
+        if let Some(path)=gfx::rrect(rect.0,rect.1,rect.2,rect.3,13.) {
+            let mut ink=Paint{anti_alias:true,..Default::default()};
+            ink.set_color(if dark{Color::from_rgba8(28,17,10,31)}else{Color::from_rgba8(255,255,255,34)});
+            pm.fill_path(&path,&ink,FillRule::Winding,tf,None);
+            gfx::glass_light(&mut pm,tf,rect,13.,self.light.pointer,58.,
+                (220,237,255,if self.light.down{82}else{44}),168);
+        }
+        sf.present(self.hwnd,0,0);
     }
 
     pub fn render(&mut self) {
@@ -1283,9 +1547,9 @@ Open the release page to update by hand?", "安装 MacDock {v} 失败：{e}。
         }
         let mut content = Pixmap::new(w, h).unwrap();
         for (i, s) in self.slots.iter().enumerate() {
-            let lit = if self.open == Some(i) { 0x40 } else if self.hover == Some(i) { 0x30 } else { 0 };
+            let lit = if self.open == Some(i) { 0x52 } else { 0 };
             if lit > 0 {
-                if let Some(p) = gfx::rrect(s.x as f32 * dpi, 3.0 * dpi, s.w as f32 * dpi, (H as f32 - 6.0) * dpi, 5.0 * dpi) {
+                if let Some(p) = gfx::rrect(s.x as f32 * dpi, 2.0 * dpi, s.w as f32 * dpi, (H as f32 - 4.0) * dpi, 13.0 * dpi) {
                     let mut paint = Paint::default();
                     if text_dark {
                         paint.set_color_rgba8(0, 0, 0, lit / 2);
@@ -1301,50 +1565,63 @@ Open the release page to update by hand?", "安装 MacDock {v} 失败：{e}。
             match s.item {
                 Item::Logo => {
                     draw_logo(&mut content, cx, mid, dpi);
-                    if self.update {
-                        // update available: a small blue dot on the logo's top-right corner, like a badge
-                        if let Some(p) = tiny_skia::PathBuilder::from_circle(cx + 13.0 * dpi, mid - 6.5 * dpi, 3.2 * dpi) {
-                            let mut paint = Paint::default();
-                            paint.set_color_rgba8(0xFF, 0x84, 0x0A, 0xFF); // BGRA: #0A84FF
-                            paint.anti_alias = true;
-                            content.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+
+                }
+                Item::App => self.draw_text(&mut content, self.display_app_name(), self.font(600), cx, mid),
+                Item::Menu(m) => self.draw_text(&mut content, bar_caption(m), self.font(500), cx, mid),
+                Item::Chevron => {
+                    if let Some(path)=gfx::rrect(cx+0.8*dpi,mid-5.2*dpi,16.4*dpi,10.4*dpi,5.2*dpi) {
+                        content.stroke_path(&path,&white(245),&Stroke{width:1.45*dpi,..Default::default()},Transform::identity(),None);
+                    }
+                    for dx in [5.2,9.,12.8] {
+                        if let Some(dot)=PathBuilder::from_circle(cx+dx*dpi,mid,1.05*dpi) {
+                            content.fill_path(&dot,&white(255),FillRule::Winding,Transform::identity(),None);
                         }
                     }
                 }
-                Item::App => self.draw_text(&mut content, self.display_app_name(), self.font(600), cx, mid),
-                Item::Menu(m) => self.draw_text(&mut content, crate::i18n::t(m), self.font(400), cx, mid),
-                Item::Chevron => self.draw_text(&mut content, "\u{E70E}", self.glyph_font(11.0), cx, mid),
-                Item::Ai => {
-                    draw_ai_ring(&mut content, cx + 7.0 * dpi, mid, 6.0 * dpi, dpi, self.ai_pct, self.ai_active);
-                    if !self.ai_label.is_empty() {
-                        self.draw_text(&mut content, &self.ai_label, self.font(400), cx + 19.0 * dpi, mid);
-                    }
-                }
+                Item::Ai => draw_activity(&mut content,cx,mid,dpi,self.ai_pct,self.ai_active),
                 Item::Battery => {
                     let t = self.battery_text();
                     self.draw_text(&mut content, &t, self.font(400), cx, mid);
-                    let gx = if t.is_empty() { cx } else { cx + (self.text_w(&t, self.font(400)) as f32 + 6.0) * dpi };
+                    let gx = cx + if t.is_empty(){0.}else{(self.text_w(&t,self.font(400)) as f32+6.)*dpi};
                     if let Some((pct, ac, charging)) = self.battery {
-                        draw_battery(&mut content, gx, mid - 6.25 * dpi + 1.0 * dpi, 26.0 * dpi, 12.5 * dpi, pct, ac, charging);
+                        draw_battery(&mut content, gx, mid - 6.25 * dpi, 26.0 * dpi, 12.5 * dpi, pct, ac, charging);
                     }
                 }
                 Item::Net => match self.net {
-                    Net::Wired => self.draw_text(&mut content, "\u{E839}", self.glyph_font(GLYPH_PX), cx, mid),
+                    Net::Wired => draw_wired(&mut content,cx,mid,dpi),
                     Net::Wifi(b) => draw_wifi(&mut content, cx, mid - 6.25 * dpi, 17.0 * dpi, 12.5 * dpi, b, false),
                     Net::WifiLimited => {
                         draw_wifi(&mut content, cx, mid - 6.25 * dpi, 17.0 * dpi, 12.5 * dpi, 0, true);
                         draw_bang(&mut content, cx + (17.0 + NET_BANG as f32 * 0.55) * dpi, mid - 6.25 * dpi, 12.5 * dpi);
                     }
                     Net::WiredLimited => {
-                        self.draw_text(&mut content, "\u{E839}", self.glyph_font(GLYPH_PX), cx, mid);
+                        draw_wired(&mut content,cx,mid,dpi);
                         draw_bang(&mut content, cx + (17.0 + NET_BANG as f32 * 0.55) * dpi, mid - 6.25 * dpi, 12.5 * dpi);
                     }
                     Net::Off => draw_wifi_slashed(&mut content, cx, mid - 6.25 * dpi, 17.0 * dpi, 12.5 * dpi),
                 },
-                Item::Search => self.draw_text(&mut content, "\u{E721}", self.glyph_font(GLYPH_PX), cx, mid),
-                Item::Apps => self.draw_text(&mut content, "\u{F0E2}", self.glyph_font(GLYPH_PX), cx, mid),
+                Item::Search => {
+                    let stroke = Stroke { width: 1.65*dpi, line_cap:LineCap::Round, ..Default::default() };
+                    if let Some(p) = PathBuilder::from_circle(cx+6.*dpi,mid-1.2*dpi,4.95*dpi) {
+                        content.stroke_path(&p,&white(255),&stroke,Transform::identity(),None);
+                    }
+                    let mut handle=PathBuilder::new();
+                    handle.move_to(cx+9.7*dpi,mid+2.5*dpi);
+                    handle.line_to(cx+13.4*dpi,mid+6.2*dpi);
+                    if let Some(p)=handle.finish() {
+                        content.stroke_path(&p,&white(255),&stroke,Transform::identity(),None);
+                    }
+                },
+                Item::Apps => {
+                    for i in 0..9 {
+                        if let Some(p)=gfx::rrect(cx+(0.5+(i%3) as f32*5.5)*dpi,mid+((i/3) as f32*5.5-7.5)*dpi,4.*dpi,4.*dpi,1.3*dpi) {
+                            content.fill_path(&p,&white(255),FillRule::Winding,Transform::identity(),None);
+                        }
+                    }
+                }
                 Item::Cc => draw_cc(&mut content, cx, mid, dpi),
-                Item::Clock => self.draw_text(&mut content, &self.clock, self.font(400), cx, mid),
+                Item::Clock => self.draw_text(&mut content, &self.clock, self.font(500), cx, mid),
             }
         }
         if text_dark {
@@ -1365,6 +1642,11 @@ Open the release page to update by hand?", "安装 MacDock {v} 失败：{e}。
             pm.draw_pixmap(0, (0.5 * dpi).round() as i32, shadow.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         }
         pm.draw_pixmap(0, 0, content.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        if self.open.is_none() && self.light_slot(self.hover).is_some() && self.surface.is_some() {
+            self.light.base=Some(pm);
+            self.paint_light();
+            return
+        }
         if let Some(sf) = self.surface.as_mut() {
             // replace, not blend: the surface still holds the last frame
             let copy = PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() };
@@ -1395,7 +1677,119 @@ Open the release page to update by hand?", "安装 MacDock {v} 失败：{e}。
     }
 }
 
+fn menu_title(text: &str, name: &str) -> bool {
+    let title = text.split(['(', '（']).next().unwrap_or("").replace('&', "");
+    let title = title.trim();
+    title.eq_ignore_ascii_case(name) || matches!((title, name),
+        ("文件" | "檔案", "File") | ("编辑" | "編輯", "Edit") | ("查看" | "视图" | "檢視", "View") |
+        ("窗口" | "視窗", "Window") | ("帮助" | "說明", "Help"))
+}
+
+#[test]
+fn native_menu_mnemonics() {
+    assert!(menu_title("&File", "File"));
+    assert!(menu_title("编辑(&E)", "Edit"));
+    assert!(!menu_title("File History", "File"));
+}
+
+#[test]
+fn reads_win32_commands_without_executing_them() {
+    unsafe {
+        let root = CreateMenu().unwrap();
+        let file = CreatePopupMenu().unwrap();
+        AppendMenuW(root, MF_POPUP, file.0 as usize, w!("&File")).unwrap();
+        AppendMenuW(file, MF_STRING | MF_CHECKED, 7, w!("&Open\tCtrl+O")).unwrap();
+        AppendMenuW(file, MF_SEPARATOR, 0, None).unwrap();
+        AppendMenuW(file, MF_STRING | MF_GRAYED, 8, w!("Save")).unwrap();
+        let sub = CreatePopupMenu().unwrap();
+        AppendMenuW(sub, MF_STRING, 12, w!("Document")).unwrap();
+        AppendMenuW(file, MF_POPUP, sub.0 as usize, w!("Recent")).unwrap();
+        let hwnd = CreateWindowExW(WINDOW_EX_STYLE::default(), w!("STATIC"), None, WS_OVERLAPPEDWINDOW,
+            0, 0, 100, 100, None, root, None, None).unwrap();
+        let rows = native_menu(hwnd, "File").unwrap();
+        assert!(native_menu(hwnd, "Edit").is_none());
+        assert!(matches!(rows[3].1, Do::Child(3, _)));
+        let child = native_level(hwnd, "File", &[(3, "Recent".into())]).unwrap();
+        assert!(matches!(child[0].1, Do::Parent));
+        assert!(matches!(child[1].1, Do::Native(_, _, _, 1, 12, _, _)));
+        assert!(native_level(hwnd, "File", &[(3, "Changed".into())]).is_none());
+        DestroyWindow(hwnd).unwrap();
+        assert!(matches!(&rows[0], (Entry::Item { text, gesture, checked: true, .. }, Do::Native(_, _, _, 0, 7, _, _)) if text == "Open" && gesture == "Ctrl+O"));
+        assert!(matches!(rows[1], (Entry::Sep, Do::None)));
+        assert!(matches!(rows[2], (Entry::Item { enabled: false, .. }, Do::None)));
+    }
+}
+
+// Only inspect a submenu when requested. Revalidate every ancestor on dispatch.
+fn native_menu(hwnd: HWND, name: &'static str) -> Option<Vec<(Entry, Do)>> {
+    native_level(hwnd, name, &[])
+}
+
+fn native_level(hwnd: HWND, name: &'static str, path: &[(i32, String)]) -> Option<Vec<(Entry, Do)>> {
+    unsafe {
+        let root = GetMenu(hwnd);
+        if root.0.is_null() { return None; }
+        let text = |m, i| {
+            let mut buf = [0u16; 256];
+            let n = GetMenuStringW(m, i, Some(&mut buf), MF_BYPOSITION);
+            (n > 0 && n < 255).then(|| String::from_utf16_lossy(&buf[..n as usize]))
+        };
+        let pos = (0..GetMenuItemCount(root).min(32)).find(|&i| text(root, i as u32).is_some_and(|s| menu_title(&s, name)))?;
+        if GetMenuState(root, pos as u32, MF_BYPOSITION) & (MF_DISABLED.0 | MF_GRAYED.0) != 0 {
+            return Some(vec![(Entry::item(name).enabled(false), Do::None)]);
+        }
+        let mut menu = GetSubMenu(root, pos);
+        if menu.0.is_null() || path.len() > 8 { return None; }
+        for (i, label) in path {
+            let state = GetMenuState(menu, *i as u32, MF_BYPOSITION);
+            if state & (MF_DISABLED.0 | MF_GRAYED.0) != 0 || text(menu, *i as u32)? != *label { return None; }
+            menu = GetSubMenu(menu, *i);
+            if menu.0.is_null() { return None; }
+        }
+        let count = GetMenuItemCount(menu);
+        if !(1..=20).contains(&count) { return None; }
+        let pid = shell::window_pid(hwnd);
+        let mut rows = Vec::new();
+        if let Some((_, parent)) = path.last() {
+            rows.push((Entry::named(parent.replace('&', "")).gesture("‹"), Do::Parent));
+        }
+        for i in 0..count {
+            let state = GetMenuState(menu, i as u32, MF_BYPOSITION);
+            if state == u32::MAX { return None; }
+            if state & MF_POPUP.0 != 0 {
+                let label = text(menu, i as u32)?;
+                let enabled = path.len() < 8 && state & (MF_DISABLED.0 | MF_GRAYED.0) == 0;
+                rows.push((Entry::named(label.replace('&', "")).gesture("›").enabled(enabled),
+                    if enabled { Do::Child(i, label) } else { Do::None }));
+                continue;
+            }
+            if state & MF_OWNERDRAW.0 != 0 { return None; }
+            if state & MF_SEPARATOR.0 != 0 {
+                rows.push((Entry::Sep, Do::None));
+                continue;
+            }
+            let id = GetMenuItemID(menu, i);
+            if !(1..=65535).contains(&id) { return None; }
+            let raw = text(menu, i as u32)?;
+            let (label, keys) = raw.split_once('\t').unwrap_or((&raw, ""));
+            let enabled = state & (MF_DISABLED.0 | MF_GRAYED.0) == 0;
+            let entry = Entry::named(label.replace("&&", "\0").replace('&', "").replace('\0', "&"))
+                .gesture(keys).checked(state & MF_CHECKED.0 != 0).enabled(enabled);
+            rows.push((entry, if enabled { Do::Native(hwnd, pid, name, rows.len(), id, raw, path.to_vec()) } else { Do::None }));
+        }
+        Some(rows)
+    }
+}
+
 enum Do {
+    Widgets,
+    Effect(usize),
+    Notifications,
+    Overview,
+    Native(HWND, u32, &'static str, usize, u32, String, Vec<(i32, String)>),
+    Raise(HWND, u32),
+    Child(i32, String),
+    Parent,
     None,
     Keys(&'static [u8]),
     KeysNow(&'static [u8]),
@@ -1414,8 +1808,7 @@ enum Do {
     Opt(BarOpt),
     Login,
     Settings,
-    OpenUpdate,
-    CheckUpdate,
+
     Quit,
 }
 
@@ -1492,31 +1885,41 @@ unsafe fn covers(h: HWND, m: RECT, bar_px: i32, primary: windows::Win32::Graphic
 }
 
 fn draw_logo(pm: &mut Pixmap, x: f32, mid: f32, dpi: f32) {
-    let s = 13.0 * dpi;
-    let cell = s / 2.0;
-    let m = 0.6 * dpi;
-    for (i, j) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
-        if let Some(r) = Rect::from_xywh(x + i * cell + m, mid - s / 2.0 + j * cell + m, cell - 2.0 * m, cell - 2.0 * m) {
-            pm.fill_rect(r, &white(255), Transform::identity(), None);
-        }
+    let mut p = PathBuilder::new();
+    p.move_to(7.4,4.8);
+    p.cubic_to(9.5,4.3,11.6,2.6,14.3,5.6);
+    p.cubic_to(11.4,7.3,11.7,11.1,14.8,12.3);
+    p.cubic_to(14.2,14.1,12.5,17.5,10.7,17.4);
+    p.cubic_to(9.4,17.4,8.9,16.6,7.4,16.6);
+    p.cubic_to(6.1,16.6,5.1,17.6,4.1,17.4);
+    p.cubic_to(1.8,17.1,-0.1,12.4,0.1,9.0);
+    p.cubic_to(0.2,5.6,2.5,3.7,4.6,4.0);
+    p.cubic_to(5.7,4.1,6.6,4.7,7.4,4.8);
+    p.close();
+    p.move_to(7.3,4.0);
+    p.cubic_to(7.0,2.2,8.9,0.1,11.0,0.0);
+    p.cubic_to(11.1,2.1,9.4,4.1,7.3,4.0);
+    p.close();
+    if let Some(path)=p.finish() {
+        pm.fill_path(&path,&white(255),FillRule::Winding,
+            Transform::from_scale(dpi,dpi).post_translate(x.round(),(mid-9.1*dpi).round()),None);
     }
 }
 
 /// Two switch pills, knob left in the top one and right in the bottom one.
 fn draw_cc(pm: &mut Pixmap, x: f32, mid: f32, dpi: f32) {
-    let (w, h, gap) = (17.0 * dpi, 7.0 * dpi, 2.0 * dpi);
+    let (w, h, gap) = (19.0 * dpi, 6.9 * dpi, 2.2 * dpi);
     let top = mid - (h * 2.0 + gap) / 2.0;
-    let stroke = Stroke { width: 1.3 * dpi, ..Default::default() };
     for i in 0..2 {
-        let y = top + i as f32 * (h + gap);
-        let sw = stroke.width / 2.0;
-        if let Some(p) = gfx::rrect(x + sw, y + sw, w - stroke.width, h - stroke.width, h / 2.0 - sw) {
-            pm.stroke_path(&p, &white(255), &stroke, Transform::identity(), None);
+        let y=top+i as f32*(h+gap);
+        if let Some(p)=gfx::rrect(x,y,w,h,h/2.) {
+            pm.fill_path(&p,&white(255),FillRule::Winding,Transform::identity(),None);
         }
-        let r = 1.8 * dpi;
-        let cx = if i == 0 { x + 1.2 * dpi + stroke.width + r } else { x + w - 1.2 * dpi - stroke.width - r };
-        if let Some(c) = PathBuilder::from_circle(cx, y + h / 2.0, r) {
-            pm.fill_path(&c, &white(255), FillRule::Winding, Transform::identity(), None);
+        let cx=if i==0 {x+h/2.} else {x+w-h/2.};
+        if let Some(p)=PathBuilder::from_circle(cx,y+h/2.,2.28*dpi) {
+            let mut hole=white(255);
+            hole.blend_mode=tiny_skia::BlendMode::Clear;
+            pm.fill_path(&p,&hole,FillRule::Winding,Transform::identity(),None);
         }
     }
 }
@@ -1578,39 +1981,42 @@ pub fn draw_wifi_slashed(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32) {
     }
 }
 
-/// AI usage: a ring filled to the worst limit's percentage (colour by level), a dot in the middle while tokens burn.
-fn draw_ai_ring(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, dpi: f32, pct: Option<f64>, live: bool) {
-    let sw = 1.9 * dpi;
-    let ring = |pm: &mut Pixmap, from: f32, to: f32, paint: &Paint| {
-        let mut pb = PathBuilder::new();
-        let n = ((to - from) / 0.12).ceil().max(2.0) as usize;
-        for i in 0..=n {
-            let t = from + (to - from) * i as f32 / n as f32;
-            let (x, y) = (cx + r * t.sin(), cy - r * t.cos());
-            if i == 0 {
-                pb.move_to(x, y);
-            } else {
-                pb.line_to(x, y);
-            }
+fn draw_activity(pm:&mut Pixmap,x:f32,mid:f32,dpi:f32,pct:Option<f64>,live:bool) {
+    // A fixed silhouette keeps the AI item legible when status colours change.
+    let white_ink=white(255);
+    let mut ink=white(255);
+    if let Some(v)=pct.filter(|p|*p>=70.) {
+        let (r,g,b)=crate::fly_ai::level(v);
+        ink.set_color_rgba8(b,g,r,255);
+    } else if live {ink.set_color_rgba8(210,248,135,255);}
+    for (dx,dy,r) in [(7.5,1.,7.9),(15.6,-5.1,3.7),(15.9,5.3,2.5)] {
+        let (a,b,t)=(x+dx*dpi,mid+dy*dpi,r*dpi);
+        let mut p=PathBuilder::new();
+        p.move_to(a,b-t);
+        for (u,v) in [(1.,-1.),(1.,1.),(-1.,1.),(-1.,-1.)] {
+            let end=if u==v {(a,b+t*v)}else{(a+t*u,b)};
+            p.quad_to(a+u*t*0.19,b+v*t*0.19,end.0,end.1);
         }
-        if let Some(p) = pb.finish() {
-            let st = Stroke { width: sw, line_cap: tiny_skia::LineCap::Round, ..Default::default() };
-            pm.stroke_path(&p, paint, &st, Transform::identity(), None);
+        p.close();
+        if let Some(shape)=p.finish(){
+            pm.fill_path(&shape,if dx<10.{&white_ink}else{&ink},FillRule::Winding,Transform::identity(),None);
         }
-    };
-    let tau = std::f32::consts::TAU;
-    ring(pm, 0.0, tau, &white(0x55));
-    if let Some(p) = pct.filter(|p| *p > 0.0) {
-        let (r_, g, b) = crate::fly_ai::level(p);
-        let mut paint = Paint::default();
-        paint.set_color_rgba8(b, g, r_, 255); // surfaces are BGRA
-        paint.anti_alias = true;
-        ring(pm, 0.0, tau * (p.min(100.0) / 100.0) as f32, &paint);
     }
-    if live {
-        if let Some(c) = PathBuilder::from_circle(cx, cy, 2.2 * dpi) {
-            pm.fill_path(&c, &white(0xF0), FillRule::Winding, Transform::identity(), None);
-        }
+}
+
+fn draw_wired(pm:&mut Pixmap,x:f32,mid:f32,dpi:f32) {
+    let mut p=PathBuilder::new();
+    for (base,dir) in [(1.,1.),(16.,-1.)] {
+        let x=x+base*dpi;
+        p.move_to(x+dir*4.*dpi,mid-4.5*dpi);
+        p.line_to(x,mid);
+        p.line_to(x+dir*4.*dpi,mid+4.5*dpi);
+    }
+    if let Some(path)=p.finish(){
+        pm.stroke_path(&path,&white(255),&Stroke{width:1.9*dpi,line_cap:LineCap::Round,line_join:tiny_skia::LineJoin::Round,..Default::default()},Transform::identity(),None);
+    }
+    if let Some(dot)=PathBuilder::from_circle(x+8.5*dpi,mid,1.6*dpi){
+        pm.fill_path(&dot,&white(255),FillRule::Winding,Transform::identity(),None);
     }
 }
 
@@ -1618,7 +2024,7 @@ fn draw_ai_ring(pm: &mut Pixmap, cx: f32, cy: f32, r: f32, dpi: f32, pct: Option
 pub fn draw_battery(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, pct: u8, plugged: bool, charging: bool) {
     let nub_w = (w * 0.07).max(1.5);
     let body_w = w - nub_w - w * 0.03;
-    let stroke = (h * 0.085).max(1.0);
+    let stroke = (h * 0.10).max(1.0);
     let r = h * 0.3;
     if let Some(p) = gfx::rrect(x + stroke / 2.0, y + stroke / 2.0, body_w - stroke, h - stroke, r) {
         pm.stroke_path(&p, &white(0x8C), &Stroke { width: stroke, ..Default::default() }, Transform::identity(), None);
@@ -1627,7 +2033,7 @@ pub fn draw_battery(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, pct: u8, pl
     if let Some(p) = gfx::rrect(x + w - nub_w, y + (h - nub_h) / 2.0, nub_w, nub_h, nub_w / 2.0) {
         pm.fill_path(&p, &white(0x8C), FillRule::Winding, Transform::identity(), None);
     }
-    let inset = stroke + (h * 0.09).max(1.0);
+    let inset = stroke + (h * 0.075).max(0.85);
     let (iw, ih) = (body_w - 2.0 * inset, h - 2.0 * inset);
     let fill_w = (iw * pct as f32 / 100.0).max(if pct > 0 { ih * 0.5 } else { 0.0 });
     let (cr, cg, cb) = if charging {
@@ -1661,7 +2067,7 @@ pub fn draw_battery(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, pct: u8, pl
         pb.close();
         if let Some(p) = pb.finish() {
             let mut rim = Paint::default();
-            rim.set_color_rgba8(0, 0, 0, 0xA0);
+            rim.set_color_rgba8(0, 0, 0, 0xCC);
             rim.anti_alias = true;
             let s = Stroke { width: (h * 0.14).max(1.2), line_join: tiny_skia::LineJoin::Round, ..Default::default() };
             pm.stroke_path(&p, &rim, &s, Transform::identity(), None);

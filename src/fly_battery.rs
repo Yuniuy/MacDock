@@ -16,7 +16,7 @@ const CPU: (u8, u8, u8, u8) = (0x0A, 0x84, 0xFF, 255);
 const GPU: (u8, u8, u8, u8) = (0x30, 0xD1, 0x58, 255);
 const REST: (u8, u8, u8, u8) = (255, 255, 255, 0x70);
 
-/// One meter for the app's life: NVML takes ~0.6 s to open, and "rest" learning carries across openings.
+/// Calibration survives closing the panel. The GPU reader belongs to BatteryFly.
 static METER: Mutex<Option<PowerMeter>> = Mutex::new(None);
 
 pub struct BatteryFly {
@@ -24,12 +24,13 @@ pub struct BatteryFly {
     sample: Option<Sample>,
     slot: Arc<Mutex<Option<Sample>>>,
     reading: Arc<Mutex<bool>>,
+    gpu: Arc<Mutex<crate::power::GpuReader>>,
 }
 
 impl BatteryFly {
     pub fn new() -> BatteryFly {
-        let recent = METER.lock().ok().and_then(|m| m.as_ref().and_then(|m| m.recent()));
-        BatteryFly { hwnd: 0, sample: recent, slot: Arc::new(Mutex::new(None)), reading: Arc::new(Mutex::new(false)) }
+        let recent = METER.try_lock().ok().and_then(|m| m.as_ref().and_then(|m| m.recent()));
+        BatteryFly { hwnd: 0, sample: recent, gpu:Default::default(), slot: Arc::new(Mutex::new(None)), reading: Arc::new(Mutex::new(false)) }
     }
 
     fn refresh(&self) {
@@ -40,12 +41,15 @@ impl BatteryFly {
             }
             *r = true;
         }
+        let gpu=self.gpu.clone();
         let (slot, reading, hwnd) = (self.slot.clone(), self.reading.clone(), self.hwnd);
         std::thread::spawn(move || {
             let s = {
                 let mut m = METER.lock().unwrap();
-                m.get_or_insert_with(PowerMeter::new).read()
+                if Arc::strong_count(&gpu)==1 {return;}
+                m.get_or_insert_with(PowerMeter::new).read(&mut gpu.lock().unwrap())
             };
+            if Arc::strong_count(&gpu)==1 {return;}
             *slot.lock().unwrap() = Some(s);
             *reading.lock().unwrap() = false;
             unsafe {

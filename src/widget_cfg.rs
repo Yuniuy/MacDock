@@ -5,7 +5,7 @@
 use serde_json::{json, Value};
 
 /// (id, name shown in menus, default size)
-pub const KINDS: [(&str, &str, Size); 12] = [
+pub const KINDS: [(&str, &str, Size); 14] = [
     ("clock", "Analog Clock", Size::Small),
     ("digital_clock", "Digital Clock", Size::Small),
     ("date", "Date", Size::Small),
@@ -18,6 +18,8 @@ pub const KINDS: [(&str, &str, Size); 12] = [
     ("notes", "Notes", Size::Wide),
     ("tasks", "Daily Tasks", Size::Small),
     ("weather", "Weather", Size::Small),
+    ("storage", "Storage", Size::Wide),
+    ("traffic", "Network Speed", Size::Small),
 ];
 
 pub fn kind_name(id: &str) -> &'static str {
@@ -95,6 +97,8 @@ impl Size {
 #[derive(Clone, PartialEq, Debug)]
 pub struct Tile {
     pub kind: String,
+    pub origin: Option<(i32, i32)>,
+    pub stack: u32,
     pub size: Size,
     /// index into ACCENTS, 0 = the kind's colour
     pub accent: u8,
@@ -107,7 +111,7 @@ pub struct Tile {
 impl Tile {
     pub fn new(kind: &str) -> Tile {
         let size = KINDS.iter().find(|k| k.0 == kind).map_or(Size::Small, |k| k.2);
-        Tile { kind: kind.into(), size, accent: 0, text: String::new(), date: String::new() }
+        Tile { kind: kind.into(), stack: 0, origin: None, size, accent: 0, text: String::new(), date: String::new() }
     }
     pub fn color(&self) -> (u8, u8, u8) {
         match self.accent as usize {
@@ -161,6 +165,31 @@ fn position_of(v: Option<&Value>) -> Option<String> {
 }
 
 impl WidgetCfg {
+    pub fn groups(&self) -> Vec<Vec<usize>> {
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for (i,t) in self.tiles.iter().enumerate() {
+            if let Some(g) = groups.iter_mut().find(|g| t.stack != 0 && self.tiles[g[0]].stack == t.stack) {
+                g.push(i);
+            } else { groups.push(vec![i]); }
+        }
+        groups
+    }
+
+    pub fn resize_group(&mut self, i: usize, size: Size) {
+        let id = self.tiles[i].stack;
+        self.tiles[i].size = size;
+        if id != 0 {
+            for t in &mut self.tiles { if t.stack == id { t.size = size; } }
+        }
+    }
+
+    pub fn move_group(&mut self, i: usize, pos: (i32,i32)) {
+        let id = self.tiles[i].stack;
+        self.tiles[i].origin = Some(pos);
+        if id != 0 {
+            for t in &mut self.tiles { if t.stack == id { t.origin = Some(pos); } }
+        }
+    }
     /// From the whole config.json object.
     pub fn from_config(root: &Value) -> WidgetCfg {
         let mut c = WidgetCfg::default();
@@ -172,6 +201,8 @@ impl WidgetCfg {
                         let kind = t.get("Kind")?.as_str()?;
                         known(kind).then(|| Tile {
                             kind: kind.into(),
+                            origin: offset_of(t.get("Origin")),
+                            stack: t["Stack"].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or_default(),
                             size: Size::parse(t.get("Size").and_then(Value::as_str).unwrap_or("s")),
                             accent: (t.get("Accent").and_then(Value::as_u64).unwrap_or(0) as usize).min(ACCENTS.len() - 1) as u8,
                             text: t.get("Text").and_then(Value::as_str).unwrap_or_default().chars().take(60).collect(),
@@ -216,6 +247,15 @@ impl WidgetCfg {
         if c.position == "custom" && c.offset.is_none() {
             c.position = "top-right".into();
         }
+        // A stack is a single surface, with one size and screen origin.
+        for members in c.groups() {
+            let first = members[0];
+            if members.len() == 1 { c.tiles[first].stack = 0; }
+            for &i in &members[1..] {
+                c.tiles[i].size = c.tiles[first].size;
+                c.tiles[i].origin = c.tiles[first].origin;
+            }
+        }
         c
     }
 
@@ -227,7 +267,7 @@ impl WidgetCfg {
         let tiles: Vec<Value> = self
             .tiles
             .iter()
-            .map(|t| json!({ "Kind": t.kind, "Size": t.size.code(), "Accent": t.accent, "Text": t.text, "Date": t.date }))
+            .map(|t| json!({ "Kind": t.kind, "Origin": t.origin, "Stack": t.stack, "Size": t.size.code(), "Accent": t.accent, "Text": t.text, "Date": t.date }))
             .collect();
         json!({
             "Tiles": tiles,
@@ -333,7 +373,7 @@ mod tests {
         assert_eq!(c.tiles.iter().map(|t| t.kind.as_str()).collect::<Vec<_>>(), vec!["digital_clock", "date", "battery"]);
         assert_eq!(c.position, "bottom-left");
         let mut c2 = c.clone();
-        c2.tiles.push(Tile { kind: "countdown".into(), size: Size::Wide, accent: 3, text: "Trip".into(), date: "2027-03-01".into() });
+        c2.tiles.push(Tile { kind: "countdown".into(), stack: 0, origin: Some((-440, 205)), size: Size::Wide, accent: 3, text: "Trip".into(), date: "2027-03-01".into() });
         c2.columns = 3;
         c2.scale = 1.2;
         c2.glass = "tinted".into();

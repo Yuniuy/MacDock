@@ -40,15 +40,15 @@ use crate::gfx::{self, Font, Surface};
 use crate::shell::{self, AppWindow, Shell};
 
 // DIPs
-const ICON: f32 = 92.0;
+const ICON: f32 = 82.0;
 const CELL_PAD: f32 = 12.0; // selection square around the icon
 const PAD: f32 = 16.0; // panel edge to the first cell
 const NAME_H: f32 = 30.0; // row under the cells for the selected app's name
-const RADIUS: f32 = 30.0;
+const RADIUS: f32 = 26.0;
 const MARGIN: f32 = 40.0; // shadow room around the panel
 const SHOW_DELAY_MS: u32 = 90; // a quicker Alt+Tab tap switches without flashing the panel
 const FADE_MS: f32 = 110.0; // the panel fades in
-const SLIDE_MS: f32 = 140.0; // the selection glides to the next app
+const SLIDE_MS: f32 = 105.0; // the selection glides to the next app
 const GLASS_WAIT: Duration = Duration::from_millis(300); // then the panel shows on plain glass rather than wait on
 const ICON_CACHE: usize = 48; // icons kept, apps no longer running included, before the cache is trimmed
 
@@ -201,7 +201,7 @@ fn app_key(w: &AppWindow) -> String {
 }
 
 fn ease_out(t: f32) -> f32 {
-    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+    gfx::reveal(t)
 }
 
 /// Shadow + frosted dark glass for a panel at `pos`, `size` (`panel` inside it): what is on screen there
@@ -228,13 +228,10 @@ fn build_glass(pos: (i32, i32), size: (u32, u32), s: f32, panel: (f32, f32, f32,
             pm.draw_pixmap(ox as i32, oy as i32, sh.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         }
     }
-    let (mut g, gx, gy) = gfx::liquid_glass(&under, x, y, pw, ph, r, 16.0 * s, (0.0, 0.0), (0.0, 0.0))?;
-    if let Some(p) = gfx::rrect(x - gx as f32, y - gy as f32, pw, ph, r) {
-        let mut veil = Pixmap::new(g.width(), g.height())?;
-        veil.fill_path(&p, &paint((0x16, 0x16, 0x18), 0x78), FillRule::Winding, Transform::identity(), None);
-        g.draw_pixmap(0, 0, veil.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-    }
-    pm.draw_pixmap(gx, gy, g.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    let (g,gx,gy)=gfx::panel_glass(&under,x,y,pw,ph,r,12.*s)?;
+    pm.draw_pixmap(gx,gy,g.as_ref(),&PixmapPaint::default(),Transform::identity(),None);
+    gfx::panel_sheen(&mut pm.as_mut(),x,y,pw,ph,r);
+    gfx::dock_edge(&mut pm.as_mut(),Transform::identity(),(x,y,pw,ph),r,1.);
     Some(pm)
 }
 
@@ -245,8 +242,8 @@ fn icon_loader() -> mpsc::Sender<IconJob> {
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         while let Ok(j) = rx.recv() {
-            let raw = shell::icon(&j.src, 256).or_else(|| j.exe.as_deref().and_then(|e| shell::icon(e, 256)));
-            let pm = raw.and_then(|r| crate::tile::make(&r, j.px).or_else(|| crate::tile::fit(&r, j.px)));
+            let pm = shell::icon(&j.src, j.px).or_else(|| j.exe.as_deref().and_then(|e| shell::icon(e, j.px)))
+                .map(|p| crate::tile::native(p, j.px));
             LOADED.lock().unwrap_or_else(|e| e.into_inner()).push((j.key, j.px, pm));
             post(WM_SW_ICON, 0);
         }
@@ -476,13 +473,15 @@ impl Switcher {
         let sx = self.highlight_x(now);
         let sy = self.cell_origin(self.sel).1;
         if let Some(p) = gfx::rrect(sx + 2.0 * s, sy + 2.0 * s, cell - 4.0 * s, cell - 4.0 * s, 20.0 * s * cell / ((ICON + 2.0 * CELL_PAD) * s)) {
-            pm.fill_path(&p, &paint((255, 255, 255), 0x30), FillRule::Winding, Transform::identity(), None);
+            pm.fill_path(&p, &paint((222,238,255), 0x45), FillRule::Winding, Transform::identity(), None);
+            pm.stroke_path(&p,&paint((255,255,255),105),&tiny_skia::Stroke{width:s,..Default::default()},Transform::identity(),None);
         }
         for (i, a) in self.apps.iter().enumerate().skip(self.first).take(self.vis) {
             let (cx, cy) = self.cell_origin(i);
             match self.icons.get(&a.icon).and_then(|ic| ic.pm.as_ref()) {
                 Some(ic) => {
-                    let k = target / ic.width().max(ic.height()) as f32;
+                    let proximity=(1.-((cx-sx)/cell).abs()).max(0.);
+                    let k = target*(0.94+0.12*proximity) / ic.width().max(ic.height()) as f32;
                     let (iw, ih) = (ic.width() as f32 * k, ic.height() as f32 * k);
                     let (x, y) = (cx + (cell - iw) / 2.0, cy + (cell - ih) / 2.0);
                     if (k - 1.0).abs() < 0.02 {
@@ -662,8 +661,11 @@ impl Switcher {
         let wins = self.apps.get(self.sel).map(|a| a.wins.clone()).unwrap_or_default();
         self.end();
         let Some(&front) = wins.first() else { return };
-        // A dock click minimizes all of an app's windows together, and this switcher shows one icon per app:
-        // bring them all back the way the dock does, else only the front one returns and the rest look lost.
+        let hidden = crate::genie::take_hidden(&wins);
+        if let Some(&first) = hidden.first() {
+            crate::genie::restore_async(first, hidden);
+            return;
+        }
         // Windows minimized one by one while others stay open are left alone.
         if wins.len() > 1 && wins.iter().all(|&h| unsafe { IsIconic(h).as_bool() }) {
             crate::genie::restore_all(front, &wins);
@@ -707,37 +709,19 @@ impl Switcher {
             return;
         }
         let a = self.apps.remove(self.sel);
-        for h in a.wins {
-            shell::close(h);
-        }
-        if self.apps.is_empty() {
-            self.end();
-            return;
-        }
-        self.sel = self.sel.min(self.apps.len() - 1);
-        self.slide = None;
-        // fewer cells: a smaller panel, its glass captured again
-        self.place();
-        self.reveal();
-        self.want_icons();
-        if self.shown {
-            self.shown = false;
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
+        let targets: Vec<_> = a.wins.iter().map(|&h| (h, shell::window_pid(h))).collect();
+        self.end();
+        if crate::dock::confirm_close_all(HWND::default(), &a.name, targets.len()) {
+            for (h, pid) in targets {
+                if pid != 0 && shell::window_pid(h) == pid { shell::close(h); }
             }
-            self.glass = None;
-            self.glass_job = None;
-            self.show(false);
-        } else {
-            self.spawn_glass();
         }
     }
 
     fn hide_selected(&mut self) {
         if let Some(a) = self.apps.get(self.sel) {
-            for &h in &a.wins {
-                shell::minimize(h);
-            }
+            crate::genie::remember_hidden(&a.wins);
+            crate::genie::minimize_all(&a.wins);
         }
     }
 }
@@ -817,6 +801,8 @@ unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
         VK_ESCAPE => Some((WM_SW_CANCEL, 0)),
         VK_LEFT => Some((WM_SW_MOVE, 0)),
         VK_RIGHT => Some((WM_SW_MOVE, 1)),
+        VK_HOME => Some((WM_SW_MOVE, 2)),
+        VK_END => Some((WM_SW_MOVE, 3)),
         VK_RETURN => Some((WM_SW_COMMIT, 0)),
         VK_Q => Some((WM_SW_QUIT, 0)),
         VK_H => Some((WM_SW_HIDE, 0)),
@@ -845,7 +831,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return LRESULT(0);
         }
         WM_SW_MOVE => {
-            with(|s| s.step(wp.0 == 0));
+            with(|s| match wp.0 {2=>s.select(0),3=>s.select(s.apps.len().saturating_sub(1)),_=>s.step(wp.0==0)});
             return LRESULT(0);
         }
         WM_SW_COMMIT => {
@@ -1007,7 +993,7 @@ mod tests {
         sw.place();
         let px = sw.icon_px;
         for ic in sw.icons.values_mut() {
-            ic.pm = shell::icon(&ic.src, 256).and_then(|r| crate::tile::make(&r, px));
+            ic.pm = shell::icon(&ic.src, px).map(|p| crate::tile::native(p, px));
             ic.px = px;
         }
         sw.glass = build_glass(sw.pos, sw.size, sw.s, sw.panel(), true);

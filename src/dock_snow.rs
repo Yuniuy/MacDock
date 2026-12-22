@@ -15,7 +15,7 @@ const COLS: usize = 240;
 /// a step of growing back, and how much of a full drift each step adds
 pub const GROW_MS: u32 = 700;
 const GROW: f32 = 0.12;
-const MAX_FLAKES: usize = 220;
+const MAX_FLAKES: usize = 128;
 /// DIPs per second squared: snow is light, it drifts down rather than drops
 const GRAVITY: f32 = 240.0;
 /// the brush: how near the pointer has to be to the drift (DIPs)
@@ -33,6 +33,7 @@ struct Flake {
     y: f32,
     vx: f32,
     vy: f32,
+    phase: f32,
     r: f32,
 }
 
@@ -42,6 +43,8 @@ pub struct Pile {
     /// columns holding ploughed (already packed) snow, which moves whole when pushed again
     banked: Vec<bool>,
     flakes: Vec<Flake>,
+    pub flight: u64,
+    elapsed: f32,
     /// bumped whenever what is drawn changes, for the dock's frame key
     pub gen: u64,
     last_mouse: Option<(f32, f32)>,
@@ -49,6 +52,9 @@ pub struct Pile {
     rng: u64,
     /// the dock's regrow timer is set
     pub timer: bool,
+    pub melting: bool,
+    was_snowing: bool,
+    thaw: Instant,
 }
 
 /// The plate as the drift sees it (DIPs, window space).
@@ -85,8 +91,17 @@ impl Plate {
 
     /// a full drift's depth at x: soft mounds that stay put as the dock grows (slow waves in plate-local x)
     fn depth(&self, x: f32) -> f32 {
-        let u = x - self.left;
-        (4.4 + 1.5 * (u * 0.043 + 1.3).sin() + 0.8 * (u * 0.11 + 0.4).sin() + 0.25 * (u * 0.31 + 2.1).sin()).max(2.2) * self.taper(x)
+        // Anchor pockets to material coordinates: magnification stretches
+        // existing drifts, without introducing fresh snow under the pointer.
+        let t=((x-self.left)/self.width).clamp(0.,1.);
+        let u=t*11.;
+        let seed=(u.floor() as u32+9).wrapping_mul(0x9e3779b9).rotate_left(11);
+        let center=0.27+0.46*(seed%101) as f32/100.;
+        let radius=0.12+0.145*((seed>>9)%101) as f32/100.;
+        let q=(u.fract()-center)/radius;
+        let envelope=(1.-q*q).max(0.);
+        let crest=0.84+0.29*(t*427.).sin()+0.16*(t*705.).cos();
+        (1.3+(seed%71) as f32*0.025)*envelope*envelope*crest*self.taper(x)
     }
 
     fn col_x(&self, i: usize) -> f32 {
@@ -103,7 +118,35 @@ impl Default for Pile {
 
 impl Pile {
     pub fn new() -> Pile {
-        Pile { fill: vec![1.0; COLS], banked: vec![false; COLS], flakes: Vec::new(), gen: 0, last_mouse: None, last_grow: Instant::now(), rng: 0x9E37_79B9_7F4A_7C15, timer: false }
+        Pile { fill: vec![1.0; COLS], banked: vec![false; COLS], flakes: Vec::new(), flight: 0, elapsed: 0.0, gen: 0, last_mouse: None, last_grow: Instant::now(), rng: 0x9E37_79B9_7F4A_7C15, timer: false, melting:false, was_snowing:false, thaw:Instant::now() }
+    }
+
+    // Reuse the regrowth timer. Weather changes need no dedicated animation loop.
+    pub fn weather(&mut self, snow: bool, automatic: bool, now: Instant) {
+        if snow {
+            if !self.was_snowing && !self.melting {
+                self.fill.fill(0.12);
+                self.banked.fill(false);
+                self.last_grow = now;
+                self.gen = self.gen.wrapping_add(1);
+            }
+            self.melting = false;
+        } else if !automatic {
+            self.melting = false;
+        } else if self.was_snowing {
+            self.thaw = now;
+            self.melting = true;
+            self.flakes.clear();
+            self.last_mouse = None;
+        }
+        self.was_snowing = snow;
+        if self.melting && now.saturating_duration_since(self.thaw).as_millis() >= GROW_MS as u128 {
+            let loss = now.saturating_duration_since(self.thaw).as_secs_f32()/9.;
+            self.thaw = now;
+            for v in &mut self.fill { *v = (*v-loss).max(0.); }
+            self.melting = self.fill.iter().any(|v| *v>0.03);
+            self.gen = self.gen.wrapping_add(1);
+        }
     }
 
     fn rand(&mut self) -> f32 {
@@ -166,6 +209,19 @@ impl Pile {
         }
         if load <= 0.0 {
             return;
+        }
+        // Break off a little powder only on a brisk sweep through real snow.
+        // These motes share the existing bounded flight list and clock.
+        if dx.abs()>16. && load>1. && mx>p.left && mx<p.left+p.width {
+            for _ in 0..((dx.abs()/10.) as usize).min(5) {
+                if self.flakes.len()>=MAX_FLAKES {break;}
+                let x=mx-dx*self.rand();
+                if x<p.left || x>p.left+p.width {continue;}
+                let (a,b,c)=(self.rand(),self.rand(),self.rand());
+                self.flakes.push(Flake{x,y:p.edge(x)-1.5,
+                    vx:dir*(16.+45.*a),vy:-22.-39.*b,
+                    phase:std::f32::consts::TAU*c,r:0.42+0.51*c});
+            }
         }
         // push the load into a bank just ahead of the blade
         let (x0, x1) = p.span();
@@ -232,7 +288,8 @@ impl Pile {
                 y: top + 4.0 * j2,
                 vx: dir * (25.0 + 70.0 * j1),
                 vy: -15.0 - 35.0 * j3,
-                r: 0.8 + 1.1 * j3,
+                phase: 6.2831855 * j2,
+                r: 0.65 + 1.15 * j3,
             });
         }
     }
@@ -240,36 +297,44 @@ impl Pile {
     /// Move the falling flakes and grow the drift back. Returns whether anything drawn changed.
     pub fn step(&mut self, dt: f32, bottom: f32, now: Instant) -> bool {
         let mut changed = false;
-        if !self.flakes.is_empty() {
+        self.elapsed += dt;
+        if !self.flakes.is_empty() && self.elapsed >= 1.0 / 90.0 {
+            let dt = self.elapsed.min(0.05);
+            self.elapsed = 0.0;
+            let drag = (-2.2 * dt).exp();
             for f in &mut self.flakes {
-                f.vy += GRAVITY * dt;
-                f.vx *= (1.0 - 2.2 * dt).max(0.0);
-                f.x += f.vx * dt;
+                f.phase += dt * (3.0 + 1.4 * f.r);
+                f.vy += GRAVITY * dt * (0.72 + f.r * 0.18);
+                f.vx *= drag;
+                f.x += (f.vx + 12.0 * f.phase.sin()) * dt;
                 f.y += f.vy * dt;
             }
             self.flakes.retain(|f| f.y - f.r < bottom);
+            self.flight += 1;
             changed = true;
         }
+        if self.flakes.is_empty() { self.elapsed = 0.0; }
         if self.growing() && now.duration_since(self.last_grow) >= Duration::from_millis(GROW_MS as u64) {
             self.last_grow = now;
+            let growth = GROW*crate::snow::density();
             for i in 0..COLS {
                 if self.fill[i] < 1.0 {
                     let j = self.rand();
-                    let v = self.fill[i] + GROW * (0.6 + 0.8 * j);
+                    let v = self.fill[i] + growth * (0.6 + 0.8 * j);
                     // snap the last sliver so regrowth always ends and the timer stops
                     self.fill[i] = if v > 0.97 { 1.0 } else { v };
                 }
             }
             // soften the steps between columns so the drift fills in as a slope, not stripes
-            let f = self.fill.clone();
+            let mut left = self.fill[0];
             for i in 1..COLS - 1 {
-                if f[i] < 1.0 {
-                    self.fill[i] = (f[i - 1] + 2.0 * f[i] + f[i + 1]) / 4.0;
+                let current = self.fill[i];
+                if current < 1.0 {
+                    self.fill[i] = (left + 2.0 * current + self.fill[i+1]) / 4.0;
                 }
+                left = current;
             }
             changed = true;
-        }
-        if changed {
             self.gen += 1;
         }
         changed
@@ -280,110 +345,119 @@ impl Pile {
         self.last_mouse = None;
     }
 
-    /// The drift as it is now, and the icicles under its full parts.
+    fn height_at(&self,p:Plate,i:usize)->f32 {
+        let fill=self.fill[i];
+        let drift=p.depth(p.col_x(i))*fill.min(1.);
+        let bank=(fill-1.).max(0.);
+        // Compressed snow spreads rather than forming tall white spikes.
+        drift+2.35*bank/(0.85+bank)
+    }
+
+    /// The drift and the translucent lobes beneath the thicker sections.
     pub fn paths(&self, p: Plate) -> Option<(Path, Option<Path>)> {
         if p.width < 4.0 * p.radius {
             return None;
         }
-        let lip = |x: f32, fill: f32| p.edge(x) + 2.2 * p.taper(x) * fill.min(1.0).sqrt();
+        let heights:[f32;COLS]=std::array::from_fn(|i|self.height_at(p,i));
+        let lip=|x:f32,h:f32|p.edge(x)+0.52*h.min(1.);
         // one closed shape per run of lying snow, so a wiped gap leaves no line behind
         let mut pb = PathBuilder::new();
         let mut i = 0;
         while i < COLS {
-            if self.fill[i] <= 0.03 {
+            if heights[i] <= 0.06 {
                 i += 1;
                 continue;
             }
             let s = i.saturating_sub(1);
-            while i < COLS && self.fill[i] > 0.03 {
+            while i < COLS && heights[i] > 0.06 {
                 i += 1;
             }
             let e = i.min(COLS - 1);
+            let mut last=(0.,0.);
             for k in s..=e {
                 let x = p.col_x(k);
-                let y = p.edge(x) - p.depth(x) * self.fill[k] + 0.4;
-                if k == s { pb.move_to(x, y) } else { pb.line_to(x, y) }
+                let y=p.edge(x)-heights[k];
+                if k==s { pb.move_to(x,y); }
+                else { pb.quad_to(last.0,last.1,(last.0+x)*0.5,(last.1+y)*0.5); }
+                last=(x,y);
             }
+            pb.line_to(last.0,last.1);
             for k in (s..=e).rev() {
                 let x = p.col_x(k);
-                pb.line_to(x, lip(x, self.fill[k]));
+                pb.line_to(x, lip(x, heights[k]));
             }
             pb.close();
         }
         let cap = pb.finish()?;
-        // short icicles off the lip where the drift is whole, unevenly spaced and sized
-        let mut db = PathBuilder::new();
-        let (x0, x1) = p.span();
-        let mut x = x0 + p.radius * 1.8;
-        let mut n = 0u32;
-        while x < x1 - p.radius * 1.8 {
-            let i = (((x - x0) / (x1 - x0)) * (COLS - 1) as f32).round() as usize;
-            let full = self.fill[i.min(COLS - 1)].min(1.0);
-            if full > 0.6 {
-                let f = (n as f32 * 1.7 + 0.3).sin() * 0.5 + 0.5;
-                let (w, len) = (1.3 + 0.9 * f, (2.4 + 3.2 * ((n as f32 * 2.9).sin() * 0.5 + 0.5)) * (full - 0.6) / 0.4);
-                let y = lip(x, full) - 0.6;
-                db.move_to(x - w, y);
-                db.line_to(x + w, y);
-                db.quad_to(x + w * 0.5, y + len * 0.6, x, y + len);
-                db.quad_to(x - w * 0.5, y + len * 0.6, x - w, y);
-                db.close();
-            }
-            x += 26.0 + 30.0 * ((n as f32 * 2.3 + 0.7).sin() * 0.5 + 0.5);
-            n += 1;
+        // Recessed underside: small rounded lobes only beneath the thicker drifts.
+        let mut lace=PathBuilder::new();
+        for i in 2..COLS-2 {
+            let x=p.col_x(i);
+            let mass=heights[i];
+            let n=(i as u32).wrapping_mul(0x9e3779b9).rotate_left(13);
+            if mass<3.6 || n%9>2 || self.fill[i-1]<0.5 || self.fill[i+1]<0.5 {continue;}
+            let y=lip(x,mass)-0.8;
+            let w=1.15+(n%53) as f32*0.046;
+            let drop=0.7+mass*0.26;
+            lace.move_to(x-w,y);
+            lace.cubic_to(x-w*0.48,y+drop,x+w*0.28,y+drop,x+w,y);
+            lace.close();
         }
-        Some((cap, db.finish()))
+        Some((cap,lace.finish()))
     }
 
     /// Draw the drift (light: the glass behind is pale, so it gets a cool shade and a firmer outline to stay
     /// visible against it). Colours are BGRA.
     pub fn draw(&self, pm: &mut PixmapMut, base: Transform, p: Plate, light: bool) {
-        let Some((cap, icicles)) = self.paths(p) else { return };
+        let Some((cap, underside)) = self.paths(p) else { return };
         let mut paint = Paint { anti_alias: true, ..Default::default() };
-        // a soft shadow under it
-        paint.set_color(Color::from_rgba8(0x30, 0x18, 0x08, if light { 0x58 } else { 0x34 }));
-        pm.fill_path(&cap, &paint, FillRule::Winding, base.pre_translate(0.0, 0.9), None);
-        let low = if light { (0xE2, 0xCC, 0xB8) } else { (0xF6, 0xEA, 0xE2) }; // cool blue-grey underside
-        if let Some(g) = tiny_skia::LinearGradient::new(
-            tiny_skia::Point::from_xy(0.0, p.top - 6.0), tiny_skia::Point::from_xy(0.0, p.top + 2.5),
+        for (dy,a) in [(1.5,19),(0.55,if light {53} else {29})] {
+            paint.set_color(Color::from_rgba8(62,32,12,a));
+            pm.fill_path(&cap,&paint,FillRule::Winding,base.pre_translate(0.,dy),None);
+        }
+        let mut line=Paint { anti_alias:true,..Default::default() };
+        line.set_color(Color::from_rgba8(115,76,52,if light {99} else {46}));
+        pm.stroke_path(&cap,&line,&Stroke{width:0.78,..Default::default()},base,None);
+        if let Some(ic)=&underside {
+            paint.set_color(Color::from_rgba8(252,226,202,146));
+            pm.fill_path(ic,&paint,FillRule::Winding,base,None);
+        }
+        if let Some(g)=tiny_skia::LinearGradient::new(
+            tiny_skia::Point::from_xy(0.,p.top-2.5),tiny_skia::Point::from_xy(0.,p.top+0.85),
             vec![
-                tiny_skia::GradientStop::new(0.0, Color::from_rgba8(0xFF, 0xFF, 0xFF, 0xFC)),
-                tiny_skia::GradientStop::new(1.0, Color::from_rgba8(low.0, low.1, low.2, 0xF6)),
-            ],
-            tiny_skia::SpreadMode::Pad, Transform::identity(),
-        ) {
-            paint.shader = g;
-        }
-        pm.fill_path(&cap, &paint, FillRule::Winding, base, None);
-        if let Some(ic) = &icicles {
-            pm.fill_path(ic, &paint, FillRule::Winding, base, None);
-        }
-        // an outline so white snow still reads on a white wallpaper
-        let mut line = Paint { anti_alias: true, ..Default::default() };
-        line.set_color(Color::from_rgba8(0x50, 0x3C, 0x30, if light { 0x5C } else { 0x22 }));
-        let st = Stroke { width: if light { 0.8 } else { 0.6 }, ..Default::default() };
-        pm.stroke_path(&cap, &line, &st, base, None);
-        if let Some(ic) = &icicles {
-            pm.stroke_path(ic, &line, &st, base, None);
+                tiny_skia::GradientStop::new(0.,Color::from_rgba8(255,255,255,252)),
+                tiny_skia::GradientStop::new(0.5,Color::from_rgba8(255,248,240,244)),
+                tiny_skia::GradientStop::new(0.82,Color::from_rgba8(248,221,196,212)),
+                tiny_skia::GradientStop::new(1.,Color::from_rgba8(235,201,168,if light {198} else {132})),
+            ], tiny_skia::SpreadMode::Pad,Transform::identity()) {paint.shader=g;}
+        pm.fill_path(&cap,&paint,FillRule::Winding,base,None);
+        // Sparse clumps sit on the crest. Stable column seeds prevent shimmer
+        // on pointer movement; cleared columns leave no floating powder.
+        for i in 2..COLS-2 {
+            let n=(i as u32).wrapping_mul(0x85ebca6b).rotate_left(17);
+            if n%5>1 || self.fill[i]<0.48 || self.fill[i-1]<0.3 || self.fill[i+1]<0.3 {continue;}
+            let x=p.col_x(i);
+            let h=self.height_at(p,i);
+            if !(1.5..8.).contains(&h) {continue;}
+            let mut q=tiny_skia::Point::from_xy(x,p.edge(x)-h+0.5);
+            base.map_point(&mut q);
+            crate::snow::particle(pm,(q.x,q.y),(1.1*base.sx,0.),(0.32+(n%37) as f32*0.019)*base.sx,[255;3],185.);
         }
     }
 
     /// The falling flakes, fading out as they near the bottom.
     pub fn draw_flakes(&self, pm: &mut PixmapMut, base: Transform, bottom: f32, light: bool) {
-        let mut paint = Paint { anti_alias: true, ..Default::default() };
+        // The bottom dock uses scale and translation only. Rasterise in device
+        // pixels, without allocating two vector paths per airborne flake.
         for f in &self.flakes {
             let a = ((bottom - f.y) / 18.0).clamp(0.0, 1.0);
-            if a < 0.02 {
-                continue;
-            }
-            if let Some(c) = PathBuilder::from_circle(f.x, f.y, f.r + if light { 0.55 } else { 0.4 }) {
-                paint.set_color(Color::from_rgba8(0x50, 0x3C, 0x30, ((if light { 0x58 } else { 0x30 }) as f32 * a) as u8));
-                pm.fill_path(&c, &paint, FillRule::Winding, base, None);
-            }
-            if let Some(c) = PathBuilder::from_circle(f.x, f.y, f.r) {
-                paint.set_color(Color::from_rgba8(0xFF, 0xFF, 0xFF, (0xF4 as f32 * a) as u8));
-                pm.fill_path(&c, &paint, FillRule::Winding, base, None);
-            }
+            if a < 0.02 { continue; }
+            let mut p = tiny_skia::Point::from_xy(f.x, f.y);
+            base.map_point(&mut p);
+            let r = f.r * base.sx;
+            crate::snow::particle(pm, (p.x,p.y+0.35*base.sy), (0.,0.), r+0.45*base.sx,
+                [0x50,0x3C,0x30], a * if light { 88. } else { 48. });
+            crate::snow::snow_crystal(pm, (p.x,p.y), r, a, f.phase);
         }
     }
 }
@@ -393,6 +467,60 @@ mod tests {
     use super::*;
 
     const P: Plate = Plate { left: 20.0, top: 40.0, width: 460.0, radius: 18.0 };
+
+    #[test]
+    fn thaw_is_bounded_and_manual_off_is_immediate() {
+        let mut p = Pile::new();
+        let t = Instant::now();
+        p.weather(true,true,t);
+        assert!(p.growing() && p.fill[0] < 0.2);
+        for i in 1..=24 { p.step(0.016,100.,t+Duration::from_secs(i)); }
+        assert!(!p.growing());
+        let t = t+Duration::from_secs(25);
+        p.weather(false,true,t);
+        p.weather(false,true,t+Duration::from_secs(3));
+        assert!(p.melting && p.fill[0]<1. && p.fill[0]>0.);
+        p.weather(false,true,t+Duration::from_secs(12));
+        assert!(!p.melting);
+        p.weather(true,true,t);
+        p.weather(false,false,t);
+        assert!(!p.melting);
+    }
+
+    #[test]
+    fn flying_flakes_do_not_invalidate_icon_layer() {
+        let mut pile = Pile::new();
+        pile.spill(12, 1.0, 4.0, P);
+        let start = Instant::now();
+        for i in 0..90 { pile.step(1.0 / 300.0, 110.0, start + Duration::from_millis(i * 3)); }
+        assert!(pile.flight > 0 && pile.flight <= 27);
+        assert_eq!(pile.gen, 0);
+        assert!(pile.flakes.iter().all(|f| f.x.is_finite() && f.y.is_finite()));
+    }
+
+    #[test]
+    fn separated_drifts_stay_thin_when_banked() {
+        let mut pile=Pile::new();
+        let bare=(0..COLS).filter(|&i|pile.height_at(P,i)<0.06).count();
+        assert!((COLS/2..COLS*9/10).contains(&bare),"{bare}");
+        pile.fill.fill(BANK);
+        assert!((0..COLS).all(|i|pile.height_at(P,i)<6.));
+        pile.fill.fill(0.);
+        assert!(pile.paths(P).is_none());
+    }
+
+    #[test]
+    fn brisk_swipe_lifts_a_bounded_amount_of_powder() {
+        let mut pile=Pile::new();
+        pile.brush(105.,38.,P);
+        pile.brush(162.,38.,P);
+        assert!((1..=5).contains(&pile.flakes.len()));
+        for _ in 0..80 {
+            pile.brush(105.,38.,P);
+            pile.brush(162.,38.,P);
+        }
+        assert!(pile.flakes.len()<=MAX_FLAKES);
+    }
 
     #[test]
     fn ploughing_banks_spills_off_the_end_and_grows_back() {

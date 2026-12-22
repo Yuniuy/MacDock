@@ -38,11 +38,14 @@ mod power;
 mod shell;
 mod snow;
 mod switcher;
+mod overview;
+mod desktop_slide;
+mod spaces;
 mod sysctl;
 mod taskbar;
 mod tile;
 mod tray;
-mod update;
+
 mod widget_cfg;
 mod widget_data;
 mod widgets;
@@ -75,8 +78,11 @@ pub enum Ev {
     MinimizeStart(isize),
     MoveSizeEnd(isize),
     Settings(fly_settings::Change),
+    OverviewPick(HWND,u32),
+    DesktopMenu(i32,i32),
     /// Alt+Space
     Spotlight,
+    Notices,
 }
 
 thread_local! {
@@ -95,6 +101,9 @@ fn ev_kind(e: &Ev) -> u32 {
         Ev::MoveSizeEnd(_) => 7,
         Ev::Settings(_) => 8,
         Ev::Spotlight => 9,
+        Ev::Notices=>11,
+        Ev::DesktopMenu(..)=>12,
+        Ev::OverviewPick(..) => 10,
     }
 }
 
@@ -117,13 +126,52 @@ const EVENT_SYSTEM_MOVESIZEEND: u32 = 0xB;
 const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x16;
 const WINEVENT_SKIPOWNPROCESS: u32 = 2;
 
-unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
+// The Dock and its out-of-context WinEvent hook share the UI thread.
+// Win+D raises a burst of MINIMIZESTART events, one for every visible window.
+// Timestamp at the hook boundary so a queued event cannot start a late genie.
+thread_local! {
+    static SHOW_DESKTOP: std::cell::Cell<Option<(u32,std::time::Instant)>> = const { std::cell::Cell::new(None) };
+}
+
+fn toggle_desktop() {desktop_slide::toggle();}
+
+fn system_desktop() {
+    unsafe {
+        let restore=is_desktop(GetForegroundWindow()) && (desktop_raised() || SHOW_DESKTOP.get().is_some());
+        let tick=windows::Win32::System::SystemInformation::GetTickCount();
+        SHOW_DESKTOP.set((!restore).then(|| (tick,std::time::Instant::now())));
+    }
+    menubar::key(&[0x5b,b'D']);
+}
+
+fn desktop_event(start:u32,event:u32,desktop:bool)->bool {
+    let elapsed=event.wrapping_sub(start);
+    elapsed<=120 || (elapsed<=750 && desktop)
+}
+
+#[test]
+fn desktop_minimizes_have_a_bounded_window() {
+    assert!(desktop_event(u32::MAX-20,12,false));
+    assert!(desktop_event(100,490,true));
+    assert!(!desktop_event(100,490,false));
+    assert!(!desktop_event(100,99,true));
+    assert!(!desktop_event(100,870,true));
+}
+
+unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, _: i32, _: u32, event_time: u32) {
     if obj != 0 || h.0.is_null() {
         return;
     }
     match ev {
         EVENT_SYSTEM_FOREGROUND => push(Ev::Foreground(h.0 as isize)),
-        EVENT_SYSTEM_MINIMIZESTART => push(Ev::MinimizeStart(h.0 as isize)),
+        EVENT_SYSTEM_MINIMIZESTART => {
+            if let Some((tick,at))=SHOW_DESKTOP.get() {
+                if at.elapsed().as_secs()>=3 { SHOW_DESKTOP.set(None); }
+                else if desktop_event(tick,event_time,is_desktop(GetForegroundWindow()))
+                    || (at.elapsed().as_millis()<1100 && desktop_slide::participant(h)) { return; }
+            }
+            push(Ev::MinimizeStart(h.0 as isize));
+        }
         EVENT_SYSTEM_MOVESIZEEND => push(Ev::MoveSizeEnd(h.0 as isize)),
         _ => {}
     }
@@ -147,11 +195,12 @@ struct App {
     explorer_pid: Option<u32>,
     /// menu bar, widgets, Alt+Tab, Claude login as this process started them (changing them needs a restart)
     started: [bool; 4],
+    desktop_pending: bool,
 }
 
 impl App {
     fn awake(&self) -> bool {
-        self.dock.awake
+        self.dock.awake || desktop_slide::active() || overview::awake() || overview::opening()
             || self.secondary.iter().any(|d| d.awake)
             || self.genie.as_ref().is_some_and(|g| g.busy())
             || self.fly.as_ref().is_some_and(|f| f.animating())
@@ -173,7 +222,12 @@ impl App {
     /// above topmost windows that were lower in it: dock, menu bar and widgets vanish and only the wallpaper
     /// is left. Put ours back on top of it while the desktop is up, and the widgets back down after.
     fn keep_over_desktop(&mut self, fg: HWND) {
-        let up = is_desktop(fg) && desktop_raised();
+        // Explorer can announce Progman before it has actually moved above
+        // the widgets. Rely on the explicit command during that transition.
+        let desktop=is_desktop(fg);
+        let requested=SHOW_DESKTOP.get().is_some_and(|(_,at)| at.elapsed().as_millis()<1200);
+        let up = desktop && (requested || desktop_raised());
+        if !desktop && !requested { SHOW_DESKTOP.set(None); }
         unsafe {
             if up {
                 let f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
@@ -186,11 +240,37 @@ impl App {
             }
         }
         widgets::set_raised(up);
+        widgets::desktop_focus(is_desktop(fg));
     }
 
     /// Returns false to quit.
     fn act(&mut self, a: Act, source: HWND) -> bool {
         match a {
+            Act::DockClick { front, wins, active } => {
+                if self.genie.as_mut().is_some_and(|g| g.reverse_click(&wins)) {
+                    return true;
+                }
+                let action = if active {
+                    // Keep click-to-toggle for the foreground window only.
+                    Act::Minimize { fg: front, wins: vec![front] }
+                } else {
+                    let hidden = genie::take_hidden(&wins);
+                    if let Some(&first) = hidden.first() {
+                        return self.act(Act::Restore { front: first, minimized: hidden }, source);
+                    }
+                    if let Some(&visible) = wins.iter().find(|&&h| !unsafe { IsIconic(h) }.as_bool()) {
+                        shell::activate(visible);
+                        return true;
+                    }
+                    let minimized: Vec<_> = wins.into_iter().filter(|&h| unsafe { IsIconic(h).as_bool() }).collect();
+                    if minimized.is_empty() {
+                        shell::activate(front);
+                        return true;
+                    }
+                    Act::Restore { front, minimized }
+                };
+                return self.act(action, source);
+            }
             Act::Quit => return false,
             Act::OpenSettings => self.open_settings(),
             Act::OpenLaunchpad => self.open_launchpad(),
@@ -274,9 +354,15 @@ impl App {
     /// Open a menu bar extra under the item ending at `right_px`, or close it if it is the one open.
     fn toggle_flyout(&mut self, kind: menubar::Extra, right_px: i32) {
         let same = self.fly.as_ref().is_some_and(|f| f.kind == kind);
-        self.close_flyout();
         if same {
+            if let Some(f)=&self.fly {f.restore_focus();}
+            self.close_flyout();
             return;
+        }
+        let origin=self.fly.as_ref().and_then(|f|f.active_origin());
+        if let Some(mut f)=self.fly.take() { f.close(); }
+        if kind==menubar::Extra::Settings {
+            if let Some(b)=self.bar.as_mut() {b.set_open_extra(None);}
         }
         let content: Box<dyn flyout::Content> = match kind {
             menubar::Extra::Battery => Box::new(fly_battery::BatteryFly::new()),
@@ -284,6 +370,7 @@ impl App {
             menubar::Extra::ControlCenter => Box::new(fly_cc::ControlCenter::new()),
             menubar::Extra::Tray => Box::new(fly_tray::TrayFly::new()),
             menubar::Extra::Ai => Box::new(fly_ai::AiFly::new()),
+            menubar::Extra::Notifications =>Box::new(badges::Center::new()),
             menubar::Extra::Calendar => Box::new(fly_cal::CalFly::new()),
             menubar::Extra::Settings => return self.open_settings(),
             menubar::Extra::Launchpad => self.all_apps(),
@@ -292,7 +379,9 @@ impl App {
         let Some(b) = self.bar.as_mut() else { return };
         b.set_open_extra(Some(kind));
         let top = b.bottom_px() + if kind.centred() { (40.0 * b.dpi()) as i32 } else { 0 };
-        self.fly = Some(flyout::Flyout::open(kind, content, right_px, top, b.dpi()));
+        let mut f=flyout::Flyout::open(kind, content, right_px, top, b.dpi());
+        f.inherit_origin(origin);
+        self.fly=Some(f);
     }
 
     /// The Settings panel, centred near the top of the screen. It stays up until closed with Esc or a click
@@ -331,6 +420,7 @@ impl App {
         let content = Box::new(fly_widgets::EditWidgets::new(sel));
         self.win = Some(flyout::Flyout::open(menubar::Extra::Settings, content, 0, top, dpi));
         self.win_widgets = true;
+        widgets::editing(true);
     }
 
     /// Spotlight from Alt+Space or the menu bar's magnifier (works without the menu bar too).
@@ -431,7 +521,7 @@ impl App {
                     Key::Language => {
                         i18n::set(&c.language);
                         if let Some(w) = &self.win {
-                            let title = shell::wide(i18n::t("MacDock Settings"));
+                            let title = shell::wide(i18n::t("Dock Settings"));
                             unsafe { let _ = SetWindowTextW(w.hwnd, windows::core::PCWSTR(title.as_ptr())); }
                         }
                         if let Some(b) = self.bar.as_mut() {
@@ -449,6 +539,7 @@ impl App {
                         if let Some(b) = self.bar.as_mut() { b.set_solid_option(c.menu_bar_solid); }
                     }
                     Key::ReduceMotion => {
+                        widgets::reduce_motion(c.reduce_motion);
                         if let Some(b) = self.bar.as_mut() { b.set_reduce_motion(c.reduce_motion); }
                     }
                     Key::BatteryPct | Key::AiUsage | Key::TrayIcons => {
@@ -460,8 +551,12 @@ impl App {
                         if let Some(b) = self.bar.as_mut() {
                             b.set_option(o, on);
                         }
-                        if k == Key::AiUsage && on && c.menu_bar {
-                            ai_usage::start(c.claude_limit_5h, c.claude_usage_oauth, || {});
+                        if k == Key::AiUsage {
+                            if on && c.menu_bar {
+                                ai_usage::start(c.claude_limit_5h, c.claude_usage_oauth, || {});
+                            } else {
+                                ai_usage::disable();
+                            }
                         }
                     }
                     _ => {}
@@ -474,19 +569,28 @@ impl App {
         }
         self.sync_config(self.dock.hwnd, done);
         self.apply_genie_timing();
-        snow::set(self.dock.cfg.snowing());
+        snow::sync(&self.dock.cfg);
         true
     }
 
     fn reconcile_displays(&mut self) {
+        self.refresh_displays(false);
+    }
+
+    fn refresh_displays(&mut self, settled: bool) {
         // a side dock is one strip, on the monitor at that edge of the desktop. A bottom dock stays on
         // the primary, and SecondaryDocks adds the others.
         let edge = config::DockEdge::parse(&self.dock.cfg.dock_position);
-        self.dock.place_on(display::dock_monitor(edge));
+        let primary = display::dock_monitor(edge);
+        if settled && primary == self.dock.display {
+            self.dock.apply_display();
+        } else {
+            self.dock.place_on(primary);
+        }
         let wanted = if edge.vertical() || !self.dock.cfg.secondary_docks { Vec::new() } else { display::secondary() };
         self.secondary.retain_mut(|dock| {
             if let Some(d) = wanted.iter().find(|d| d.id == dock.display.id) {
-                if *d != dock.display { dock.display = *d; dock.apply_display(); }
+                if settled || *d != dock.display { dock.display = *d; dock.apply_display(); }
                 true
             } else {
                 destroy_dock(dock);
@@ -520,6 +624,7 @@ impl App {
     fn apply_genie_timing(&mut self) {
         let c = self.dock.config();
         flyout::set_motion(!c.reduce_motion);
+        crate::backdrop::PANEL_LIVE.store(c.live_glass, std::sync::atomic::Ordering::Relaxed);
         let secs = (c.genie_secs(false), c.genie_secs(true));
         if let Some(g) = self.genie.as_mut() {
             g.secs = secs;
@@ -529,20 +634,45 @@ impl App {
     fn handle(&mut self, e: Ev) -> bool {
         match e {
             Ev::Dock(source, de) => {
+                // The periodic desktop render can stall the entire animation.
+                // Leave explicit wallpaper changes alone.
+                if matches!(de, DockEv::WallpaperCheck) {
+                    if source == self.dock.hwnd && !desktop_slide::active() && self.fly.is_none() && !self.genie.as_ref().is_some_and(|g| g.busy()) {
+                        let sig = gfx::wallpaper_sig();
+                        gfx::wallpaper_probe(|| {
+                            self.dock.check_wallpaper(sig);
+                            for d in &mut self.secondary { d.check_wallpaper(sig); }
+                        });
+                    }
+                    return true;
+                }
                 let primary = source == self.dock.hwnd;
                 if !primary && matches!(de, DockEv::DisplayChanged) {
                     // A DPI change can be delivered only to the window on the affected monitor.
                     self.dock.handle(DockEv::DisplayChanged);
                     return true;
                 }
-                if primary && matches!(de, DockEv::DisplaySettled) { self.reconcile_displays(); }
+                if primary && matches!(de, DockEv::DisplaySettled) {
+                    desktop_slide::cancel();
+                    self.dock.handle(de);
+                    gfx::forget_desktop();
+                    flyout::forget_backdrop();
+                    picker::hide();
+                    self.refresh_displays(true);
+                    return true;
+                }
                 if primary && matches!(de, DockEv::Backdrop(true)) {
                     for d in &mut self.secondary { d.handle(DockEv::Backdrop(true)); }
                 }
                 if primary && matches!(de, DockEv::Refresh) {
+                    if self.fly.is_none() && self.win.is_none() {flyout::release_closed_panels();}
+
                     if let Some(pid) = taskbar::explorer_pid() {
                         if self.explorer_pid != Some(pid) {
                             self.explorer_pid = Some(pid);
+                            if let Some(g) = &mut self.genie { g.handle(genie::GenieEv::Display); }
+                            gfx::forget_desktop();
+                            flyout::forget_backdrop();
                             if let Some(b) = self.bar.as_mut() {
                                 b.shell_restarted();
                             }
@@ -557,8 +687,12 @@ impl App {
                     }
                     // Explorer's ABN_FULLSCREENAPP is unreliable with its taskbar hidden: ask on every refresh
                     self.update_fullscreen();
-                    // the Christmas theme turns itself on and off with December
-                    snow::set(self.dock.config().snowing());
+                    widgets::check_weather_animation();
+                    // Share weather data with the first configured weather card.
+                    if snow::sync(self.dock.config()) {
+                        self.dock.wake();
+                        for d in &mut self.secondary { d.wake(); }
+                    }
                 }
                 let action = if primary { self.dock.handle(de) } else {
                     let Some(d) = self.secondary.iter_mut().find(|d| d.hwnd == source) else { return true };
@@ -568,11 +702,18 @@ impl App {
                 if let Some(a) = action { return self.act(a, source); }
             }
             Ev::Foreground(h) => {
+                desktop_slide::foreground_changed(HWND(h as *mut _));
                 // another window came to the front: a full-screen app arrived or was left. The refresh timer
                 // asks too, but only every 3 s while the dock is away
                 self.update_fullscreen();
                 for d in &mut self.secondary { d.on_foreground(HWND(h as *mut _)); }
-                self.keep_over_desktop(HWND(h as *mut _));
+                // A foreground change can precede MINIMIZESTART in this same
+                // batch. Don't raise desktop windows over an in-flight overlay.
+                self.desktop_pending=is_desktop(HWND(h as *mut _));
+                if !self.desktop_pending {self.keep_over_desktop(HWND(h as *mut _));}
+                if !unsafe { IsIconic(HWND(h as *mut _)) }.as_bool() {
+                    let _ = genie::take_hidden(&[HWND(h as *mut _)]);
+                }
                 self.dock.on_foreground(HWND(h as *mut _));
                 if let Some(b) = self.bar.as_mut() {
                     b.on_foreground(HWND(h as *mut _));
@@ -595,12 +736,10 @@ impl App {
             Ev::Bar(be) => {
                 let Some(b) = self.bar.as_mut() else { return true };
                 b.auto_hide_dock = self.dock.auto_hide();
+                b.effect = fly_settings::EFFECTS.iter().position(|&s| s == self.dock.config().precipitation).unwrap_or(0);
                 match b.handle(be) {
                     Some(menubar::BarAct::Quit) => return false,
-                    Some(menubar::BarAct::Restart) => {
-                        restart();
-                        return false;
-                    }
+
                     Some(menubar::BarAct::ToggleAutoHide) => {
                         let on = !self.dock.auto_hide();
                         self.dock.set_auto_hide(on);
@@ -612,11 +751,16 @@ impl App {
                             menubar::BarOpt::AiUsage => c.ai_usage = on,
                             menubar::BarOpt::TrayIcons => c.tray_icons = on,
                         });
-                        if o == menubar::BarOpt::AiUsage && on {
-                            ai_usage::start(c.claude_limit_5h, c.claude_usage_oauth, || {});
+                        if o == menubar::BarOpt::AiUsage {
+                            if on {
+                                ai_usage::start(c.claude_limit_5h, c.claude_usage_oauth, || {});
+                            } else {
+                                ai_usage::disable();
+                            }
                         }
                     }
                     Some(menubar::BarAct::Flyout(kind, _, r)) => self.toggle_flyout(kind, r),
+                    Some(menubar::BarAct::Overview) => overview::open(),
                     Some(menubar::BarAct::OpenSettings) => self.open_settings(),
                     None => {}
                 }
@@ -635,8 +779,19 @@ impl App {
                 if let Some(cmd) = self.fly.as_mut().filter(|f| f.hwnd.0 as isize == h).and_then(|f| f.handle(fe)) {
                     self.close_flyout();
                     match cmd {
-                        flyout::Cmd::Launch(t) => shell::launch(&t),
+                        flyout::Cmd::Launch(t) => {
+                            let mon=display::cursor_work_area().0;
+                            let point=windows::Win32::Foundation::POINT{x:(mon.left+mon.right)/2,y:(mon.top+mon.bottom)/2};
+                            let id=display::at_point(point).id;
+                            self.secondary.iter_mut().find(|d|d.display.id==id).unwrap_or(&mut self.dock).library_start(&t);
+                            shell::launch(&t);
+                        }
+                        flyout::Cmd::Overview => overview::open(),
+                        flyout::Cmd::Notices => push(Ev::Notices),
                         flyout::Cmd::Pin(t) => self.dock.pin(&t),
+                        flyout::Cmd::Manage(t, c) => {
+                            if apps::manage(self.dock.hwnd, &t, c) { self.dock.pin(&t); }
+                        }
                         flyout::Cmd::Copy(s) => {
                             shell::copy_text(&s);
                         }
@@ -651,7 +806,42 @@ impl App {
                 }
             }
             Ev::Settings(ch) => return self.on_settings(ch),
+            Ev::OverviewPick(h,pid) => {
+                if shell::window_pid(h)==pid {
+                    if unsafe { IsIconic(h) }.as_bool() {
+                        let (icon,pour)=self.icon_for(h,None);
+                        if let Some(g)=self.genie.as_mut() { g.restore(h,vec![h],icon,pour); }
+                        else { genie::restore_async(h,vec![h]); }
+                    } else { shell::activate(h); }
+                }
+            }
+            Ev::DesktopMenu(x,y)=>{
+                self.close_flyout();
+                let (_,dpi)=display::cursor_work_area();
+                use menu::Entry;
+                let entries=[Entry::named("桌面概览"),Entry::named("应用程序"),Entry::named("搜索").gesture("Alt+Space"),
+                    Entry::Sep,Entry::named("编辑小组件…"),Entry::named("通知中心").gesture("Ctrl+Alt+N"),
+                    Entry::Sep,Entry::named("程序坞设置…")];
+                match menu::popup(self.dock.hwnd,&entries,menu::Anchor::Point(x,y),dpi) {
+                    Some(0)=>overview::open(),
+                    Some(1)=>self.open_launchpad(),
+                    Some(2)=>self.open_spotlight(),
+                    Some(4)=>self.open_widget_editor(0),
+                    Some(5)=>push(Ev::Notices),
+                    Some(7)=>self.open_settings(),
+                    _=>{}
+                }
+            }
             Ev::Spotlight => self.open_spotlight(),
+            Ev::Notices=>{
+                let right=unsafe{GetSystemMetrics(SM_CXSCREEN)}-10;
+                if self.bar.is_some(){self.toggle_flyout(menubar::Extra::Notifications,right);}
+                else {
+                    let same=self.fly.as_ref().is_some_and(|f|f.kind==menubar::Extra::Notifications);
+                    self.close_flyout();
+                    if !same {self.fly=Some(flyout::Flyout::open(menubar::Extra::Notifications,Box::new(badges::Center::new()),right,8,self.dock.dpi));}
+                }
+            }
             Ev::Genie(ge) => {
                 if let Some(g) = self.genie.as_mut() {
                     g.handle(ge);
@@ -685,7 +875,7 @@ mod monitor_tests {
         cfg.hide_taskbar = false;
         cfg.badges = false;
         let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(),
-            genie: None, bar: None, fly: None, win: None, win_widgets: false, fullscreen: false, fs_window: None, bar_away: false, explorer_pid: None, started: [false; 4] };
+            genie: None, bar: None, fly: None, win: None, win_widgets: false, fullscreen: false, fs_window: None, bar_away: false, explorer_pid: None, desktop_pending:false, started: [false; 4] };
         app.reconcile_displays();
         assert_eq!(app.secondary.len(), displays.len());
         let first = app.secondary[0].hwnd;
@@ -756,9 +946,11 @@ fn desktop_raised() -> bool {
             let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4);
             if IsWindowVisible(h).as_bool() && cloaked == 0 && shell::window_pid(h) != me {
                 if is_desktop(h) {
-                    return true;
+                    // The last app was minimized: a normal bottom-band desktop
+                    // is now first among visible windows. That isn't Win+D.
+                    return ex & WS_EX_TOPMOST.0 as isize != 0;
                 }
-                if ex & WS_EX_TOPMOST.0 as isize == 0 && ex & WS_EX_TOOLWINDOW.0 as isize == 0 {
+                if !IsIconic(h).as_bool() && ex & WS_EX_TOPMOST.0 as isize == 0 && ex & WS_EX_TOOLWINDOW.0 as isize == 0 {
                     return false;
                 }
             }
@@ -840,6 +1032,10 @@ fn set_spotlight_hotkey(on: bool) {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).is_some_and(|v|v=="--gpu-meter-pipe") {
+        power::serve_gpu();
+        return;
+    }
     if std::env::args().any(|a| a == "--restore") {
         // escape hatch if the dock was killed while the taskbar was hidden
         taskbar::restore(true);
@@ -883,6 +1079,7 @@ fn main() {
     menubar::heal_login();
     let cfg = Config::load();
     i18n::set(&cfg.language);
+    gfx::load_fonts();
     gfx::set_interface_font(&cfg.interface_font);
     if low_integrity() {
         // Explorer refuses AppBars from a low-integrity process and %APPDATA% is read-only to it: this happens
@@ -893,7 +1090,7 @@ fn main() {
                 windows::core::PCWSTR(shell::wide(i18n::t("MacDock is running at low integrity, so it cannot reserve screen space or save settings.
 
 Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDock) and start it from there.")).as_ptr()),
-                w!("MacDock"),
+                w!("Dock"),
                 MB_OK | MB_ICONWARNING,
             );
         }
@@ -921,7 +1118,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     let want_widgets = cfg.desktop_widgets;
     let want_switcher = cfg.app_switcher;
     let started = [cfg.menu_bar, want_widgets, want_switcher, cfg.claude_usage_oauth];
-    let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(), genie, bar, fly: None, win: None, win_widgets: false, fullscreen: false, fs_window: None, bar_away: false, explorer_pid: taskbar::explorer_pid(), started };
+    let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(), genie, bar, fly: None, win: None, win_widgets: false, fullscreen: false, fs_window: None, bar_away: false, explorer_pid: taskbar::explorer_pid(), desktop_pending:false, started };
     app.apply_genie_timing();
     if app.dock.config().launchpad_style == "classic" {
         flyout::warm_backdrop(); // only the full-screen Launchpad draws over it (~8 MB at 1080p)
@@ -932,7 +1129,9 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     app.dock.start();
     app.reconcile_displays();
     if want_widgets {
+        widgets::reduce_motion(app.dock.cfg.reduce_motion);
         widgets::start(); // after the bar and dock reserved their strips, so the work area is final
+        widgets::desktop_focus(is_desktop(unsafe { GetForegroundWindow() }));
     }
     if want_switcher {
         switcher::set_backtick(app.dock.config().alt_backtick);
@@ -941,11 +1140,8 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     }
     picker::start();
     winkey::set(app.dock.config().win_spotlight);
-    snow::set(app.dock.config().snowing());
-    update::cleanup();
-    if app.dock.config().update_check {
-        update::start(); // the menu's "Check for Updates" still works when this is off
-    }
+    snow::sync(app.dock.config());
+
     hang::watch(hwnd);
     if std::env::args().any(|a| a == "--settings") {
         app.open_settings();
@@ -960,31 +1156,61 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
 
     unsafe {
         set_spotlight_hotkey(app.dock.config().spotlight_hotkey);
+        // Optional target for Windows precision touchpad gesture mapping.
+        use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey,MOD_CONTROL,MOD_ALT,MOD_NOREPEAT,VK_F3};
+        let notices_key=RegisterHotKey(HWND::default(),3,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,b'N' as u32).is_ok();
+        let overview_key=RegisterHotKey(HWND::default(),2,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_F3.0 as u32).is_ok();
         let mut msg = MSG::default();
+        let mut scans = Vec::new();
         'run: loop {
-            if !app.awake() {
+            let animating = desktop_slide::active() || app.genie.as_ref().is_some_and(|g|g.busy());
+            widgets::window_motion(animating);
+            // Run before blocking in GetMessage after the last animation frame.
+            if app.desktop_pending && !animating && !app.genie.as_ref().is_some_and(|g|g.cover_armed()) {
+                app.desktop_pending=false;
+                app.keep_over_desktop(GetForegroundWindow());
+            }
+            if !scans.is_empty() && !animating {
+                for source in scans.drain(..) {
+                    if source == app.dock.hwnd || app.secondary.iter().any(|d| d.hwnd == source) {
+                        push(Ev::Dock(source, DockEv::Refresh));
+                    }
+                }
+            }
+            if !app.awake() && EVENTS.with(|q|q.borrow().is_empty()) {
                 // asleep: block until something happens
                 hang::mark(hang::IDLE, 0, 0);
                 if !GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
                     break;
                 }
                 if msg.message == WM_HOTKEY {
-                    push(Ev::Spotlight);
+                    if msg.wParam.0==1 {push(Ev::Spotlight);}
+                    else if overview_key && msg.wParam.0==2 {overview::open();}
+                    else if notices_key && msg.wParam.0==3 {push(Ev::Notices);}
                 }
                 hang::mark(hang::DISPATCH, msg.message, msg.hwnd.0 as isize);
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+            // Do not let a flood of window messages monopolize a display frame.
+            // Never drop input or timer messages: resume the pump on the next frame.
+            let pumping = animating.then(std::time::Instant::now);
+            // Let a pending caption press prepare the overlay before draining
+            // unrelated paint/timer messages. Keep the event order intact.
+            while !EVENTS.with(|q|matches!(q.borrow().last(),Some(Ev::Genie(genie::GenieEv::Down(..)) | Ev::MinimizeStart(_))))
+                && PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
                     break 'run;
                 }
                 if msg.message == WM_HOTKEY {
-                    push(Ev::Spotlight);
+                    if msg.wParam.0==1 {push(Ev::Spotlight);}
+                    else if overview_key && msg.wParam.0==2 {overview::open();}
+                    else if notices_key && msg.wParam.0==3 {push(Ev::Notices);}
                 }
                 hang::mark(hang::DISPATCH, msg.message, msg.hwnd.0 as isize);
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+                if pumping.is_some_and(|t|t.elapsed().as_micros() >= 1800) { break; }
             }
             loop {
                 let events: Vec<Ev> = EVENTS.with(|q| q.borrow_mut().drain(..).collect());
@@ -992,11 +1218,23 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                     break;
                 }
                 for e in events {
+                    let busy = desktop_slide::active() || app.genie.as_ref().is_some_and(|g|g.busy());
+                    // Defer shell enumeration until the entire animation burst ends.
+                    if let Ev::Dock(source, DockEv::Refresh) = &e {
+                        if busy {
+                            if !scans.contains(source) { scans.push(*source); }
+                            continue;
+                        }
+                    }
                     hang::mark(hang::EVENT, ev_kind(&e), 0);
                     if !app.handle(e) {
                         break 'run;
                     }
                 }
+            }
+            if app.desktop_pending && !desktop_slide::active() && !app.genie.as_ref().is_some_and(|g|g.busy() || g.cover_armed()) {
+                app.desktop_pending=false;
+                app.keep_over_desktop(GetForegroundWindow());
             }
             if app.awake() {
                 let t0 = std::time::Instant::now();
@@ -1011,6 +1249,9 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                         f.anim_tick();
                     }
                 }
+                if overview::opening(){overview::opening_frame(app.fullscreen || overview::awake() || app.genie.as_ref().is_some_and(|g|g.busy()));}
+                if desktop_slide::active() {desktop_slide::frame(app.fullscreen || overview::awake());}
+                overview::frame();
                 let t1 = std::time::Instant::now();
                 hang::mark(hang::GENIE, 0, 0);
                 if let Some(g) = app.genie.as_mut() {
@@ -1022,6 +1263,9 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                 genie::loop_times((t1 - t0).as_secs_f64() * 1e3, t2.elapsed().as_secs_f64() * 1e3);
             }
         }
+        desktop_slide::cancel();
+        overview::opening_frame(true);
+        overview::close();
         for h in hooks {
             let _ = UnhookWinEvent(h);
         }

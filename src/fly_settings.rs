@@ -94,13 +94,15 @@ pub enum Change {
 
 const STYLES: [&str; 2] = ["apps", "classic"];
 const STYLE_NAMES: [&str; 2] = ["Apps window", "Full screen"];
+pub const EFFECTS: [&str; 4] = ["weather", "rain", "snow", "off"];
+pub const EFFECT_NAMES: [&str; 4] = ["Weather sync", "Always rain", "Always snow", "Off"];
 const SEASONS: [&str; 3] = ["auto", "on", "off"];
 const SEASON_NAMES: [&str; 3] = ["December", "On", "Off"];
 const PREVIEWS: [&str; 2] = ["fan", "picker"];
 const PREVIEW_NAMES: [&str; 2] = ["Fan", "Previews"];
 const POS_NAMES: [&str; 3] = ["Left", "Bottom", "Right"];
 /// the choice rows, in the order their option ids are numbered (ID_CHOICE + 10 * row + option)
-const CHOICES: [Key; 5] = [Key::LaunchpadStyle, Key::Seasonal, Key::DockTint, Key::DockTintColor, Key::WindowPreview];
+const CHOICES: [Key; 6] = [Key::Snow, Key::LaunchpadStyle, Key::Seasonal, Key::DockTint, Key::DockTintColor, Key::WindowPreview];
 const TINT_NAMES: [&str; 5] = ["None", "Auto", "Dark", "Light", "Colour"];
 const TINT_COLOR_NAMES: [&str; 6] = ["Blue", "Purple", "Pink", "Orange", "Green", "Custom…"];
 /// Tint colour option that opens the Windows colour picker (any colour)
@@ -207,7 +209,13 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
             c.dock_tint_strength = s;
             return changed;
         }
-        Key::Snow => Some(&mut c.snow),
+        Key::Snow => {
+            let mode = EFFECTS[(v.round() as usize).min(3)];
+            let changed = c.precipitation != mode;
+            c.snow = mode != "off";
+            c.precipitation = mode.into();
+            return changed;
+        }
         Key::AutoHide => Some(&mut c.auto_hide),
         Key::Recents => Some(&mut c.show_recents),
         Key::WindowFan => Some(&mut c.window_fan),
@@ -291,8 +299,6 @@ enum Row {
 }
 
 const ID_RESTART: u32 = 100;
-const ID_CONFIG: u32 = 101;
-const ID_RESET: u32 = 102;
 const ID_RESET_ALL: u32 = 103;
 const ID_WIDGETS: u32 = 104;
 const ID_CLOSE: u32 = 110;
@@ -314,12 +320,10 @@ const INSET: f32 = 12.0;
 const TITLE_H: f32 = 22.0;
 
 /// The sidebar's pages: title, icon (Segoe Fluent glyph) and its tile colour.
-const PANES: [(&str, char, (u8, u8, u8)); 6] = [
+const PANES: [(&str, char, (u8, u8, u8)); 4] = [
     ("Dock", '\u{E75B}', (10, 132, 255)),
-    ("Appearance", '\u{E790}', (191, 90, 242)),
     ("Menu Bar", '\u{E700}', (90, 96, 110)),
     ("Desktop", '\u{E7F4}', (48, 176, 199)),
-    ("Animation", '\u{E945}', (255, 149, 0)),
     ("General", '\u{E713}', (142, 142, 147)),
 ];
 const ID_PANE: u32 = 120; // 120 + page
@@ -333,56 +337,39 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
     let mut v: Vec<(&'static str, Vec<Row>)> = Vec::new();
     match p {
         0 => {
-            v.push(("", vec![
-                Row::Slider(Key::IconSize, "Size", 32.0, 96.0),
-                Row::Slider(Key::Magnify, "Magnification", 1.0, 3.0),
-                Row::Slider(Key::DockGap, "Distance from the screen edge", config::DOCK_GAP.0, config::DOCK_GAP.1),
-                Row::Menu(Key::DockPosition, "Dock position screen", &POS_NAMES),
-            ]));
             let mut dock = vec![
                 Row::Switch(Key::AutoHide, "Automatically hide the dock"),
                 Row::Switch(Key::FullscreenReveal, "Show dock over full-screen apps"),
                 Row::Switch(Key::Recents, "Show recent apps"),
                 Row::Switch(Key::WindowFan, "Show an app's windows on hover"),
             ];
-            if c.window_fan { dock.push(Row::Choice(Key::WindowPreview, "Windows on hover", &PREVIEW_NAMES)); }
             dock.extend([
-                Row::Switch(Key::WindowDots, "A dot for each window"),
                 Row::Switch(Key::ClickCycles, "Click cycles through an app's windows"),
                 Row::Switch(Key::Downloads, "Show Downloads stack"),
                 Row::Switch(Key::Batteries, "Wireless device batteries"),
                 Row::Switch(Key::Badges, "Notification badges"),
             ]);
+            dock.extend([
+                Row::Switch(Key::Genie, "Genie effect when minimizing"),
+                Row::Switch(Key::LaunchBounce, "Bounce icons while apps open"),
+                Row::Switch(Key::ReduceMotion, "Reduce motion"),
+            ]);
             v.push(("", dock));
         }
         1 => {
-            let mut glass = vec![
-                Row::Switch(Key::LiveGlass, "Show windows through the glass"),
-                Row::Switch(Key::Tiles, "Icons on rounded tiles"),
-                Row::Choice(Key::DockTint, "Glass tint", &TINT_NAMES),
-            ];
-            if c.dock_tint == "color" { glass.push(Row::Swatches(Key::DockTintColor, "Tint colour")); }
-            if c.dock_tint != "none" { glass.push(Row::Slider(Key::DockTintStrength, "Tint strength", 0.0, 1.0)); }
-            v.push(("Glass", glass));
-            v.push(("", vec![Row::Dropdown(Key::InterfaceFont), Row::Choice(Key::LaunchpadStyle, "All apps", &STYLE_NAMES)]));
-            let mut xmas = vec![Row::Choice(Key::Seasonal, "Christmas theme", &SEASON_NAMES)];
-            if c.seasonal != "off" { xmas.push(Row::Switch(Key::Snow, "Snow in the menu bar")); }
-            v.push(("Christmas", xmas));
-        }
-        2 => {
             let mut bar = vec![Row::Switch(Key::MenuBar, "Menu bar")];
             if c.menu_bar {
                 bar.push(Row::Switch(Key::BatteryPct, "Battery percentage"));
                 bar.push(Row::Switch(Key::TrayIcons, "Tray icons in the menu bar"));
                 bar.push(Row::Switch(Key::AiUsage, "AI usage in the menu bar"));
                 if c.ai_usage { bar.push(Row::Switch(Key::ClaudeOAuth, "Claude limits from your Claude login")); }
-                bar.push(Row::Switch(Key::MenuBarSolid, "Solid menu bar when a window is maximized"));
                 bar.push(Row::Switch(Key::MenuBarFullscreen, "Menu bar over full-screen apps"));
             }
             v.push(("", bar));
             v.push(("", vec![Row::Switch(Key::HideTaskbar, "Hide the Windows taskbar")]));
         }
-        3 => {
+        2 => {
+            v.push(("", vec![Row::Choice(Key::Snow, "Precipitation", &EFFECT_NAMES)]));
             v.push(("", vec![Row::Switch(Key::Widgets, "Desktop widgets")]));
             let mut tab = vec![Row::Switch(Key::Switcher, "Mac-style Alt+Tab")];
             if c.app_switcher {
@@ -392,22 +379,6 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
             }
             v.push(("", tab));
             v.push(("", vec![Row::Switch(Key::WinSpotlight, "Windows key opens Spotlight"), Row::Switch(Key::SpotlightHotkey, "Alt+Space opens Spotlight"), Row::Switch(Key::SecondaryDocks, "Bottom dock on every monitor")]));
-        }
-        4 => {
-            let mut a = vec![Row::Switch(Key::Genie, "Genie effect when minimizing")];
-            if c.genie { a.push(Row::Slider(Key::GenieMs, "Minimize duration", config::GENIE_MS.0, 1200.0)); }
-            v.push(("", a));
-            v.push(("", vec![
-                Row::Slider(Key::MagnifySpeed, "Magnification speed", config::SPEED.0, 3.0),
-                Row::Slider(Key::HideSpeed, "Dock show / hide speed", config::SPEED.0, 3.0),
-                Row::Slider(Key::HideDelay, "Hide delay", 0.0, 1500.0),
-            ]));
-            v.push(("", vec![
-                Row::Switch(Key::LaunchBounce, "Bounce icons while apps open"),
-                Row::Switch(Key::BounceUntilOpened, "Keep bouncing until a waiting app is opened"),
-                Row::Switch(Key::ReduceMotion, "Reduce motion"),
-                Row::Note("Reduce motion snaps the dock instead of animating it. Turn the Genie effect off to minimize with the Windows animation."),
-            ]));
         }
         _ => v.push(("", vec![Row::Dropdown(Key::Language)])),
     }
@@ -680,7 +651,7 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::DockTintColor => config::TINT_COLORS.iter().position(|(n, _)| n.eq_ignore_ascii_case(&c.dock_tint_color)).map_or(TINT_CUSTOM as f64, |i| i as f64),
         Key::DockTintStrength => c.dock_tint_strength,
         Key::DockGap => c.dock_gap,
-        Key::Snow => b(c.snow),
+        Key::Snow => EFFECTS.iter().position(|x| *x == c.precipitation).unwrap_or(0) as f64,
         Key::AutoHide => b(c.auto_hide),
         Key::Recents => b(c.show_recents),
         Key::WindowFan => b(c.window_fan),
@@ -816,7 +787,7 @@ impl Content for Settings {
     fn draw(&mut self, ui: &mut Ui) -> f32 {
         let cw = ui.w;
         traffic_lights(ui, TITLE_H / 2.0);
-        let ver = format!("v{}", crate::update::CURRENT);
+        let ver = "Local".to_owned();
         let vw = ui.text_w(&ver, 11.5, 400);
         ui.text_mid(cw - vw, TITLE_H / 2.0, &ver, 11.5, 400, white(0x66), 0.0);
         let top = TITLE_H + 14.0;
@@ -838,10 +809,10 @@ impl Content for Settings {
         let due = self.restart_due();
         let bottom = top + PANE_H;
         if due {
-            let msg = t("Restart MacDock to apply the menu bar, widgets and Alt+Tab changes.");
+            let msg = t("Restart Dock to apply the menu bar, widgets and Alt+Tab changes.");
             let mh = ui.wrapped_lines(msg, 11.5, 400, SIDE_W - 8.0).len() as f32 * ui.line_h(11.5, 400);
             ui.text_wrap(4.0, bottom - 40.0 - mh - 8.0, msg, 11.5, 400, white(0xD9), SIDE_W - 8.0);
-            button(ui, ID_RESTART, 0.0, bottom - 30.0, SIDE_W, t("Restart MacDock"), true);
+            button(ui, ID_RESTART, 0.0, bottom - 30.0, SIDE_W, t("Restart Dock"), true);
         }
 
         // the page
@@ -854,18 +825,12 @@ impl Content for Settings {
         }
         let bw = (pw - 10.0) / 2.0;
         match self.pane {
-            3 => {
+            2 => {
                 button(ui, ID_WIDGETS, x, y, pw, t("Edit Widgets…"), false);
                 y += 40.0;
             }
-            4 => {
-                button(ui, ID_RESET, x, y, bw, t("Reset Animations"), false);
-                y += 40.0;
-            }
-            5 => {
-                y += ui.text_wrap(x + 4.0, y, t("Changes apply right away and are saved to config.json."), 11.5, 400, white(0x80), pw - 8.0) + 10.0;
-                button(ui, ID_RESTART, x, y, bw, t("Restart MacDock"), due);
-                button(ui, ID_CONFIG, x + bw + 10.0, y, bw, t("Open config.json"), false);
+            3 => {
+                button(ui, ID_RESTART, x, y, bw, t("Restart Dock"), due);
                 y += 40.0;
                 if self.confirm_reset {
                     button_red(ui, ID_RESET_ALL, x, y, bw, t("Click again to reset"));
@@ -961,12 +926,7 @@ impl Content for Settings {
             ID_ZOOM => return Cmd::Zoom,
             ID_RESTART => push(Ev::Settings(Change::Restart)),
             _ if (ID_PANE..ID_PANE + PANES.len() as u32).contains(&id) => self.pane = (id - ID_PANE) as usize,
-            ID_CONFIG => push(Ev::Settings(Change::OpenConfig)),
             ID_WIDGETS => push(Ev::Settings(Change::EditWidgets(usize::MAX))),
-            ID_RESET => {
-                reset_animations(&mut self.cfg);
-                push(Ev::Settings(Change::ResetAnimations));
-            }
             _ if (ID_CHOICE..ID_CHOICE + 10 * CHOICES.len() as u32).contains(&id) => {
                 let offset = id - ID_CHOICE;
                 self.set(CHOICES[(offset / 10) as usize], (offset % 10) as f64, true)
@@ -1044,7 +1004,7 @@ mod tests {
         c.reduce_motion = true;
         reset_animations(&mut c);
         assert!(!c.reduce_motion);
-        assert_eq!(c.genie_ms, 560.0);
+        assert_eq!(c.genie_ms, 500.0);
     }
 
     #[test]
@@ -1076,11 +1036,28 @@ mod tests {
     #[test]
     fn dock_gap_rounds_and_clamps() {
         let mut c = Config::default();
-        assert_eq!(c.dock_gap, 6.0, "the default keeps the dock where it was");
+        assert_eq!(c.dock_gap, 5.0, "use the calibrated bottom inset");
         assert!(apply(&mut c, Key::DockGap, 0.4));
         assert_eq!(c.dock_gap, 0.0);
         assert!(apply(&mut c, Key::DockGap, 99.0));
         assert_eq!(c.dock_gap, config::DOCK_GAP.1);
+    }
+
+    #[test]
+    fn precipitation_menu_matches_settings() {
+        let mut c = Config::default();
+        for n in [1,2,3,0] {
+            assert!(apply(&mut c,Key::Snow,n as f64));
+            assert_eq!(c.precipitation,EFFECTS[n]);
+            assert_eq!(c.snow,n!=3);
+        }
+        for p in 0..PANES.len() {
+            for (_,rows) in pane_groups(p,&c) {
+                for row in rows {
+                    assert!(!matches!(row,Row::Slider(..)|Row::Swatches(..)|Row::Dropdown(Key::InterfaceFont)));
+                }
+            }
+        }
     }
 
     #[test]
@@ -1104,6 +1081,12 @@ mod tests {
             let (w, h, px) = crate::flyout::snapshot(&mut s, 1.25);
             let path = format!(r"{}\target\{file}.png", env!("CARGO_MANIFEST_DIR"));
             assert!(crate::gfx::save_png(&path, w, h, &px));
+            for pane in 1..PANES.len() {
+                s.pane = pane;
+                let (w,h,px) = crate::flyout::snapshot(&mut s,1.25);
+                assert!(crate::gfx::save_png(&format!("{path}.{pane}.png"),w,h,&px));
+            }
+            s.pane = 0;
             if crate::gfx::interface_fonts().len() > 1 {
                 assert!(apply(&mut s.cfg, Key::InterfaceFont, 1.0));
                 crate::gfx::set_interface_font(&s.cfg.interface_font);

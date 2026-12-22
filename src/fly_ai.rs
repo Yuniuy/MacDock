@@ -9,10 +9,14 @@ use crate::flyout::{white, Cmd, Content, Ui};
 
 pub const CLAUDE: (u8, u8, u8) = (0xE8, 0x8A, 0x5E);
 pub const CODEX: (u8, u8, u8) = (0x4C, 0xC9, 0xB0);
+const AG: (u8,u8,u8) = (174,158,255);
+fn tint(name:&str)->(u8,u8,u8) {
+    match name {"Codex"=>CODEX,"Antigravity"=>AG,_=>CLAUDE}
+}
 const GREEN: (u8, u8, u8) = (0x34, 0xC7, 0x59);
 const AMBER: (u8, u8, u8) = (0xFF, 0x9F, 0x0A);
 const RED: (u8, u8, u8) = (0xFF, 0x45, 0x3A);
-const GREY: (u8, u8, u8) = (0x8E, 0x8E, 0x93);
+
 
 /// Bar / ring colour for a used percentage.
 pub fn level(pct: f64) -> (u8, u8, u8) {
@@ -60,11 +64,12 @@ fn ago(secs: i64) -> String {
 pub struct AiFly {
     sum: Option<Arc<Summary>>,
     gen: u64,
+    tab: usize,
 }
 
 impl AiFly {
     pub fn new() -> AiFly {
-        AiFly { sum: ai_usage::summary(), gen: ai_usage::generation() }
+        AiFly { sum: ai_usage::summary(), gen: ai_usage::generation(), tab: 0 }
     }
 
     fn provider(&self, ui: &mut Ui, y: f32, p: &Provider, tint: (u8, u8, u8), now: i64) -> f32 {
@@ -153,8 +158,8 @@ impl AiFly {
         let (t_h, s_h) = (ui.line_h(12.5, 600), ui.line_h(10.5, 400));
         let row_h = 7.0 + t_h + 1.0 + s_h + 7.0;
         for (i, se) in list.iter().take(MAX).enumerate() {
-            let tint = if se.provider == "Codex" { CODEX } else { CLAUDE };
-            ui.fill(0.0, y, w, row_h, 9.0, white(if i % 2 == 0 { 0x0E } else { 0x09 }));
+            let tint = tint(se.provider);
+            if i>0 { ui.line(24.,y,w-10.,y,0.6,white(30)); }
             let cy = y + 7.0;
             // dot: provider colour, a halo while it burned tokens in the last 5 minutes
             let dx = 12.0;
@@ -170,7 +175,7 @@ impl AiFly {
             };
             let rw = ui.text_w(&rt, 12.0, 600);
             ui.text(w - 10.0 - rw, cy, &rt, 12.0, 600, rc, 0.0);
-            ui.text(24.0, cy, &se.title, 12.5, 600, white(0xEE), w - 24.0 - rw - 20.0);
+            ui.smooth_label_mid(24.,dy,&se.title,12.5,white(243),Some(w-44.-rw));
             let mut sub = vec![];
             if !se.project.is_empty() && se.project != se.title {
                 sub.push(se.project.clone());
@@ -230,7 +235,7 @@ impl AiFly {
 
 impl Content for AiFly {
     fn width(&self) -> f32 {
-        356.0
+        416.0
     }
     fn padding(&self) -> (f32, f32) {
         (16.0, 14.0)
@@ -247,6 +252,7 @@ impl Content for AiFly {
     }
     fn click(&mut self, id: u32, _fx: f32) -> Cmd {
         match id {
+            10..=13 => { self.tab=(id-10) as usize; Cmd::None }
             1 => Cmd::Launch(crate::config::path()),
             _ => Cmd::None,
         }
@@ -259,88 +265,124 @@ impl Content for AiFly {
             return 20.0 + 12.0 + ui.text(0.0, 32.0, crate::i18n::t("Reading logs…"), 11.5, 400, white(0x80), 0.0).min(0.0) + ui.line_h(11.5, 400);
         };
         let now = ai_usage::now();
-        let r5 = s.rate5();
-
-        // header + chip
-        ui.text_mid(0.0, 10.0, crate::i18n::t("AI Usage"), 13.5, 600, white(0xF2), 0.0);
-        let (chip, tint) = if r5 > 0.0 { (crate::i18n::t("Burning"), AMBER) } else { (crate::i18n::t("Idle"), GREY) };
-        let cw = ui.text_w(chip, 11.0, 600) + 16.0;
-        ui.fill(w - cw, 10.0 - 9.5, cw, 19.0, 9.0, a(tint, 0x26));
-        ui.text_mid(w - cw + 8.0, 9.5, chip, 11.0, 600, a(tint, 255), 0.0);
-        let mut y = 30.0;
-
-        // hero: combined tok/s over 5 min
-        let big_h = ui.line_h(34.0, 600);
-        let bw = ui.text(0.0, y, &rate(r5), 34.0, 600, white(255), 0.0);
-        let small_h = ui.line_h(15.0, 500);
-        ui.text(bw + 5.0, y + big_h - 7.0 - small_h, crate::i18n::t("tok/s"), 15.0, 500, white(0x8C), 0.0);
-        y += big_h - 3.0;
-        let line = crate::i18n::fmt!("last 5 min  ·  30-min average {} tok/s", "最近 5 分钟 · 半小时平均 {} 词元/秒", rate(s.rate30()));
-        ui.text(0.0, y, &line, 12.0, 400, white(0x99), w);
-        y += ui.line_h(12.0, 400) + 14.0;
-
-        // last 24 hours, stacked per hour
-        let chart_h = 38.0;
-        let hours: Vec<(u64, u64)> = (0..24)
-            .map(|i| (s.claude.as_ref().map_or(0, |p| p.hourly[i]), s.codex.as_ref().map_or(0, |p| p.hourly[i])))
-            .collect();
-        let max = hours.iter().map(|(a, b)| a + b).max().unwrap_or(0).max(1) as f32;
-        let bw = (w - 23.0 * 3.0) / 24.0;
-        for (i, (cl, cx)) in hours.iter().enumerate() {
-            let x = i as f32 * (bw + 3.0);
-            ui.fill(x, y, bw, chart_h, 2.0, white(0x08));
-            let h1 = chart_h * *cl as f32 / max;
-            let h2 = chart_h * *cx as f32 / max;
-            if h1 > 0.0 {
-                ui.fill(x, y + chart_h - h1, bw, h1.max(1.5), 2.0, a(CLAUDE, 0xE0));
-            }
-            if h2 > 0.0 {
-                ui.fill(x, y + chart_h - h1 - h2, bw, h2.max(1.5), 2.0, a(CODEX, 0xE0));
-            }
-        }
-        y += chart_h + 5.0;
-        let lh = ui.line_h(10.5, 400);
-        ui.text(0.0, y, crate::i18n::t("24 h ago"), 10.5, 400, white(0x66), 0.0);
-        let peak = crate::i18n::fmt!("peak {} tok/h", "峰值 {} 词元/小时", compact(max as f64));
-        let pw = ui.text_w(&peak, 10.5, 400);
-        ui.text((w - pw) / 2.0, y, &peak, 10.5, 400, white(0x66), 0.0);
-        let nw = ui.text_w(crate::i18n::t("now"), 10.5, 400);
-        ui.text(w - nw, y, crate::i18n::t("now"), 10.5, 400, white(0x66), 0.0);
-        y += lh + 12.0;
-
-        // sessions with tokens in the last 30 minutes
-        if !s.sessions.is_empty() {
-            y = self.sessions(ui, y, &s.sessions, now) + 12.0;
-        }
-
-        // one card per provider
-        let mut any = false;
-        if let Some(p) = &s.claude {
-            y = self.provider(ui, y, p, CLAUDE, now) + 8.0;
-            any = true;
-        }
-        if let Some(p) = &s.codex {
-            y = self.provider(ui, y, p, CODEX, now) + 8.0;
-            any = true;
-        }
-        if !any {
-            y += ui.text_wrap(0.0, y, crate::i18n::t("No Claude Code or Codex logs from the last 7 days."), 11.5, 400, white(0x80), w) + 8.0;
-        }
-
-        // note
-        y += 2.0;
-        let note = if s.claude.as_ref().is_some_and(|p| p.limits.is_empty()) {
-            "Read from local logs. Claude Code logs no limit: turn on ClaudeUsageOAuth in config.json for its real 5-hour and weekly limits, or set ClaudeLimit5h for an estimate."
-        } else if s.claude.as_ref().is_some_and(|p| p.limits.iter().any(|l| l.label == "Weekly")) {
-            "Tokens from local logs. Claude limits from Anthropic's usage endpoint (your Claude Code login), Codex limits from its own reports."
-        } else {
-            "Read from local logs. Codex limits are its own server reports; Claude's percentage is estimated from ClaudeLimit5h."
+        let zh=crate::i18n::lang()==crate::i18n::Lang::ZhCn;
+        let tr=|cn:&'static str,en:&'static str| if zh {cn}else{en};
+        let active=[None,Some("Codex"),Some("Antigravity"),Some("Claude Code")][self.tab];
+        let chosen:Vec<_>=s.providers().filter(|p|active.is_none_or(|v|v==p.name)).collect();
+        let total:u64=chosen.iter().map(|p|p.today).sum();
+        let speed:f64=chosen.iter().map(|p|p.rate5()).sum();
+        let average:f64=if self.tab==0 {s.rate30()} else {chosen.iter().map(|p|p.rate30()).sum()};
+        let right=|ui:&mut Ui,x:f32,y:f32,t:&str,sz:f32,c| {
+            let len=ui.smooth_label_width(t,sz);
+            ui.smooth_label_mid(x-len,y,t,sz,c,None);
         };
-        y += ui.text_wrap(0.0, y, crate::i18n::t(note), 10.5, 400, white(0x66), w);
-        y += 6.0;
-        let hov = ui.row(1, -6.0, y - 3.0, ui.text_w(crate::i18n::t("Open config.json"), 11.0, 500) + 12.0, ui.line_h(11.0, 500) + 6.0);
-        ui.text(0.0, y, crate::i18n::t("Open config.json"), 11.0, 500, if hov { white(0xF2) } else { (0x0A, 0x84, 0xFF, 255) }, 0.0);
-        y + ui.line_h(11.0, 500)
+        ui.heading(2.,13.,tr("AI 用量","AI usage"),18.,None);
+        let state=if speed>0. {tr("使用中","Active")} else {tr("空闲","Idle")};
+        let sw=ui.smooth_label_width(state,11.5);
+        ui.circle(w-sw-12.,13.,3.,if speed>0. {a(CODEX,255)} else {white(116)});
+        right(ui,w-1.,13.,state,11.5,white(206));
+        ui.fill(0.,38.,w,32.,16.,(4,10,27,76));
+        ui.outline(0.,38.,w,32.,16.,0.75,white(34));
+        let mut x=3.;
+        for (i,(label,share)) in [(tr("总览","All"),0.19),("Codex",0.23),("Antigravity",0.34),("Claude",0.24)].into_iter().enumerate() {
+            let width=(w-6.)*share;
+            let hot=ui.hit(10+i as u32,x,38.,width,32.);
+            if i==self.tab || hot {
+                ui.fill(x,41.,width,26.,13.,white(if i==self.tab {53}else{16}));
+                ui.outline(x,41.,width,26.,13.,0.7,white(48));
+            }
+            let tw=ui.smooth_label_width(label,12.5);
+            ui.smooth_label_mid(x+(width-tw)*0.5,54.,label,12.5,white(if i==self.tab {255}else{190}),None);
+            x+=width;
+        }
+        if chosen.is_empty() {
+            ui.smooth_label_mid(5.,105.,tr("近 7 天未找到本机用量记录","No local usage in the last 7 days"),13.,white(200),Some(w-10.));
+            return 139.;
+        }
+        ui.smooth_label_mid(3.,95.,tr("今日 Token","Tokens today"),12.,white(186),None);
+        let digits=|v:u64| {
+            let mut t=String::new();
+            let raw=v.to_string();
+            for (i,c) in raw.chars().enumerate(){
+                if i>0 && (raw.len()-i)%3==0 {t.push(',');}
+                t.push(c);
+            }
+            t
+        };
+        let value=digits(total);
+        let sz=if total>=100_000_000 {26.}else{32.};
+        ui.heading(1.,125.,&value,sz,Some(w-116.));
+        right(ui,w-3.,107.,&format!("{} tok/s",rate(speed)),15.,white(246));
+        right(ui,w-3.,130.,&format!("{}  {}",tr("30 分钟均速","30m avg"),rate(average)),11.5,white(164));
+        let bins:[u64;24]=std::array::from_fn(|i|chosen.iter().map(|p|p.hourly[i]).sum());
+        let peak=bins.iter().copied().max().unwrap_or(0).max(1) as f32;
+        let width=(w-6.-23.*4.)/24.;
+        for j in 0..3 {
+            let y=157.+j as f32*30.;
+            ui.line(3.,y,w-3.,y,0.6,white(32));
+        }
+        for i in 0..24 {
+            let x=3.+i as f32*(width+4.);
+            let mut y=217.;
+            for p in &chosen {
+                if p.hourly[i]==0 {continue;}
+                let h=(60.*p.hourly[i] as f32/peak).max(1.8);
+                y-=h;
+                ui.fill(x,y,width,h,(h*0.5).min(3.),a(tint(p.name),230));
+            }
+            if bins[i]==0 {ui.fill(x,215.,width,2.,1.,white(56));}
+        }
+        ui.smooth_label_mid(3.,231.,tr("近 24 小时","Last 24 hours"),11.,white(170),None);
+        right(ui,w-3.,231.,tr("现在","Now"),11.,white(170));
+        let mut y=253.;
+        if self.tab==0 {
+            let height=chosen.len() as f32*54.+6.;
+            ui.line(3.,y,w-3.,y,0.7,white(42));
+            y+=3.;
+            for p in &chosen {
+                let id=match p.name {"Codex"=>11,"Antigravity"=>12,_=>13};
+                if ui.hit(id,0.,y,w,54.) {ui.fill(3.,y,w-6.,54.,15.,white(19));}
+                ui.circle(17.,y+27.,4.,a(tint(p.name),255));
+                ui.heading(30.,y+18.,p.name,14.,None);
+                let sub=if p.name=="Antigravity" {
+                    format!("{} {} · {} {}",s.ag_stats.calls,tr("次生成","calls"),tr("缓存读取","cached"),compact(s.ag_stats.cache as f64))
+                } else if let Some(l)=p.worst(){
+                    format!("{} · {} {:.0}%",crate::i18n::t(&l.label),tr("已用","used"),l.used)
+                } else {ago(now-p.last)};
+                ui.smooth_label_mid(30.,y+36.,&sub,11.5,white(163),Some(w-155.));
+                right(ui,w-30.,y+27.,&digits(p.today),14.,white(245));
+                ui.glyph(w-14.,y+27.,'\u{E76C}',9.,white(148));
+                y+=54.;
+                if y<253.+height-4. {ui.line(30.,y,w-15.,y,0.65,white(32));}
+            }
+            y+=17.;
+        } else if self.tab==2 {
+            let ag=&s.ag_stats;
+            ui.fill(0.,y,w,142.,19.,(7,15,33,72));
+            for (i,(label,n)) in [(tr("生成次数","Generations"),ag.calls),(tr("输入（含缓存写入）","Input incl. cache writes"),ag.input),
+                (tr("输出（含推理）","Output incl. reasoning"),ag.output),(tr("缓存读取（单列）","Cache reads (separate)"),ag.cache)].into_iter().enumerate(){
+                let cy=y+23.+i as f32*32.;
+                ui.smooth_label_mid(16.,cy,label,13.,white(212),None);
+                right(ui,w-16.,cy,&digits(n),14.,if i==3 {a(AG,255)}else{white(255)});
+            }
+            y+=158.;
+        } else {
+            let p=chosen[0];
+            y=self.provider(ui,y,p,tint(p.name),now)+14.;
+        }
+        if s.ag_stats.incomplete && (self.tab==0 || self.tab==2) {
+            ui.smooth_label_mid(3.,y+8.,tr("部分记录暂不可读，将自动重试","Partial data · retrying"),12.,a(AMBER,255),None);
+            y+=25.;
+        }
+        let sessions:Vec<_>=s.sessions.iter().filter(|se|active.is_none_or(|v|v==se.provider)).cloned().collect();
+        if !sessions.is_empty(){y=self.sessions(ui,y,&sessions,now)+13.;}
+        let note=if self.tab==2 {tr("本机生成记录 · 不代表官方剩余额度","Local activity · not a quota reading")}
+            else if self.tab==3 && s.claude.as_ref().is_some_and(|p|p.plan.is_none()&&p.limits.len()==1) {tr("Claude 周期额度为估算值","Claude window is estimated")}
+            else {tr("合计不含缓存读取 · 速率取近 5 分钟均值","Cache reads excluded · 5m average rate")};
+        ui.smooth_label_mid(2.,y+10.,note,11.,white(166),Some(w-68.));
+        let hot=ui.hit(1,w-58.,y-3.,58.,26.);
+        right(ui,w-3.,y+10.,tr("配置","Config"),12.,white(if hot {255}else{196}));
+        y+24.
     }
 }
 
@@ -365,6 +407,29 @@ mod tests {
         }
         save(&mut AiFly::new(), "ai_real");
 
+    }
+
+    #[test]
+    #[ignore]
+    fn ai_dashboard_live() {
+        crate::i18n::set("zh-CN");
+        let now=ai_usage::now();
+        let mut sum=Summary { now,
+            antigravity:Some(Provider{name:"Antigravity",today:128635,hourly:std::array::from_fn(|i| ((i*47)%19) as u64*600),last:now,..Default::default()}),
+            codex:Some(Provider{name:"Codex",today:854871,tok5:41200,last:now,hourly:std::array::from_fn(|i| ((i*11)%23) as u64*3500),..Default::default()}),
+            ..Default::default()};
+        sum.ag_stats.calls=12;
+        sum.ag_stats.cache=871432;
+        sum.ag_stats.input=119714;
+        sum.ag_stats.output=8921;
+        let mut f=AiFly{sum:Some(Arc::new(sum)),gen:0,tab:0};
+        for id in [10,12] {
+            f.click(id,0.);
+            let (pm,spots)=crate::flyout::control_preview(&mut f,1.5);
+            assert!(spots.len()>=5);
+            assert!(crate::gfx::save_png(&format!("target/ai-{id}.png"),pm.width(),pm.height(),pm.data()));
+        }
+        crate::i18n::set("en");
     }
 
     #[test]
@@ -401,7 +466,7 @@ mod tests {
             se("Claude Code", "Lintasi driver GPS report", "armada", Some("claude-sonnet-5-5"), now - 40, 120_000, 900_000),
             se("Codex", "Fix flaky routing tests", "RouteBench", Some("gpt-5.5-codex"), now - 900, 0, 55_000),
         ];
-        let mut f = AiFly { sum: Some(Arc::new(Summary { now, claude: Some(claude), codex: Some(codex), sessions })), gen: 0 };
+        let mut f = AiFly { sum: Some(Arc::new(Summary { now, claude: Some(claude), codex: Some(codex), sessions, ..Default::default() })), gen: 0, tab: 0 };
         save(&mut f, "ai_busy");
         crate::i18n::set("zh-CN");
         save(&mut f, "ai_busy_zh_cn");

@@ -341,6 +341,14 @@ impl Shell {
 
     /// Top-level windows that would get a taskbar button, in z-order (front first).
     pub fn app_windows(&mut self) -> Vec<AppWindow> {
+        self.collect_windows(true,false)
+    }
+
+    pub fn overview_windows(all_spaces:bool) -> Vec<AppWindow> {
+        Self::default().collect_windows(false,all_spaces)
+    }
+
+    fn collect_windows(&mut self, identity: bool, all_spaces:bool) -> Vec<AppWindow> {
         if self.procs.len() > 400 {
             self.procs.clear();
         }
@@ -369,7 +377,7 @@ impl Shell {
                     continue;
                 }
                 let mut cloaked = 0u32;
-                if DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut c_void, 4).is_ok() && cloaked != 0 {
+                if DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut c_void, 4).is_ok() && cloaked != 0 && !(all_spaces && cloaked==2) {
                     continue;
                 }
                 let mut tb = [0u16; 512];
@@ -386,6 +394,11 @@ impl Shell {
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(h, Some(&mut pid));
                 if pid == me {
+                    continue;
+                }
+                if !identity {
+                    out.push(AppWindow { hwnd:h, pid,title,exe:None,aumid:None,window_aumid:None,
+                        profile_directory:None,relaunch:None });
                     continue;
                 }
                 let (mut exe, paumid) = self.process_info(pid);

@@ -9,17 +9,41 @@ use embed_manifest::manifest::DpiAwareness;
 use embed_manifest::{embed_manifest, new_manifest};
 use std::{env, fs, path::PathBuf};
 
-const PRODUCT: &str = "MacDock";
-const DESCRIPTION: &str = "MacDock - macOS-style dock and menu bar for Windows";
-const COMPANY: &str = "Jayson Christopher Lim";
+const PRODUCT: &str = "Dock";
+const DESCRIPTION: &str = "Dock and desktop controls";
+
 const COPYRIGHT: &str = "Copyright (c) 2026 Jayson Christopher Lim. MIT License.";
 
+#[cfg(windows)]
+fn compile_genie() {
+    use windows::{core::s, Win32::Graphics::Direct3D::Fxc::D3DCompile};
+    let src = include_bytes!("src/genie.hlsl");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    for (entry, profile, name) in [(s!("vs"),s!("vs_4_0"),"genie.vs"),(s!("ps"),s!("ps_4_0"),"genie.ps")] {
+        unsafe {
+            let mut code = None;
+            D3DCompile(src.as_ptr().cast(), src.len(), None, None, None, entry, profile, 0, 0,
+                &mut code, None).expect("compile genie shader");
+            let blob = code.unwrap();
+            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            fs::write(out.join(name), bytes).expect("write genie shader");
+        }
+    }
+    println!("cargo:rustc-cfg=genie_embedded");
+}
+
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(genie_embedded)");
+    println!("cargo:rerun-if-changed=src/genie.hlsl");
+    #[cfg(windows)]
+    compile_genie();
     println!("cargo:rerun-if-changed=build.rs");
     if env::var_os("CARGO_CFG_WINDOWS").is_none() {
         return;
     }
-    let manifest = new_manifest(PRODUCT).dpi_awareness(DpiAwareness::PerMonitorV2);
+    let manifest = new_manifest(PRODUCT)
+        .heap_type(embed_manifest::manifest::HeapType::SegmentHeap)
+        .dpi_awareness(DpiAwareness::PerMonitorV2);
     let target = env::var("TARGET").unwrap_or_default();
     if !target.starts_with("x86_64-pc-windows-gnu") {
         // MSVC (or anything else): let the crate hand the manifest to the linker as before.
@@ -83,7 +107,7 @@ fn version_info(version: &str) -> Vec<u8> {
         0,
         true,
         &[
-            string("CompanyName", COMPANY),
+
             string("FileDescription", DESCRIPTION),
             string("FileVersion", &v4),
             string("InternalName", "macdock"),
@@ -91,7 +115,7 @@ fn version_info(version: &str) -> Vec<u8> {
             string("OriginalFilename", "macdock.exe"),
             string("ProductName", PRODUCT),
             string("ProductVersion", version),
-            string("Comments", "https://github.com/GodrezJr2/MacDock"),
+
         ],
     );
     let strings = node("StringFileInfo", &[], 0, true, &[table]);

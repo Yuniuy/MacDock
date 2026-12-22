@@ -55,7 +55,7 @@ const LIFT: f32 = 30.0; // a hovered card moves out of the hand this far
 const MARGIN: f32 = 44.0; // room for shadows and the lift around the cards
 const CORNER: f32 = 12.0;
 const MAX_CARDS: usize = 9;
-const OPEN_SECS: f32 = 0.30;
+const OPEN_SECS: f32 = 0.26;
 const LINGER_SECS: f32 = 0.28; // off the fan this long and it closes
 
 static HWND_FAN: AtomicIsize = AtomicIsize::new(0);
@@ -101,6 +101,7 @@ pub fn open_for(key: &str) -> bool {
 
 struct Card {
     hwnd: isize,
+    pid: u32,
     img: Pixmap,
     shadow: Option<(Pixmap, f32, f32)>,
     angle: f32, // at rest, degrees
@@ -417,7 +418,7 @@ impl Fan {
             let img = make_card(pic, r.icon.as_ref(), title, s)?;
             let (w, hh) = (img.width() as f32, img.height() as f32);
             let shadow = gfx::rrect_shadow(0.0, 6.0 * s, w, hh, CORNER * s, 16.0 * s, (0, 0, 0, 0x80));
-            Some(Card { hwnd: *h, img, shadow, angle, lift: 0.0 })
+            Some(Card { hwnd: *h, pid: crate::shell::window_pid(HWND(*h as *mut _)), img, shadow, angle, lift: 0.0 })
         }).collect();
         if self.cards.is_empty() {
             self.finish();
@@ -647,6 +648,29 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return LRESULT(0);
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_RBUTTONUP => {
+            let (x,y) = ((lp.0 & 0xffff) as i16 as f32, ((lp.0>>16)&0xffff) as i16 as f32);
+            let target = with(|f| {
+                if f.closing || f.open < 0.9 { return None; }
+                let i=f.card_at(x,y,0.)?;
+                let card=&f.cards[i];
+                Some((HWND(card.hwnd as *mut _),card.pid))
+            }).flatten();
+            if let Some((win,pid)) = target {
+                if pid==0 || crate::shell::window_pid(win)!=pid { return LRESULT(0); }
+                let mut title=[0u16;256];
+                let count=GetWindowTextW(win,&mut title).max(0) as usize;
+                let q=format!("{}?\n{}",crate::i18n::t("Close Window"),String::from_utf16_lossy(&title[..count]));
+                let msg=crate::shell::wide(&q);
+                with(|f| f.finish());
+                if MessageBoxW(HWND::default(),windows::core::PCWSTR(msg.as_ptr()),w!("Dock"),
+                    MB_OKCANCEL|MB_ICONQUESTION|MB_DEFBUTTON2|MB_TOPMOST)==IDOK &&
+                    crate::shell::window_pid(win)==pid {
+                    crate::shell::close(win);
+                }
+            }
+            return LRESULT(0);
+        }
         WM_LBUTTONUP => {
             let (x, y) = ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32);
             with(|f| f.click(x, y));
@@ -758,7 +782,7 @@ mod tests {
             let img = make_card(Some(pic), None, &format!("Window {} — some long title to cut short here", i + 1), s).unwrap();
             let (w, h) = (img.width() as f32, img.height() as f32);
             let shadow = gfx::rrect_shadow(0.0, 6.0 * s, w, h, CORNER * s, 16.0 * s, (0, 0, 0, 0x80));
-            Card { hwnd: 0, img, shadow, angle, lift: if i == 2 { 1.0 } else { 0.0 } }
+            Card { hwnd: 0, pid: 0, img, shadow, angle, lift: if i == 2 { 1.0 } else { 0.0 } }
         }).collect();
         let mut f = Fan {
             hwnd: HWND::default(), cards, s, pos: (0, 0), size: (1, 1), pivot: (0.0, 0.0),
@@ -784,7 +808,7 @@ mod tests {
         let s = 1.0;
         let cards: Vec<Card> = angles(2).into_iter().map(|angle| {
             let img = Pixmap::new(232, 150).unwrap();
-            Card { hwnd: 0, img, shadow: None, angle, lift: 0.0 }
+            Card { hwnd: 0, pid: 0, img, shadow: None, angle, lift: 0.0 }
         }).collect();
         let mut f = Fan {
             hwnd: HWND::default(), cards, s, pos: (0, 0), size: (1, 1), pivot: (0.0, 0.0),
@@ -819,7 +843,7 @@ mod tests {
         let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
         for (side, anchor) in [(1i8, RECT { left: 4, top: 500, right: 100, bottom: 596 }), (-1, RECT { left: 1820, top: 980, right: 1916, bottom: 1076 })] {
             let cards: Vec<Card> = angles(4).into_iter().map(|angle| {
-                Card { hwnd: 0, img: Pixmap::new(232, 140).unwrap(), shadow: None, angle, lift: 0.0 }
+                Card { hwnd: 0, pid: 0, img: Pixmap::new(232, 140).unwrap(), shadow: None, angle, lift: 0.0 }
             }).collect();
             let mut f = Fan {
                 hwnd: HWND::default(), cards, s: 1.0, pos: (0, 0), size: (1, 1), pivot: (0.0, 0.0),

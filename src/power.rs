@@ -265,7 +265,25 @@ impl Drop for EnergyMeter {
 }
 
 /// NVIDIA's management library (ships with the driver): board power of GPU 0.
+struct NvmlLibrary {
+    module: HMODULE,
+    shutdown: Option<unsafe extern "C" fn() -> i32>,
+}
+
+impl Drop for NvmlLibrary {
+    fn drop(&mut self) {
+        unsafe {
+            // Balance only the references acquired by this instance.
+            if let Some(stop)=self.shutdown.take() {
+                if stop()!=0 {return;}
+            }
+            let _=windows::Win32::Foundation::FreeLibrary(self.module);
+        }
+    }
+}
+
 struct Nvml {
+    _library: NvmlLibrary,
     dev: *mut c_void,
     power: unsafe extern "C" fn(*mut c_void, *mut u32) -> i32,
 }
@@ -278,6 +296,8 @@ impl Nvml {
             let lib: HMODULE = LoadLibraryW(windows::core::w!("nvml.dll"))
                 .or_else(|_| LoadLibraryW(windows::core::w!("C:\\Windows\\System32\\nvml.dll")))
                 .ok()?;
+            let mut library=NvmlLibrary{module:lib,shutdown:None};
+            let stop=GetProcAddress(lib,PCSTR(b"nvmlShutdown\0".as_ptr()))?;
             let init = GetProcAddress(lib, PCSTR(b"nvmlInit_v2\0".as_ptr()))?;
             let handle = GetProcAddress(lib, PCSTR(b"nvmlDeviceGetHandleByIndex_v2\0".as_ptr()))?;
             let power = GetProcAddress(lib, PCSTR(b"nvmlDeviceGetPowerUsage\0".as_ptr()))?;
@@ -286,11 +306,12 @@ impl Nvml {
             if init() != 0 {
                 return None;
             }
+            library.shutdown=Some(std::mem::transmute(stop));
             let mut dev = std::ptr::null_mut();
             if handle(0, &mut dev) != 0 {
                 return None;
             }
-            Some(Nvml { dev, power: std::mem::transmute(power) })
+            Some(Nvml { _library:library,dev, power: std::mem::transmute(power) })
         }
     }
 
@@ -313,6 +334,93 @@ pub struct Sample {
     pub dc_in_w: f64,
     pub flow_w: f64,
 }
+// The NVIDIA dispatcher can stay mapped after nvmlShutdown + FreeLibrary.
+// Give it a panel-scoped process. No polling while the panel is closed.
+pub fn serve_gpu() {
+    use std::io::{Read,Write};
+    let mut input=std::io::stdin().lock();
+    let mut output=std::io::stdout().lock();
+    let mut request=[0u8];
+    if input.read_exact(&mut request).is_err() || request!=[1] {return;}
+    let Some(gpu)=Nvml::open() else {return};
+    loop {
+        let start=Instant::now();
+        let watts=gpu.watts().unwrap_or(-1.);
+        let mut reply=[0u8;9];
+        reply[..8].copy_from_slice(&watts.to_le_bytes());
+        reply[8]=(start.elapsed().as_millis()>GPU_SLOW_MS) as u8;
+        if output.write_all(&reply).and_then(|_|output.flush()).is_err() {break;}
+        if input.read_exact(&mut request).is_err() || request!=[1] {break;}
+    }
+}
+
+#[derive(Default)]
+pub struct GpuReader {
+    child:Option<std::process::Child>,
+    attempted:bool,
+}
+impl GpuReader {
+    fn sample(&mut self)->Option<(Option<f64>,bool)> {
+        use std::io::{Read,Write};
+        use std::os::windows::{process::CommandExt,io::AsRawHandle};
+        use std::process::{Command,Stdio};
+        #[link(name="kernel32")]
+        extern "system" {
+            fn PeekNamedPipe(h:*mut c_void,buf:*mut c_void,len:u32,read:*mut u32,avail:*mut u32,left:*mut u32)->i32;
+        }
+        if !self.attempted {
+            self.attempted=true;
+            self.child=Command::new(std::env::current_exe().ok()?).arg("--gpu-meter-pipe")
+                .creation_flags(0x08000000).stdin(Stdio::piped()).stdout(Stdio::piped())
+                .stderr(Stdio::null()).spawn().ok();
+        }
+        let p=self.child.as_mut()?;
+        p.stdin.as_mut()?.write_all(&[1]).ok()?;
+        let out=p.stdout.as_mut()?;
+        let start=Instant::now();
+        loop {
+            let mut available=0;
+            let ok=unsafe{PeekNamedPipe(out.as_raw_handle(),std::ptr::null_mut(),0,
+                std::ptr::null_mut(),&mut available,std::ptr::null_mut())};
+            if ok==0 {return None;}
+            if available>=9 {break;}
+            if start.elapsed().as_secs()>=4 {
+                let _=p.kill();
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut reply=[0;9];
+        out.read_exact(&mut reply).ok()?;
+        let watts=f64::from_le_bytes(reply[..8].try_into().ok()?);
+        Some(((watts.is_finite() && watts>=0.).then_some(watts),reply[8]!=0))
+    }
+}
+impl Drop for GpuReader {
+    fn drop(&mut self) {
+        if let Some(mut child)=self.child.take() {
+            // EOF asks the child to shut down NVML. Never wait in the UI.
+            drop(child.stdin.take());
+            if child.try_wait().ok().flatten().is_none() {
+                let _=std::thread::Builder::new().name("gpu-reap".into()).spawn(move||{
+                    for _ in 0..50 {
+                        if child.try_wait().ok().flatten().is_some(){return;}
+                        std::thread::sleep(std::time::Duration::from_millis(40));
+                    }
+                    let _=child.kill();
+                    let _=child.wait();
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn unavailable_driver_does_not_block_battery() {
+    let mut gpu=GpuReader{child:None,attempted:true};
+    assert!(gpu.sample().is_none());
+    assert!(gpu.sample().is_none());
+}
 
 const DEFAULT_REST_W: f64 = 14.0;
 const GPU_SLOW_MS: u128 = 150;
@@ -320,7 +428,7 @@ const GPU_SLOW_MS: u128 = 150;
 pub struct PowerMeter {
     dev: BatteryDev,
     cpu: Option<EnergyMeter>,
-    gpu: Option<Nvml>,
+
     opened: bool,
     next_gpu: Option<Instant>,
     gpu_asleep: bool,
@@ -353,7 +461,7 @@ impl PowerMeter {
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
             .and_then(|v| v.get("RestW").and_then(|x| x.as_f64()));
         PowerMeter {
-            dev: BatteryDev { path: None }, cpu: None, gpu: None, opened: false, next_gpu: None, gpu_asleep: false,
+            dev: BatteryDev { path: None }, cpu: None, opened: false, next_gpu: None, gpu_asleep: false,
             rest_w: saved.unwrap_or(DEFAULT_REST_W), rest_learned: saved.is_some(), learned: 0, cpu_avg: None, gpu_avg: None, last: None,
         }
     }
@@ -364,16 +472,16 @@ impl PowerMeter {
     }
 
     /// Blocking (battery IOCTLs, NVML wake-up): call it off the UI thread.
-    pub fn read(&mut self) -> Sample {
+    pub fn read(&mut self,gpu:&mut GpuReader) -> Sample {
         if !self.opened {
             self.opened = true;
             self.cpu = EnergyMeter::open();
-            self.gpu = Nvml::open();
+
         }
         let b = read_battery(&mut self.dev);
         let cpu_now = self.cpu.as_mut().and_then(|c| c.watts());
         self.cpu_avg = smooth(self.cpu_avg, cpu_now);
-        self.read_gpu();
+        self.read_gpu(gpu);
 
         let parts = self.cpu_avg.unwrap_or(0.0) + self.gpu_avg.unwrap_or(0.0);
         let measured = b.present && !b.on_ac && b.discharging;
@@ -406,14 +514,13 @@ impl PowerMeter {
         s
     }
 
-    fn read_gpu(&mut self) {
-        let Some(g) = self.gpu.as_ref() else { return };
-        if self.next_gpu.is_some_and(|t| Instant::now() < t) {
+    fn read_gpu(&mut self,gpu:&mut GpuReader) {
+        if self.next_gpu.is_some_and(|t| Instant::now()<t) {return;}
+        let Some((w,slept))=gpu.sample() else {
+            self.gpu_avg=None;
+            self.gpu_asleep=false;
             return;
-        }
-        let t0 = Instant::now();
-        let w = g.watts();
-        let slept = t0.elapsed().as_millis() > GPU_SLOW_MS;
+        };
         if slept {
             // a slow query means the Optimus dGPU was asleep: the value is the wake-up spike, not its draw
             self.gpu_asleep = true;

@@ -123,6 +123,16 @@ fn looks_like_file(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && (1..=5).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric()))
 }
 
+fn local_document(name:&str)->bool{
+    if name.starts_with(['.','~']) {return false;}
+    let Some((_,ext))=name.rsplit_once('.') else{return false};
+    matches!(ext.to_ascii_lowercase().as_str(),"pdf"|"doc"|"docx"|"xlsx"|"xls"|"ppt"|"pptx"|"txt"|"md"|"csv"|"png"|"jpg"|"jpeg"|"webp"|"mp4"|"mov"|"mp3"|"wav"|"rs"|"cpp"|"py"|"json")
+}
+#[test]
+fn local_search_excludes_transient_files(){
+    for s in ["~$report.docx","file.pdf.exe","setup.msi","test.lnk","a.tmp",".hidden.txt"]{assert!(!local_document(s));}
+    for s in ["安装说明.pdf","报告.DOCX","图像.png"]{assert!(local_document(s));}
+}
 /// Reads the Recent folder on a worker, newest first, and tells the open panel.
 fn load_recent() {
     if RECENT_LOADING.swap(true, Ordering::AcqRel) {
@@ -141,6 +151,14 @@ fn load_recent() {
                         }
                         let when = e.metadata().ok()?.modified().ok()?;
                         let name = p.file_stem()?.to_string_lossy().into_owned();
+                        // Keep ordinary documents, including notes about installers.
+                        let lower = name.to_lowercase();
+                        if lower.starts_with("~$") || lower.starts_with(".~") ||
+                            [".dmp",".bak",".tmp",".crdownload",".partial",".opdownload",".download",".part",".msi",".msix",".msp",".appx",".msixbundle",".appxbundle"]
+                                .iter().any(|ext|lower.ends_with(ext)){return None;}
+                        if !crate::apps::recent_candidate("", &name) && (!looks_like_file(&name)
+                            || [".exe", ".msi", ".msix", ".msixbundle", ".appx", ".appxbundle", ".msp", ".tmp", ".crdownload", ".part", ".partial", ".download", ".opdownload"]
+                                .iter().any(|ext| lower.ends_with(ext))) { return None; }
                         Some((when, Recent { folder: !looks_like_file(&name), name, link: p.to_string_lossy().into_owned() }))
                     })
                     .collect()
@@ -148,6 +166,26 @@ fn load_recent() {
             .unwrap_or_default();
         list.sort_by(|a, b| b.0.cmp(&a.0));
         list.truncate(300);
+        // Bounded, non-recursive scan on the existing worker. Never open contents.
+        if let Some(home)=std::env::var_os("USERPROFILE") {
+            let root=std::path::PathBuf::from(home);
+            for folder in ["Desktop","Documents","Downloads"] {
+                let dir=root.join(folder);
+                let Ok(entries)=std::fs::read_dir(dir) else {continue};
+                let mut local=Vec::new();
+                for e in entries.flatten().take(512) {
+                    use std::os::windows::fs::MetadataExt;
+                    let name=e.file_name().to_string_lossy().into_owned();
+                    if !local_document(&name){continue;}
+                    let Ok(m)=e.metadata() else{continue};
+                    if !m.is_file() || m.file_attributes() & (2|4|0x400|0x1000)!=0 {continue;}
+                    let Ok(when)=m.modified() else{continue};
+                    local.push((when,Recent{name,folder:false,link:e.path().to_string_lossy().into_owned()}));
+                }
+                local.sort_by(|a,b|b.0.cmp(&a.0));
+                list.extend(local.into_iter().take(100));
+            }
+        }
         *RECENT.lock().unwrap_or_else(|e| e.into_inner()) = list.into_iter().map(|r| r.1).collect();
         RECENT_LOADING.store(false, Ordering::Release);
         notify();
@@ -175,7 +213,7 @@ fn want_icons(links: Vec<String>) {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
         }
         for link in todo {
-            let target = crate::shell::link_target(&link).unwrap_or_else(|| link.clone());
+            let target = if link.ends_with(".lnk"){crate::shell::link_target(&link).unwrap_or_else(||link.clone())}else{link.clone()};
             let pm = crate::shell::icon(&target, 64).map(Arc::new);
             FILE_ICONS.lock().unwrap_or_else(|e| e.into_inner()).insert(link, pm);
         }
@@ -296,6 +334,40 @@ impl Calc {
 }
 
 /// A result as it is shown and copied: plain digits, at most 10 decimals, no trailing zeros.
+fn convert_units(query: &str) -> Option<String> {
+    let (left, right) = query.split_once(" to ").or_else(|| query.split_once('转'))?;
+    let left = left.trim();
+    let pos = left.find(|c: char| c.is_alphabetic() || c == '°')?;
+    let n = left[..pos].trim().parse::<f64>().ok()?;
+    let unit = |s: &str| Some(match s.trim() {
+        "km" | "公里" => (0, 1000., 0.), "m" | "米" => (0, 1., 0.),
+        "cm" | "厘米" => (0, 0.01, 0.), "mm" | "毫米" => (0, 0.001, 0.),
+        "in" | "英寸" => (0, 0.0254, 0.), "ft" | "英尺" => (0, 0.3048, 0.),
+        "mi" | "英里" => (0, 1609.344, 0.),
+        "kg" | "公斤" | "千克" => (1, 1., 0.), "g" | "克" => (1, 0.001, 0.),
+        "lb" | "磅" => (1, 0.45359237, 0.), "斤" => (1, 0.5, 0.),
+        "c" | "°c" | "摄氏度" => (2, 1., 0.), "f" | "°f" | "华氏度" => (2, 5./9., 32.),
+        "s" | "秒" => (3, 1., 0.), "min" | "分钟" => (3, 60., 0.), "h" | "小时" => (3, 3600., 0.),
+        "mib" => (4, 1048576., 0.), "gib" => (4, 1073741824., 0.),
+        "mb" => (4, 1e6, 0.), "gb" => (4, 1e9, 0.),
+        _ => return None,
+    });
+    let (a, scale, offset) = unit(&left[pos..])?;
+    let (b, to, base) = unit(right)?;
+    let v = (n - offset) * scale / to + base;
+    (a == b && v.is_finite()).then(|| format!("{} {}", format_number(v), right.trim()))
+}
+
+#[test]
+fn unit_queries() {
+    for (q, want) in [("1英寸转厘米", "2.54 厘米"), ("32 f to c", "0 c"), ("1gib to mib", "1024 mib"), ("-40摄氏度转华氏度", "-40 华氏度")] {
+        assert_eq!(convert_units(q).as_deref(), Some(want));
+    }
+    for q in ["1m to kg", "2+3", "file to folder", "1米转", "1e999m to km"] {
+        assert!(convert_units(q).is_none());
+    }
+}
+
 pub(crate) fn format_number(v: f64) -> String {
     if v != 0.0 && (v.abs() >= 1e15 || v.abs() < 1e-9) {
         return format!("{v:e}");
@@ -381,7 +453,13 @@ impl Spotlight {
     }
 
     fn filter(&mut self) {
-        let q = self.query.trim().to_lowercase();
+        let raw = self.query.trim().to_lowercase();
+        let (scope, q) = match raw.split_once([':', '：']) {
+            Some(("app" | "应用", q)) => (1, q.trim()),
+            Some(("file" | "文件" | "最近", q)) => (2, q.trim()),
+            Some(("settings" | "设置", q)) => (3, q.trim()),
+            _ => (0, raw.as_str()),
+        };
         let keep = self.hits.get(self.sel).copied();
         self.hits.clear();
         self.sum = None;
@@ -389,21 +467,37 @@ impl Spotlight {
             self.sel = 0;
             return;
         }
-        self.sum = calc(&q).map(format_number);
+        let (q,ext) = if scope == 2 {
+            match q.split_once(' ') {
+                Some((suffix,rest)) if suffix.starts_with('.') => (rest.trim(),Some(suffix)),
+                None if q.starts_with('.') => ("",Some(q)),
+                _ => (q,None),
+            }
+        } else { (q,None) };
+        if scope == 0 { self.sum = convert_units(q).or_else(|| calc(q).map(format_number)); }
         let used = |spec: &str| self.used.iter().position(|u| u == spec).unwrap_or(usize::MAX);
         let mut apps: Vec<(u8, usize, usize, usize)> = self
             .apps
             .iter()
             .enumerate()
+            .take(if scope==0 || scope==1 {usize::MAX} else {0})
             .filter_map(|(i, a)| a.search_rank(&q).map(|r| (r, used(&a.spec), a.name.len(), i)))
             .collect();
+
         apps.sort();
         let mut pages: Vec<(u8, usize, usize)> =
-            PAGES.iter().enumerate().filter_map(|(i, p)| page_rank(p, &q).map(|r| (r, t(p.name).len(), i))).collect();
+            PAGES.iter().take(if scope==0 || scope==3 {PAGES.len()} else {0}).enumerate().filter_map(|(i, p)| page_rank(p, &q).map(|r| (r, t(p.name).len(), i))).collect();
+
         pages.sort();
         // files: newest first among equals; a loose in-order match would be noise here
         let mut files: Vec<(u8, usize)> =
-            self.recent.iter().enumerate().filter_map(|(i, f)| rank(&f.name, &q).filter(|&r| r <= 3).map(|r| (r, i))).collect();
+            self.recent.iter().take(if scope==0 || scope==2 {self.recent.len()} else {0})
+            .enumerate().filter_map(|(i,f)| {
+                if (raw.starts_with("最近:") || raw.starts_with("最近：")) && !f.link.to_ascii_lowercase().ends_with(".lnk"){return None;}
+                if ext.is_some_and(|e| f.folder || !f.name.to_lowercase().ends_with(e)) { return None; }
+                if q.is_empty() { return Some((0,i)); }
+                rank(&f.name,q).filter(|&r| r<=3).map(|r|(r,i))
+            }).collect();
         files.sort();
 
         // groups in the order of their best match (apps first on a tie), each sure of a few rows, the rest
@@ -431,7 +525,7 @@ impl Spotlight {
         for (gi, g) in groups.iter().enumerate() {
             self.hits.extend(g.2.iter().take(take[gi]));
         }
-        self.hits.push(Hit::Web);
+        if scope == 0 { self.hits.push(Hit::Web); }
         let links: Vec<String> = self.hits.iter().filter_map(|h| if let Hit::File(i) = h { Some(self.recent[*i].link.clone()) } else { None }).collect();
         if !links.is_empty() {
             want_icons(links);
@@ -546,6 +640,7 @@ impl Spotlight {
                     }
                     Hit::App(ai) => {
                         let app = &apps[ai];
+                        if app.icon.is_none(){crate::launchpad::want_icon(&app.spec);}
                         match &app.icon {
                             Some(img) => ui.image(img, 0.0, ty - 14.0, 28.0, 28.0),
                             None => ui.fill(2.0, ty - 12.0, 24.0, 24.0, 6.0, white(0x22)),
@@ -562,7 +657,10 @@ impl Spotlight {
                             Some(img) => ui.image(&img, 0.0, ty - 14.0, 28.0, 28.0),
                             None => ui.glyph(14.0, ty, if f.folder { '\u{E8B7}' } else { '\u{E8A5}' }, 18.0, white(fade(0xE0))),
                         }
-                        (f.name.clone(), if f.folder { t("Folder") } else { t("Document") })
+                        let source=if f.folder {t("Folder")} else if f.link.to_ascii_lowercase().ends_with(".lnk"){t("Document")}
+                            else {match std::path::Path::new(&f.link).parent().and_then(|p|p.file_name()).and_then(|p|p.to_str()){
+                                Some("Desktop")=>"桌面",Some("Downloads")=>"下载",Some("Documents")=>"文档",_=>t("Document")}};
+                        (f.name.clone(),source)
                     }
                     Hit::Web => {
                         ui.glyph(14.0, ty, '\u{E774}', 17.0, white(fade(0xE0)));
@@ -625,7 +723,7 @@ impl Content for Spotlight {
     }
 
     fn closing(&mut self) {
-        NOTIFY.store(0, Ordering::Relaxed);
+        crate::launchpad::close_catalog();
     }
 
     fn data(&mut self) {
@@ -728,6 +826,20 @@ mod tests {
     }
 
     #[test]
+    fn local_scopes_stay_local() {
+        let mut s = spot(&["Calendar", "Code"]);
+        s.set_query("应用：Code".into());
+        assert_eq!(s.hits, [Hit::App(1)]);
+        s.set_query("file:code".into());
+        assert!(s.hits.is_empty());
+        s.set_query("settings:wifi".into());
+        assert!(matches!(s.hits.first(), Some(Hit::Setting(_))));
+        assert!(!s.hits.contains(&Hit::Web));
+        s.set_query("app:".into());
+        assert!(s.hits.is_empty());
+    }
+
+    #[test]
     fn results_rank_and_end_with_the_web() {
         let mut s = spot(&["Visual Studio Code", "Code Writer", "Calculator", "Chrome"]);
         assert_eq!(s.rows(), 0);
@@ -808,6 +920,18 @@ mod tests {
             Cmd::Launch(u) => assert_eq!(u, "ms-settings:bluetooth"),
             _ => panic!("a page opens its ms-settings: address"),
         }
+    }
+
+    #[test]
+    fn scoped_file_suffix_matches_recent_documents() {
+        let mut s=spot(&["PDF Reader"]);
+        for name in ["report.PDF","other.pdf","report.docx"] {
+            s.recent.push(Recent {name:name.into(),link:String::new(),folder:false});
+        }
+        typed(&mut s,"文件：.pdf report");
+        assert_eq!(s.hits,vec![Hit::File(0)]);
+        typed(&mut s,"file:.pdf");
+        assert_eq!(s.hits.len(),2);
     }
 
     #[test]

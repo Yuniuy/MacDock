@@ -10,7 +10,20 @@
 
 <p align="center"><img src="docs/cover.png" alt="MacDock · Windows 桌面，从未如此优雅" width="600"></p>
 
-**Yuniuy 的独立维护版**，基于 [Jayson Christopher Lim 的 MacDock 0.8.4](https://github.com/GodrezJr2/MacDock/tree/22c6498d3637e7d3de081573e7df2db1c25d77f4)。V49.2 是本分支的发布编号，Rust 包版本沿用上游的 0.8.4。面向 Windows 11 x64，使用 Rust、Win32 和 Direct3D 11。
+## 项目来源与二次开发声明
+
+本项目由 **Yuniuy** 基于 [GodrezJr2/MacDock 0.8.4](https://github.com/GodrezJr2/MacDock/tree/22c6498d3637e7d3de081573e7df2db1c25d77f4) 二次开发并独立维护。感谢原作者 **Jayson Christopher Lim** 开源 MacDock。本分支保留原作者的版权声明，代码沿用 [MIT 许可证](LICENSE)。
+
+围绕 Windows 11 的日常使用体验，本分支主要做了以下改进。
+
+- 调整程序坞的液态玻璃效果、窗口吸入与回弹动画，优化桌面小组件和雨雪特效。
+- 根据图标轮廓和透明留白自动平衡视觉大小，提供独立的图标工具和批量适配脚本。
+- 完善中文界面和常用软件适配，支持从程序坞唤回已收进托盘的微信。
+- 调整多显示器下的程序坞布局，优化图标缓存与动画渲染。
+
+**V49.2** 是本分支的发布编号，Rust 包版本沿用上游的 0.8.4。本版面向 Windows 11 x64，使用 Rust、Win32 和 Direct3D 11。
+
+欢迎试用、反馈问题和参与改进。如果你转载本项目或制作介绍视频，希望你能附上[本分支的 GitHub 地址](https://github.com/Yuniuy/MacDock)，方便读者找到对应版本。
 
 ## 可以先试试
 
@@ -23,7 +36,7 @@
 | 小组件 | 左上角菜单 → 编辑小组件。右键卡片调整内容，天气组件可设置城市。 |
 | 音乐 | 用支持 Windows 系统媒体控制的播放器播放音乐，移到左侧媒体区切歌或暂停。网易云红心依赖全局快捷键，见[使用说明](docs/quick-start.zh-CN.txt)。 |
 
-这个分支调整了图标视觉大小、玻璃效果、窗口动画和小组件，保留雨雪、音乐与多屏支持。外观设置做了精简，图标尺寸、放大倍率和底部间距采用统一预设。
+本版精简了外观设置，图标尺寸、放大倍率和底部间距采用统一预设。
 
 ## 某个应用的图标太小，怎么单独调？
 

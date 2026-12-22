@@ -213,6 +213,7 @@ pub enum Cmd {
     OpenWifi,
     Notices,
     Overview,
+    Stage,
     /// close and keep this app in the dock
     Pin(String),
     Manage(String, usize),
@@ -1155,7 +1156,7 @@ impl Flyout {
             FlyEv::Glass => {
                 let sf = self.surface.as_ref()?;
                 let mut pm = self.feed.frame(self.hwnd,self.pos,sf.w,sf.h,self.under.as_ref())?;
-                self.glass=None;
+                // Keep the last complete glass until its replacement succeeds.
                 gfx::blur(&mut pm,17.*self.dpi);
                 self.glass = Some(Self::glass_body(&pm,sf.w,sf.h,self.content.width()-2.*MARGIN,self.glass_h,self.dpi)?);
             }
@@ -1285,13 +1286,17 @@ impl Flyout {
 
     /// What is on screen where the window will be, blurred.
     fn glass_under(x: i32, y: i32, pw: u32, ph: u32, s: f32) -> Option<Pixmap> {
-        let mut under = gfx::capture_screen(x, y, pw, ph).or_else(|| {
+        let mut under=Self::raw_under(x,y,pw,ph)?;
+        gfx::blur(&mut under,17.*s);
+        Some(under)
+    }
+
+    fn raw_under(x:i32,y:i32,pw:u32,ph:u32)->Option<Pixmap> {
+        gfx::capture_screen(x, y, pw, ph).or_else(|| {
             let mut p = Pixmap::new(pw, ph)?;
             p.fill(Color::from_rgba8(0x30, 0x30, 0x34, 0xFF));
             Some(p)
-        })?;
-        gfx::blur(&mut under, 17.0 * s);
-        Some(under)
+        })
     }
 
     fn glass_body(under: &Pixmap, pw: u32, ph: u32, w: f32, panel_h: f32, s: f32) -> Option<Pixmap> {
@@ -1435,11 +1440,24 @@ impl Flyout {
         // so resizing never feeds a copy of the visible panel into its own lens.
         if control && self.under.is_none() && self.surface.is_none() {
             let max_px = ((room.max(160.).min(if matches!(self.kind,Extra::Ai|Extra::Wifi|Extra::Notifications) {1000.} else {680.})+2.*MARGIN)*s).ceil() as u32;
-            self.under = Self::glass_under(x,y,pw,if matches!(self.kind,Extra::Calendar|Extra::Tray) {total_h} else {total_h.max(max_px)},s);
+            let seed_h=match self.kind {
+                Extra::Calendar=>total_h,
+                Extra::Tray=>total_h.max(max_px.min((340.*s).ceil() as u32)),
+                _=>total_h.max(max_px)
+            };
+            // Store the raw pre-open image. Both opening and live frames
+            // must pass through exactly one blur of the same size.
+            self.under=Self::raw_under(x,y,pw,seed_h);
         }
         if control && (self.glass.is_none() || self.glass_h != panel_h) {
             self.glass=None;
-            self.glass=self.under.as_ref().and_then(|bg|Self::glass_body(bg,pw,total_h,w,panel_h,s));
+            self.glass=self.under.as_ref().and_then(|bg|{
+                let mut pm=Pixmap::new(pw,total_h)?;
+                pm.fill(Color::from_rgba8(48,48,52,255));
+                gfx::blit_over(&mut pm.as_mut(),bg,0,0);
+                gfx::blur(&mut pm,17.*s);
+                Self::glass_body(&pm,pw,total_h,w,panel_h,s)
+            });
             if self.kind==Extra::Calendar && !crate::backdrop::PANEL_LIVE.load(std::sync::atomic::Ordering::Relaxed) && self.glass.is_some() {self.under=None;}
             self.glass_h = panel_h;
             if self.surface.is_none() { self.born = std::time::Instant::now()-std::time::Duration::from_secs_f32(self.resume_ms/1000.); }

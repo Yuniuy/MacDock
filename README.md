@@ -1,4 +1,4 @@
-English | **[简体中文](README.zh-CN.md)** · **[中文便携版直接下载 (V49.2.4)](https://github.com/Yuniuy/MacDock/releases/download/v49.2.4/MacDock-V49.2.4-Windows-x64.zip)**
+English | **[简体中文](README.zh-CN.md)** · **[便携版直接下载 (V49.4)](https://github.com/Yuniuy/MacDock/releases/download/v49.4/MacDock-V49.4-Windows-x64.zip)**
 
 # MacDock · macOS-Style Liquid Glass Dock for Windows 11
 
@@ -10,7 +10,7 @@ English | **[简体中文](README.zh-CN.md)** · **[中文便携版直接下载 
 
 Sweep your cursor across the dock and icons rise smoothly in a wave. When it snows, sweep across again to brush accumulated snow off the glass rim.
 
-**[Download Windows 11 x64 Portable · V49.2.4](https://github.com/Yuniuy/MacDock/releases/download/v49.2.4/MacDock-V49.2.4-Windows-x64.zip)** · [Release Notes & SHA-256](https://github.com/Yuniuy/MacDock/releases/tag/v49.2.4) · [Quick Start (EN)](docs/quick-start.en.txt) · [中文说明](README.zh-CN.md) · [Issues](https://github.com/Yuniuy/MacDock/issues)
+**[Download Windows 11 x64 Portable · V49.4](https://github.com/Yuniuy/MacDock/releases/download/v49.4/MacDock-V49.4-Windows-x64.zip)** · [Release Notes & SHA-256](https://github.com/Yuniuy/MacDock/releases/tag/v49.4) · [Quick Start (EN)](docs/quick-start.en.txt) · [中文说明](README.zh-CN.md) · [Issues](https://github.com/Yuniuy/MacDock/issues)
 
 Download the ZIP above, right-click and choose **Extract All**, keep the `fonts` folder alongside the executable, and double-click **`macdock.exe`**. GitHub's green **Code** button downloads source code, not the ready-to-run build. To adjust an individual app's icon size or swap its icon image, double-click **`IconTool.exe`** in the extracted folder.
 
@@ -19,6 +19,12 @@ If MacDock makes your Windows 11 desktop nicer, consider giving it a **⭐ Star*
 > On first launch, MacDock hides the Windows taskbar by default. To restore it, open the top-left menu and choose **Quit Dock**. AI usage tracking is off by default. Minimized window snapshots may be cached locally for animations — see [Local Data & Network Access](#local-data--network-access) below.
 
 <p align="center"><img src="docs/cover.png" alt="MacDock — Native Liquid Glass Dock for Windows 11" width="600"></p>
+
+## What's new in V49.4
+
+- **Stage (preview)** — Open Control Center → **Stage**. Move to the middle of the left edge to see live window previews. On landscape displays, scroll through the arc and click to switch. The first selection minimizes other eligible windows on that display. Turn Stage off to restore them.
+- **Music** — Right-click the left media area to select a player for this session. Hover to expand playback controls. The dock, Control Center and music widget share your choice.
+- **Fixes** — More consistent glass during focus and wallpaper changes, fewer interruptions to track details, and localized window controls. [Full release notes](docs/release-v49.4.md)
 
 ## Origin & Fork Notice
 
@@ -31,7 +37,7 @@ Key changes focused on everyday Windows 11 usability:
 - Polished multi-language UI (automatically follows Windows language for English, Simplified Chinese, and Indonesian), improved everyday app compatibility, and added tray recall for minimized WeChat windows.
 - Improved multi-monitor dock layout, icon caching, and animation rendering.
 
-**V49.2.4** is this fork's release label (the underlying Rust crate version remains `0.8.4`). This build targets **Windows 11 x64** using Rust, Win32, and Direct3D 11.
+**V49.4** is this fork's release label (the underlying Rust crate version remains `0.8.4`). This build targets **Windows 11 x64** using Rust, Win32, and Direct3D 11.
 
 Feedback, bug reports, and contributions are welcome. If you repost or feature this project in a video or article, please link back to [this fork's GitHub repository](https://github.com/Yuniuy/MacDock) so readers can find the matching build.
 
@@ -52,9 +58,9 @@ This release uses unified presets for icon size, magnification scale, and bottom
 
 By default, MacDock uses each app's native icon and balances its perceived size from its silhouette and transparent padding, so thin-line icons naturally occupy slightly more space than solid squares. If an icon still looks too small or too large:
 
-1. Open **`IconTool.exe`** in the extracted folder (its GUI labels are currently in Chinese). Pick a pinned app from the dropdown, or click **浏览应用…** (*Browse App*) to choose an `.exe` or `.lnk` shortcut.
-2. To resize the original icon, uncheck **自动平衡** (*Auto Balance*) and enter a value from `50` to `100` (e.g. `90` scales the longest edge to 90% of the icon frame). To replace the icon, click **选择 PNG…** (*Choose PNG*) using a local PNG up to 2048×2048 px and 4 MB.
-3. Click **保存设置** (*Save Settings*), then quit and relaunch MacDock. To undo, select the app, click **恢复默认** (*Reset to Default*), and restart MacDock.
+1. Open **`IconTool.exe`**. The tool follows the Windows display language automatically (Simplified Chinese or English). Pick a pinned app or use **Browse…** to select an EXE or shortcut.
+2. Uncheck **Auto balance** to set the icon size from 50% to 100%. To use a custom image, click **Choose PNG…** and select a local PNG up to 2048 × 2048 pixels and 4 MB.
+3. Click **Save**, then quit and relaunch MacDock. To undo a change, select the app, click **Reset** and restart MacDock.
 
 Changes apply only inside the dock — Windows Explorer, Launchpad, and Alt+Tab switcher icons remain untouched. Rules match pinned entries first, then full executable paths. For Store apps or duplicate shortcut names, select them directly from the list. Rules and image copies are stored under `%APPDATA%\MacDock-Preview-V2\icon-adjustments` without modifying any app files. Resetting removes the rule while leaving the local PNG copy on disk.
 
@@ -81,7 +87,7 @@ The [PowerShell script](scripts/Set-DockIcon.ps1) and [GUI tool](scripts/IconToo
 
 **New in V49.2.4** — MacDock inspects process relationships, installation folders, and launch entries to group launchers, sign-in dialogs, and main windows of the same app under a single dock icon. **Recent Apps** also filters out documents, web links, scripts, and common installers.
 
-Right-click a dock icon and choose **关闭当前窗口…** (*Close Current Window*) to close only one window, or choose **Quit** and confirm to close the whole group. Apps can still show save/exit prompts; if a game stops responding, exit from inside the game.
+Right-click a dock icon and choose **Close Current Window…** to close only one window, or choose **Quit** and confirm to close the whole group. Apps can still show save/exit prompts; if a game stops responding, exit from inside the game.
 
 ## Acting on Multiple Background Apps in a Row
 

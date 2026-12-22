@@ -116,13 +116,22 @@ fn category(name: &str) -> usize {
     OTHER
 }
 
+// Rust test harnesses can create ordinary top-level windows. Match the
+// executable, never a user-facing document title or a parent folder alone.
+pub(crate) fn dock_test_binary(spec:&str)->bool {
+    let leaf=spec.rsplit(['\\','/']).next().unwrap_or("");
+    leaf.len()==28 && leaf.get(..8).is_some_and(|s|s.eq_ignore_ascii_case("macdock-"))
+        && leaf.get(24..).is_some_and(|s|s.eq_ignore_ascii_case(".exe"))
+        && leaf.as_bytes()[8..24].iter().all(u8::is_ascii_hexdigit)
+}
+
 // Recents come from AppsFolder or from a window's executable. Never follow
 // arbitrary shortcuts or touch the filesystem on the Dock refresh path.
 pub(crate) fn recent_candidate(name: &str, spec: &str) -> bool {
     let path = spec.trim().replace('/', "\\").to_lowercase();
     let id = path.strip_prefix("shell:appsfolder\\");
     let target = id.unwrap_or(&path);
-    if target.is_empty() || target.contains(['"', '\n', '\r', '\0']) { return false; }
+    if dock_test_binary(target) || target.is_empty() || target.contains(['"', '\n', '\r', '\0']) { return false; }
     if target.ends_with(".exe") {
         if target.rsplit('\\').next() == Some(".exe") || target.starts_with("http:")
             || target.contains(":\\\\") || target.contains(".exe ") { return false; }
@@ -976,6 +985,19 @@ mod tests {
             assert!(recent_candidate("",s),"{s}");
         }
         assert!(!recent_candidate("安装向导",r"shell:AppsFolder\Vendor.Client"));
+    }
+
+    #[test]
+    fn own_harness_never_becomes_a_recent_app() {
+        for spec in [r"D:\build\macdock\58c8f1ab3656c58f\out\macdock-58c8f1ab3656c58f.exe",
+                     "C:/release/MACDOCK-6C5551216FD81E3D.EXE",
+                     r"shell:AppsFolder\macdock-6c5551216fd81e3d.exe"] {
+            assert!(!recent_candidate("",spec));
+            assert!(!recent_window(&serde_json::json!({"Launch":r"shell:AppsFolder\Vendor.Client","Exe":spec})));
+        }
+        for spec in ["MacDock-Studio.exe","Tools-58c8f1ab3656c58f.exe","macdock.exe"] {
+            assert!(recent_candidate("macdock-58c8f1ab3656c58f",spec));
+        }
     }
 
     #[test]

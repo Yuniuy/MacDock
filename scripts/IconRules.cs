@@ -10,6 +10,22 @@ using System.Web.Script.Serialization;
 
 namespace MacDockTools
 {
+    internal static class IconText
+    {
+        internal static bool Chinese
+        {
+            get
+            {
+                switch (System.Globalization.CultureInfo.CurrentUICulture.LCID)
+                {
+                    case 0x0004: case 0x0804: case 0x1004: case 0x7804: return true;
+                    default: return false;
+                }
+            }
+        }
+        internal static string Pick(string zh, string en) { return Chinese ? zh : en; }
+    }
+
     public sealed class IconRule
     {
         public string Target;
@@ -27,7 +43,7 @@ namespace MacDockTools
         public IconRules(string dataRoot)
         {
             if (String.IsNullOrWhiteSpace(dataRoot) || !Path.IsPathRooted(dataRoot))
-                throw new ArgumentException("无法确定 MacDock 的数据目录。");
+                throw new ArgumentException(IconText.Pick("无法确定 MacDock 的数据目录。", "Cannot find the MacDock data folder."));
             root = dataRoot;
             folder = Path.Combine(root, "icon-adjustments");
             file = Path.Combine(folder, "icons.json");
@@ -66,7 +82,7 @@ namespace MacDockTools
             if (items == null || items.Any(r => r == null || String.IsNullOrWhiteSpace(r.Target)
                 || (r.Size != 0 && (r.Size < 50 || r.Size > 100))
                 || (!String.IsNullOrEmpty(r.Image) && !IsCopy(r.Image))))
-                throw new InvalidDataException("图标配置内容有误，已停止写入，请检查 icons.json。");
+                throw new InvalidDataException(IconText.Pick("图标配置内容有误，已停止写入，请检查 icons.json。", "Invalid icons.json. No changes saved."));
             return items;
         }
 
@@ -95,14 +111,14 @@ namespace MacDockTools
             path = Path.GetFullPath(path);
             if (path.StartsWith(@"\\") || !Match.Equals(Path.GetExtension(path), ".png")
                 || !File.Exists(path) || new FileInfo(path).Length > 4 * 1024 * 1024)
-                throw new ArgumentException("请使用不超过 4 MB 的本地 PNG 图片。");
+                throw new ArgumentException(IconText.Pick("请使用不超过 4 MB 的本地 PNG 图片。", "Choose a local PNG up to 4 MB."));
             if (Match.Equals(path, ImagePath(prior))) return prior.Image;
             byte[] data = File.ReadAllBytes(path);
             if (data.Length < 33 || !data.Take(8).SequenceEqual(new byte[]{137,80,78,71,13,10,26,10}))
-                throw new InvalidDataException("请选择有效的 PNG 图片。");
+                throw new InvalidDataException(IconText.Pick("请选择有效的 PNG 图片。", "Choose a valid PNG."));
             for (int i = 16; i <= 20; i += 4)
                 if (data[i] != 0 || data[i+1] != 0 || data[i+2] * 256 + data[i+3] > 2048)
-                    throw new InvalidDataException("图片宽高不能超过 2048 像素。");
+                    throw new InvalidDataException(IconText.Pick("图片宽高不能超过 2048 像素。", "Image must be at most 2048 × 2048 pixels."));
             using (var stream = new MemoryStream(data))
             using (var original = Image.FromStream(stream, true, true))
             using (var bitmap = new Bitmap(original))
@@ -111,7 +127,7 @@ namespace MacDockTools
                 for (int y = 0; y < bitmap.Height && !visible; y++)
                     for (int x = 0; x < bitmap.Width; x++)
                         if (bitmap.GetPixel(x,y).A >= 16) { visible = true; break; }
-                if (!visible) throw new InvalidDataException("图片是透明的，请换一张可见的图标。");
+                if (!visible) throw new InvalidDataException(IconText.Pick("图片是透明的，请换一张可见的图标。", "This icon is fully transparent. Choose a visible icon."));
                 string name = Guid.NewGuid().ToString("N") + ".png";
                 // Re-encode the pixels to leave the original path and image metadata out of the copy.
                 using (var dst = new FileStream(Path.Combine(folder, name), FileMode.CreateNew, FileAccess.Write))
@@ -125,9 +141,9 @@ namespace MacDockTools
         public void Save(string target, string png, int size)
         {
             if (String.IsNullOrWhiteSpace(target) || Match.Equals(target, "macdock:apps"))
-                throw new ArgumentException("请先选择要调整的应用。");
+                throw new ArgumentException(IconText.Pick("请先选择要调整的应用。", "Choose an app first."));
             if (size != 0 && (size < 50 || size > 100))
-                throw new ArgumentOutOfRangeException("size", "大小可选 50 到 100，自动为 0。");
+                throw new ArgumentOutOfRangeException("size", IconText.Pick("大小可选 50 到 100，自动为 0。", "Use 50 to 100, or 0 for automatic sizing."));
 
             Directory.CreateDirectory(folder);
             // Serialize GUI/script changes and atomically swap the rule list, even while Dock is running.

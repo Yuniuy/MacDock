@@ -22,6 +22,7 @@ mod fly_ai;
 mod fly_battery;
 mod fly_cal;
 mod fly_cc;
+mod music;
 mod fly_settings;
 mod fly_tray;
 mod launchpad;
@@ -41,6 +42,7 @@ mod snow;
 mod switcher;
 mod overview;
 mod desktop_slide;
+mod stage;
 mod spaces;
 mod sysctl;
 mod taskbar;
@@ -76,6 +78,7 @@ pub enum Ev {
     Bar(menubar::BarEv),
     /// the flyout window it came from (a closing one still sends a deactivate)
     Fly(isize, flyout::FlyEv),
+    Stage(HWND,u32,usize),
     Foreground(isize),
     MinimizeStart(isize),
     MoveSizeEnd(isize),
@@ -98,6 +101,7 @@ fn ev_kind(e: &Ev) -> u32 {
         Ev::Genie(_) => 2,
         Ev::Bar(_) => 3,
         Ev::Fly(..) => 4,
+        Ev::Stage(..)=>13,
         Ev::Foreground(_) => 5,
         Ev::MinimizeStart(_) => 6,
         Ev::MoveSizeEnd(_) => 7,
@@ -242,7 +246,6 @@ impl App {
             }
         }
         widgets::set_raised(up);
-        widgets::desktop_focus(is_desktop(fg));
     }
 
     /// Returns false to quit.
@@ -308,6 +311,7 @@ impl App {
         let found = fullscreen_window(self.fs_window.map(|h| HWND(h as *mut _)));
         self.fs_window = found.map(|(h, _)| h.0 as isize);
         let full_rect = found.map(|(_, r)| r);
+        stage::fullscreen(full_rect);
         // each dock steps aside for a full-screen app on its own screen (and can be brought up over it from
         // that screen's bottom edge: Dock::set_fullscreen)
         for d in &mut self.secondary {
@@ -664,6 +668,7 @@ impl App {
                     return true;
                 }
                 if primary && matches!(de, DockEv::DisplaySettled) {
+                    stage::off();
                     desktop_slide::cancel();
                     self.dock.handle(de);
                     gfx::forget_desktop();
@@ -712,7 +717,9 @@ impl App {
                 self.sync_config(source, true);
                 if let Some(a) = action { return self.act(a, source); }
             }
+            Ev::Stage(h,msg,wp)=>stage::event(h,msg,wp),
             Ev::Foreground(h) => {
+                stage::foreground(HWND(h as *mut _));
                 desktop_slide::foreground_changed(HWND(h as *mut _));
                 // another window came to the front: a full-screen app arrived or was left. The refresh timer
                 // asks too, but only every 3 s while the dock is away
@@ -734,11 +741,13 @@ impl App {
                 }
             }
             Ev::MoveSizeEnd(h) => {
+                stage::moved(HWND(h as *mut _));
                 if let Some(g) = self.genie.as_mut() {
                     g.on_foreground_or_moved(HWND(h as *mut _));
                 }
             }
             Ev::MinimizeStart(h) => {
+                if stage::parked(HWND(h as *mut _)){return true;}
                 if self.genie.is_some() {
                     let (icon, pour) = self.icon_for(HWND(h as *mut _), None);
                     self.genie.as_mut().unwrap().on_minimize_start(HWND(h as *mut _), icon, pour);
@@ -798,6 +807,7 @@ impl App {
                             shell::launch(&t);
                         }
                         flyout::Cmd::Overview => overview::open(),
+                        flyout::Cmd::Stage => {stage::toggle();self.update_fullscreen();}
                         flyout::Cmd::Notices => push(Ev::Notices),
                         flyout::Cmd::Pin(t) => self.dock.pin(&t),
                         flyout::Cmd::Manage(t, c) => {
@@ -1087,6 +1097,7 @@ fn main() {
     if _single.is_none() {
         return;
     }
+    stage::recover();
     menubar::heal_login();
     let cfg = Config::load();
     i18n::set(&cfg.language);
@@ -1142,7 +1153,6 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     if want_widgets {
         widgets::reduce_motion(app.dock.cfg.reduce_motion);
         widgets::start(); // after the bar and dock reserved their strips, so the work area is final
-        widgets::desktop_focus(is_desktop(unsafe { GetForegroundWindow() }));
     }
     if want_switcher {
         switcher::set_backtick(app.dock.config().alt_backtick);
@@ -1154,6 +1164,10 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     snow::sync(app.dock.config());
 
     hang::watch(hwnd);
+    if std::env::args_os().any(|a|a=="--stage") {
+        stage::startup();
+        app.update_fullscreen();
+    }
     if std::env::args().any(|a| a == "--settings") {
         app.open_settings();
     }
@@ -1275,6 +1289,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
             }
         }
         desktop_slide::cancel();
+        stage::off();
         overview::opening_frame(true);
         overview::close();
         for h in hooks {

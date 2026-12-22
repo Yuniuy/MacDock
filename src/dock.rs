@@ -113,6 +113,7 @@ pub enum DockEv {
     AppBar(usize, isize),
     /// something behind the plate changed (true: windows moved; false: a window drew)
     Backdrop(bool),
+    BackdropFirst,
     BackdropTick,
     BackdropReady, // the capture worker finished new strips
     /// look again shortly after windows changed: a window opening is still cloaked during its animation
@@ -199,7 +200,8 @@ fn request_close(owner: HWND, wins: &[AppWindow]) {
         }
     }
     if rejected {
-        unsafe {MessageBoxW(owner,w!("Windows 未能投递关闭请求。请切换到应用内退出。"),w!("Dock"),MB_OK|MB_ICONWARNING|MB_TOPMOST);}
+        let msg=shell::wide(crate::i18n::t("Windows could not deliver the close request. Quit from the app instead."));
+        unsafe {MessageBoxW(owner,PCWSTR(msg.as_ptr()),w!("Dock"),MB_OK|MB_ICONWARNING|MB_TOPMOST);}
     }
 }
 
@@ -356,6 +358,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
         WM_SETTINGCHANGE if w.0 == SPI_SETDESKWALLPAPER => ev(h, DockEv::Wallpaper),
         CB_APPBAR => ev(h, DockEv::AppBar(w.0, l.0)),
+        crate::backdrop::WM_BACKDROP if w.0 == 3 => ev(h, DockEv::BackdropFirst),
         crate::backdrop::WM_BACKDROP if w.0 == 2 => ev(h, DockEv::BackdropReady),
         crate::backdrop::WM_BACKDROP => ev(h, DockEv::Backdrop(w.0 == 1)),
         crate::fan::WM_FAN_PICK => ev(h, DockEv::FanPick(w.0 as isize)),
@@ -2301,7 +2304,7 @@ impl Dock {
         let free=(rest-reserve).min(self.plate_left)
             .min(self.win_w-self.plate_left-self.plate_w);
         let cy=self.win_h-self.bottom_gap()-self.plate_h()*0.5;
-        controls::Layout::new(self.win_w,cy,self.plate_h(),free).map(|l|l.expanded(self.panels.media.is_some()).extend(self.panels.wing()))
+        controls::Layout::new(self.win_w,cy,self.plate_h(),free).map(|l|l.expanded(self.panels.media.is_some()).extend(self.panels.wing()).lift(self.panels.lift()))
     }
 
     fn music_clock(&mut self, active:bool) {
@@ -2322,7 +2325,10 @@ impl Dock {
         let l=self.controls()?;
         if self.panels.media.as_ref().is_some_and(|m|crate::widget_data::netease(&m.source))
             && l.over_heart(p.0-dx,p.1-dy) {return Some(controls::Button::Heart)}
-        l.hit(p.0-dx,p.1-dy)
+        l.hit(p.0-dx,p.1-dy).filter(|&b|{
+            let index=b as u8;
+            index>=3 || self.panels.media.as_ref().is_some_and(|m|m.can(index))
+        })
     }
 
     fn on_down(&mut self) {
@@ -2406,6 +2412,7 @@ impl Dock {
         if let Some(button)=self.control_press.take() {
             let p=self.cursor();
             if self.control_at(p)==Some(button) && (p.0-self.press_pt.0).hypot(p.1-self.press_pt.1)<8. {
+                self.panels.skip(button);
                 button.run(self.panels.media.as_ref());
             }
             self.wake();
@@ -2632,6 +2639,15 @@ impl Dock {
         unsafe {
             let _ = GetCursorPos(&mut p);
         }
+        let (sx,sy)=self.slide_offset();
+        if self.controls().and_then(|l|l.light_at(mx-sx,my-sy)).is_some_and(|v|v.0==0) {
+            let (rows,ids)=crate::music::menu();
+            if let Some(id)=self.popup(&rows,Anchor::Point(p.x,p.y),dpi).and_then(|i|ids.get(i).cloned()){
+                crate::music::choose(id);
+            }
+            self.wake();
+            return None;
+        }
         enum Do {
             Hide,
             QuitDock,
@@ -2716,7 +2732,7 @@ impl Dock {
                             .or_else(|| it.wins.iter().find(|w| !unsafe { IsIconic(w.hwnd) }.as_bool()))
                             .or_else(|| it.wins.first());
                         if let Some(w) = target {
-                            add(Entry::item("关闭当前窗口…"), Some(Do::CloseCurrent(w.hwnd,w.pid)));
+                            add(Entry::item("Close Current Window…"), Some(Do::CloseCurrent(w.hwnd,w.pid)));
                         }
                         if let Some(w) = target.filter(|w| w.exe.as_deref().or(it.exe.as_deref()).is_some_and(tab_app)) {
                             add(Entry::item("Close Current Tab").gesture("Ctrl+W"), Some(Do::CloseTab(w.hwnd, shell::window_pid(w.hwnd))));
@@ -2831,7 +2847,7 @@ impl Dock {
             Do::CloseTab(h, pid) => close_tab(h, pid),
             Do::CloseCurrent(h,pid) => {
                 if let Some(w) = self.items[i].wins.iter().find(|w| w.hwnd==h && w.pid==pid) {
-                    let question = shell::wide(&format!("关闭窗口“{}”？",w.title.chars().take(70).collect::<String>()));
+                    let question = shell::wide(&crate::i18n::fill("Close the window “{}”?",&w.title.chars().take(70).collect::<String>()));
                     if unsafe { MessageBoxW(self.hwnd, PCWSTR(question.as_ptr()), w!("Dock"),
                         MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_DEFBUTTON2)==IDOK } {
                         request_close(self.hwnd, std::slice::from_ref(w));
@@ -2892,7 +2908,7 @@ impl Dock {
         }
         if layout {
             b.handled(true);
-            unsafe { SetTimer(self.hwnd, TIMER_BACKDROP_RECHECK, 400, None) };
+            unsafe { SetTimer(self.hwnd, TIMER_BACKDROP_RECHECK, 100, None) };
         }
         // Explorer briefly uncovers unrelated windows while changing Z order.
         // Never create GPU capture sessions for these intermediate layouts.
@@ -3210,7 +3226,8 @@ impl Dock {
         self.focus_shift = glide(self.focus_shift, goal, &mut self.focus_velocity, step).clamp(-room, room);
         settled &= self.focus_shift == goal;
         self.plate_left = margin + self.focus_shift;
-        let wants_music=self.controls().is_some_and(|l|l.can_expand());
+        // A temporary change in magnification must not drop the player subscription.
+        let wants_music=!self.edge().vertical() && !self.fullscreen && self.win_w>=360.;
         self.panels.sync(self.hwnd,wants_music);
         let animate_music=!self.cfg.reduce_motion && !self.hidden && self.hide<0.1
             && self.controls().is_some_and(|l|l.wave_visible())
@@ -3626,7 +3643,7 @@ impl Dock {
             }
             // what is behind the plate, in screen px: the wallpaper, then every app window there, live
             let (rl, rt, rr, rb) = match edge {
-                DockEdge::Bottom => (win_x, win_y + ply, win_x + self.win_w, win_y + ply + plh),
+                DockEdge::Bottom => (win_x, win_y + if self.panels.lift()>0. {0.}else{ply}, win_x + self.win_w, win_y + ply + plh),
                 DockEdge::Left | DockEdge::Right => (win_x + plx, win_y + ply, win_x + plx + plw, win_y + ply + plh),
             };
             let region = windows::Win32::Foundation::RECT {
@@ -3666,7 +3683,8 @@ impl Dock {
                         b.draw(region, &mut comp);
                     }
                 }
-                gfx::soften(&mut comp);
+                // Use one stable low-pass filter across wallpaper and window layers.
+                gfx::blur(&mut comp,(5.0*dpi as f32).clamp(4.,10.));
                 Some(comp)
             }) };
             if let Some(c) = fresh {
@@ -4183,6 +4201,15 @@ impl Dock {
                 }
             }
             DockEv::WallpaperCheck => {} // grouped by App::handle
+            DockEv::BackdropFirst => {
+                // A new window's first frame must not queue behind video pacing.
+                if self.bd_timer {
+                    unsafe {let _=KillTimer(self.hwnd,TIMER_BACKDROP);}
+                    self.bd_timer=false;
+                }
+                self.bd_due.0=true;
+                self.backdrop_tick();
+            }
             DockEv::Backdrop(layout) => {
                 if layout {
                     self.bd_due.1 = true;
@@ -4190,7 +4217,11 @@ impl Dock {
                     self.bd_due.0 = true;
                 }
                 // Short bursts for geometry changes only. Video keeps the low steady cap.
-                let fps = if self.bd_due.1 && self.awake { 60.0 } else { BACKDROP_FPS };
+                let fps = if self.bd_due.1 { 60.0 } else { BACKDROP_FPS };
+                if layout && self.bd_timer {
+                    unsafe {let _=KillTimer(self.hwnd,TIMER_BACKDROP);}
+                    self.bd_timer=false;
+                }
                 let wait = self.bd_last + 1.0 / fps - self.clock.elapsed().as_secs_f64();
                 if wait <= 0.0 {
                     self.backdrop_tick();
@@ -4213,8 +4244,10 @@ impl Dock {
                 }
             }
             DockEv::BackdropTick => {
-                self.bd_timer = false;
-                self.backdrop_tick();
+                if self.bd_timer {
+                    self.bd_timer = false;
+                    self.backdrop_tick();
+                }
             }
             DockEv::BackdropReady => {
                 if let Some(b) = self.backdrop.as_mut().filter(|_| self.cfg.live_glass) {

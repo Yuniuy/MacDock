@@ -135,6 +135,9 @@ fn id(s: &str) -> Option<&'static str> {
         "Save As…" => "Simpan Sebagai…",
         "Print…" => "Cetak…",
         "Close Window" => "Tutup Jendela",
+        "Close Current Window…" => "Tutup Jendela Saat Ini…",
+        "Close the window “{}”?" => "Tutup jendela “{}”?",
+        "Windows could not deliver the close request. Quit from the app instead." => "Windows tidak dapat mengirim permintaan untuk menutup jendela. Keluar melalui aplikasi.",
         "Undo" => "Urungkan",
         "Redo" => "Ulangi",
         "Cut" => "Potong",
@@ -415,6 +418,19 @@ fn zh(s: &str) -> Option<&'static str> {
         "Save As…" => "另存为…",
         "Print…" => "打印…",
         "Close Window" => "关闭窗口",
+        "Windows Media Player" => "Windows 媒体播放器",
+        "Soda Music" => "汽水音乐",
+        "Kuwo Music" => "酷我音乐",
+        "Kugou Music" => "酷狗音乐",
+        "QQ Music" => "QQ 音乐",
+        "NetEase Cloud Music" => "网易云音乐",
+        "Start playback in a music app" => "请先在音乐软件中播放歌曲",
+        "Offline" => "离线",
+        "Playing" => "播放中",
+        "Choose Player Automatically" => "自动选择音乐播放器",
+        "Close Current Window…" => "关闭当前窗口…",
+        "Close the window “{}”?" => "关闭窗口“{}”？",
+        "Windows could not deliver the close request. Quit from the app instead." => "Windows 未能投递关闭请求。请切换到应用内退出。",
         "Close Current Tab" => "关闭当前标签页",
         "Recent Items" => "最近项目",
         "New Desktop" => "新建桌面",
@@ -921,9 +937,13 @@ mod tests {
         assert_eq!(fill("Hide {}", "Chrome"), "Sembunyikan Chrome");
         set("zh-CN");
         assert_eq!(t("Copy"), "复制");
+        assert_eq!(t("Close Current Window…"),"关闭当前窗口…");
+        assert_eq!(fill("Close the window “{}”?","A"),"关闭窗口“A”？");
         assert_eq!(fill("Quit {}", "Chrome"), "退出 Chrome");
         set("en");
         assert_eq!(t("Copy"), "Copy");
+        assert_eq!(t("Close Current Window…"),"Close Current Window…");
+        assert_eq!(fill("Close the window “{}”?","A"),"Close the window “A”?");
         assert_eq!(fill("Quit {}", "Chrome"), "Quit Chrome");
     }
 }

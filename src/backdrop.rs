@@ -177,11 +177,27 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
             // A clear desktop needs neither a capture session nor a graphics device.
             let mut active: Option<(SharedDevice,Captures)> = None;
             let closer = spawn_closer(shared.clone());
+            let mut first_deadline:Option<u64>=None;
             let mut empty_since = std::time::Instant::now();
             loop {
                 use std::sync::mpsc::RecvTimeoutError;
-                let mut job = if active.as_ref().is_some_and(|(_,c)| c.caps.is_empty()) {
-                    let wait = std::time::Duration::from_secs(6).saturating_sub(empty_since.elapsed());
+                let mut job = if let Some(deadline)=first_deadline {
+                    match rx.recv_timeout(std::time::Duration::from_millis(deadline.saturating_sub(now_ms()))) {
+                        Ok(j)=>j,
+                        Err(RecvTimeoutError::Disconnected)=>break,
+                        Err(RecvTimeoutError::Timeout)=>{
+                            // No texture from an inaccessible window. Drop stale pixels once,
+                            // without polling, and accept a late frame normally.
+                            if let Some((_,c))=&active {
+                                if let Ok(mut o)=shared.out.lock() {*o=Some(c.strips());}
+                                unsafe {let _=PostMessageW(HWND(notify as *mut _),WM_BACKDROP,WPARAM(2),LPARAM(0));}
+                            }
+                            first_deadline=None;
+                            continue;
+                        }
+                    }
+                } else if active.as_ref().is_some_and(|(_,c)| c.caps.is_empty()) {
+                    let wait = std::time::Duration::from_millis(1250).saturating_sub(empty_since.elapsed());
                     if wait.is_zero() { active=None; continue; }
                     match rx.recv_timeout(wait) {
                         Ok(j)=>j,
@@ -231,7 +247,14 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
                     c.staging=None;
                 }
                 // Until the frontmost source is ready, keep the pre-open image.
-                let ready = !panel || c.order.first().is_none_or(|h|c.caps.get(h).is_some_and(|cap|cap.crop.is_some()));
+                let ready = c.order.first().is_none_or(|h|match c.caps.get(h) {
+                    // Don't publish a wallpaper-only frame while a newly
+                    // focused window is waiting for its first texture.
+                    Some(cap)=>cap.crop.is_some(),
+                    None=>!panel,
+                });
+                if ready {first_deadline=None;}
+                else if changed && !panel {first_deadline.get_or_insert(now_ms()+185);}
                 if changed && ready {
                     if let Ok(mut o) = shared.out.lock() {
                         *o = Some(c.strips());
@@ -256,7 +279,9 @@ unsafe extern "system" fn on_event(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, 
         return;
     }
     LAYOUT_PENDING.set(true);
-    let _ = PostMessageW(HWND(NOTIFY.get() as *mut _), WM_BACKDROP, WPARAM(1), LPARAM(0));
+    if PostMessageW(HWND(NOTIFY.get() as *mut _), WM_BACKDROP, WPARAM(1), LPARAM(0)).is_err() {
+        LAYOUT_PENDING.set(false);
+    }
 }
 
 fn rect_of(h: HWND) -> Option<RECT> {
@@ -360,6 +385,7 @@ impl Captures {
             let latest = Arc::new(Sendable(Mutex::new(Latest::default())));
             let (l2, dev, ctx, rt) = (latest.clone(), Sendable(self.dev.clone()), Sendable(self.ctx.clone()), Sendable(self.rt.clone()));
             let (pending, notify) = (self.pending.clone(), self.notify);
+            let first=AtomicBool::new(!self.panel);
             let handler = TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |pool, _| {
                 let Some(pool) = pool.as_ref() else { return Ok(()) };
                 let frame = pool.TryGetNextFrame()?;
@@ -396,8 +422,9 @@ impl Captures {
                 if size.Width as u32 != desc.Width || size.Height as u32 != desc.Height {
                     pool.Recreate(rt.get(), DirectXPixelFormat::B8G8R8A8UIntNormalized, count, size)?;
                 }
-                if !pending.swap(true, Ordering::AcqRel) {
-                    let _ = PostMessageW(HWND(notify as *mut _), WM_BACKDROP, WPARAM(0), LPARAM(0));
+                let urgent=first.swap(false,Ordering::Relaxed);
+                if !pending.swap(true, Ordering::AcqRel) || urgent {
+                    let _ = PostMessageW(HWND(notify as *mut _), WM_BACKDROP, WPARAM(if urgent {3}else{0}), LPARAM(0));
                 }
                 Ok(())
             });
@@ -476,11 +503,15 @@ impl Captures {
         // uncovered margin must not start a second full window capture.
         // Keep the original region for sampling the blur beyond the lens.
         let list = windows_under(&visible_region(region,self.panel));
+        self.update_list(region,list)
+    }
+
+    fn update_list(&mut self,region:RECT,list:Vec<(isize,RECT)>)->bool {
         let region_moved = region != self.region;
         if self.panel && (region_moved || list.iter().any(|(h,r)|self.caps.get(h).is_some_and(|cap|cap.rect!=*r))) {
             // Don't churn capture sessions during a continuous drag.
             let now=now_ms();
-            if self.last_rebind!=0 && now.saturating_sub(self.last_rebind)<400 {return false;}
+            if self.last_rebind!=0 && now.saturating_sub(self.last_rebind)<155 {return false;}
             self.last_rebind=now;
         }
         self.region = region;
@@ -527,7 +558,9 @@ impl Captures {
                 _ => false,
             };
             changed |= !same;
-            cap.rect = cr;
+            // Start()/retain() compare the complete window bounds. The cropped
+            // screen rectangle belongs exclusively to cap.crop.
+            cap.rect = *rect;
             cap.crop = crop;
         }
         changed
@@ -564,7 +597,7 @@ pub struct PanelFeed {
 impl PanelFeed {
     pub fn arm(hwnd: HWND) {
         if PANEL_LIVE.load(Ordering::Relaxed) {
-            unsafe { SetTimer(hwnd, PANEL_TIMER, 800, None); }
+            unsafe { SetTimer(hwnd, PANEL_TIMER, 155, None); }
         }
     }
 
@@ -577,12 +610,12 @@ impl PanelFeed {
         if self.source.is_none() {
             unsafe { let _ = KillTimer(hwnd, PANEL_TIMER); }
             self.source = Some(Backdrop::create(hwnd,false,true)?);
-            unsafe { SetTimer(hwnd, PANEL_TIMER, 80, None); }
+            unsafe { SetTimer(hwnd, PANEL_TIMER, 64, None); }
         }
         let src = self.source.as_mut()?;
         let r = RECT {left:x,top:y,right:x+w as i32,bottom:y+h as i32};
         let now = now_ms();
-        let changed = if src.region != r || src.pending.load(Ordering::Acquire) || now.saturating_sub(self.checked)>=800 {
+        let changed = if src.region != r || src.pending.load(Ordering::Acquire) || now.saturating_sub(self.checked)>=320 {
             self.checked = now;
             src.handled(false);
             src.update(r)
@@ -592,8 +625,9 @@ impl PanelFeed {
             return Some((*src.strips[0].1).clone());
         }
         let mut pm = Pixmap::new(w,h)?;
+        // Opaque even if a late tray icon adds a row beyond the opening seed.
+        pm.fill(tiny_skia::Color::from_rgba8(48,48,52,255));
         if let Some(bg) = seed { crate::gfx::blit_over(&mut pm.as_mut(),bg,0,0); }
-        else { pm.fill(tiny_skia::Color::from_rgba8(48,48,52,255)); }
         src.draw(r,&mut pm);
         Some(pm)
     }
@@ -617,7 +651,7 @@ impl Backdrop {
             if primary {
                 NOTIFY.set(notify);
                 // window opened, closed, moved, raised, minimized or restored
-                for (a, b) in [(0x0003u32, 0x0003u32), (0x0016, 0x0017), (0x8001, 0x8003), (0x800B, 0x800B)] {
+                for (a, b) in [(0x0003u32, 0x0003u32), (0x000B,0x000B), (0x0016, 0x0017), (0x8001, 0x8003), (0x800B, 0x800B), (0x8017,0x8018)] {
                     SetWinEventHook(a, b, None, Some(on_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
                 }
             }
@@ -715,5 +749,41 @@ impl Backdrop {
         for (r, pm) in &self.strips {
             out.draw_pixmap(r.left - region.left, r.top - region.top, pm.as_ref().as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         }
+    }
+}
+
+#[test]
+#[ignore]
+fn capture_switch_live() {
+    let _com=crate::fly_wifi::mta();
+    let region=RECT{left:-32000,top:-32000,right:32000,bottom:32000};
+    let list:Vec<_>=windows_under(&region).into_iter()
+        .filter(|(_,r)|r.right-r.left>460 && r.bottom-r.top>360).take(2).collect();
+    assert_eq!(list.len(),2,"need two visible application windows");
+    let device=capture_device().unwrap();
+    let (dev,ctx,rt)=device.get().clone();
+    let mut c=Captures{panel:true,last_rebind:0,dev,ctx,rt,caps:HashMap::new(),order:Vec::new(),notify:0,
+        pending:Arc::new(AtomicBool::new(false)),staging:None,region:RECT::default(),
+        closer:spawn_closer(Arc::new(Shared::default()))};
+    for i in 0..5 {
+        let (h,r)=list[i%2];
+        let roi=RECT{left:r.left+48,top:r.top+80,right:r.left+400,bottom:r.top+if c.panel {304}else{142}};
+        let t=now_ms();
+        loop {
+            c.update_list(roi,vec![(h,r)]);
+            if c.caps.get(&h).is_some_and(|cap|cap.crop.is_some()) {break}
+            assert!(now_ms()-t<1600,"source unavailable");
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        println!("panel={} first crop={}ms",c.panel,now_ms()-t);
+        let same=c.caps[&h].latest.clone();
+        for _ in 0..4 {
+            std::thread::sleep(std::time::Duration::from_millis(55));
+            c.update_list(roi,vec![(h,r)]);
+            assert_eq!(c.caps[&h].rect,r);
+            assert!(Arc::ptr_eq(&same,&c.caps[&h].latest));
+            assert_eq!(c.strips()[0].0,roi);
+        }
+        if i==0 {c.clear();c.panel=false;}
     }
 }

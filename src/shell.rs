@@ -402,6 +402,7 @@ impl Shell {
                     continue;
                 }
                 let (mut exe, paumid) = self.process_info(pid);
+                if exe.as_deref().is_some_and(crate::apps::dock_test_binary) {continue;}
                 let frame = class == "ApplicationFrameWindow";
                 let (waumid, window_relaunch) = self.identity(h, now);
                 seen.push(h.0 as isize);

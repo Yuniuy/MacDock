@@ -216,14 +216,14 @@ fn grid(w:i32,h:i32,n:usize,u:i32)->(usize,Vec<RECT>) {
     }).collect();
     (cols,cells)
 }
-fn panel(pm:&mut tiny_skia::PixmapMut,r:RECT,radius:f32,c:[u8;4]) {
+pub(crate) fn panel(pm:&mut tiny_skia::PixmapMut,r:RECT,radius:f32,c:[u8;4]) {
     if let Some(path)=gfx::rrect(r.left as f32,r.top as f32,width(r) as f32,height(r) as f32,radius) {
         let mut p=Paint::default();
         p.set_color_rgba8(c[2],c[1],c[0],c[3]);
         pm.fill_path(&path,&p,FillRule::Winding,Transform::identity(),None);
     }
 }
-fn label(pm:&mut tiny_skia::PixmapMut, text:&str, x:i32,y:i32,px:i32,limit:i32){
+pub(crate) fn label(pm:&mut tiny_skia::PixmapMut, text:&str, x:i32,y:i32,px:i32,limit:i32){
     let f=gfx::Font {face:gfx::ui_face(), px,weight:500};
     let mut t:String=text.chars().take(80).collect();
     while t.len()>3 && gfx::smooth_text_width(&t,f)>limit.max(1) as f64 {

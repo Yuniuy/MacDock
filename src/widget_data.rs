@@ -144,8 +144,12 @@ fn com() {
 
 // ------------------------------------------------------------------ now playing
 
+impl Media {
+    pub fn can(&self,index:u8)->bool {index<3 && self.buttons & (1<<index)!=0}
+}
 #[derive(Clone)]
 pub struct Media {
+    pub buttons:u8,
     pub(crate) source:String,
     pub liked:Option<bool>,
     pub title: String,
@@ -161,7 +165,7 @@ static MEDIA_WANT: AtomicBool = AtomicBool::new(false);
 static MEDIA_KICK: (Mutex<bool>, std::sync::Condvar) =
     (Mutex::new(false),std::sync::Condvar::new());
 
-fn kick_media() {
+pub(crate) fn kick_media() {
     *MEDIA_KICK.0.lock().unwrap()=true;
     MEDIA_KICK.1.notify_one();
 }
@@ -189,6 +193,8 @@ pub fn dock_listen(hwnd: HWND, on: bool) {
     }
 }
 
+pub fn song_changed(generation:u64)->bool {DOCK_GEN.load(Ordering::Acquire)!=generation}
+
 pub fn dock_song(generation: &mut u64, current: &mut Option<Media>) {
     let next=DOCK_GEN.load(Ordering::Acquire);
     if next!=*generation {
@@ -201,35 +207,46 @@ type MusicSession=windows::Media::Control::GlobalSystemMediaTransportControlsSes
 fn read_media(s:&MusicSession,prev: Option<&Media>, retry_art: bool) -> Option<Media> {
     use windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus as Playback;
     use windows::Storage::Streams::DataReader;
-    let source=s.SourceAppUserModelId().map(|id|id.to_string()).unwrap_or_default();
-    let p = s.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
+    let source=s.SourceAppUserModelId().ok()?.to_string();
+    let p = crate::music::wait(s.TryGetMediaPropertiesAsync().ok()?,700)?;
     let title = p.Title().ok()?.to_string();
-    if title.is_empty() {
+    if title.trim().is_empty() {
         return None;
     }
     let mut artist = p.Artist().map(|a| a.to_string()).unwrap_or_default();
+    if artist.trim().is_empty(){
+        if let Some(old)=prev.filter(|m|m.source==source && m.title==title){artist=old.artist.clone();}
+    }
     if artist.is_empty() {
         let id = s.SourceAppUserModelId().map(|a| a.to_string()).unwrap_or_default();
         artist = crate::shell::friendly_name(None, Some(&id), &id);
     }
-    let playing = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|x| x == Playback::Playing);
+    let info=s.GetPlaybackInfo().ok()?;
+    let playing=info.PlaybackStatus().ok()?==Playback::Playing;
+    let buttons=info.Controls().map(|c|{
+        let prev=c.IsPreviousEnabled().unwrap_or(false);
+        let toggle=c.IsPlayPauseToggleEnabled().unwrap_or(false) ||
+            if playing {c.IsPauseEnabled().unwrap_or(false)} else {c.IsPlayEnabled().unwrap_or(false)};
+        let next=c.IsNextEnabled().unwrap_or(false);
+        (prev as u8) | (toggle as u8)<<1 | (next as u8)<<2
+    }).unwrap_or(7);
     // the art is decoded once per song
     let art = match prev.filter(|m| m.source == source && m.title == title && m.artist == artist) {
         Some(m) if m.art.is_some() || !retry_art => m.art.clone(),
         _ => (|| -> Option<Arc<Pixmap>> {
-            let stream = p.Thumbnail().ok()?.OpenReadAsync().ok()?.get().ok()?;
+            let stream = crate::music::wait(p.Thumbnail().ok()?.OpenReadAsync().ok()?,350)?;
             let size = u32::try_from(stream.Size().ok()?).ok()?;
             if size == 0 || size > 8 << 20 {
                 return None;
             }
             let r = DataReader::CreateDataReader(&stream).ok()?;
-            r.LoadAsync(size).ok()?.get().ok()?;
+            if crate::music::wait(windows::core::Interface::cast::<windows::Foundation::IAsyncOperation<u32>>(&r.LoadAsync(size).ok()?).ok()?,450)?!=size {return None}
             let mut buf = vec![0u8; size as usize];
             r.ReadBytes(&mut buf).ok()?;
             crate::gfx::image_bytes(&buf, 256).map(Arc::new)
         })(),
     };
-    Some(Media { source, title, artist, playing, art, liked:None })
+    Some(Media { source, title, artist, playing, art, liked:None, buttons })
 }
 
 #[cfg(test)]
@@ -243,7 +260,7 @@ pub fn test_song()->Option<Media>{
 fn same(a: &Option<Media>, b: &Option<Media>) -> bool {
     match (a, b) {
         (None, None) => true,
-        (Some(a), Some(b)) => a.source == b.source && a.title == b.title && a.artist == b.artist && a.playing == b.playing && a.liked==b.liked && a.art.is_some() == b.art.is_some(),
+        (Some(a), Some(b)) => a.source == b.source && a.title == b.title && a.artist == b.artist && a.playing == b.playing && a.buttons==b.buttons && a.liked==b.liked && a.art.is_some() == b.art.is_some(),
         _ => false,
     }
 }
@@ -339,7 +356,19 @@ fn update_clock(session:Option<&MusicSession>,music:Option<&Media>) {
         Some(Clock{key,sample,pos,end:end as u64,playing:m.playing,
             lines:saved.unwrap_or_else(||local_lines(m))})
     })();
-    *CLOCK.lock().unwrap()=reading;
+    let mut clock=CLOCK.lock().unwrap();
+    if reading.is_none() && music.is_some_and(|m|clock.as_ref().is_some_and(|c|
+        c.key.0==m.source && c.key.1==m.artist && c.key.2==m.title && c.playing==m.playing &&
+        c.sample.elapsed()<Duration::from_secs(3))) {return}
+    *clock=reading;
+}
+
+pub fn dock_times(m:&Media)->Option<(u64,u64)> {
+    let guard=CLOCK.try_lock().ok()?;
+    let c=guard.as_ref()?;
+    if c.key.0!=m.source || c.key.1!=m.artist || c.key.2!=m.title || c.end==0 {return None;}
+    let elapsed=if c.playing {c.sample.elapsed().as_millis() as u64}else{0};
+    Some((c.pos.saturating_add(elapsed).min(c.end),c.end))
 }
 
 pub fn dock_progress(m:&Media)->Option<(f32,Lines,usize)> {
@@ -356,61 +385,86 @@ fn synced_lines_are_sorted_and_bounded() {
     assert_eq!(l.iter().map(|v|v.0).collect::<Vec<_>>(),[1020,2500,63100]);
 }
 
+static CC_WANT:AtomicBool=AtomicBool::new(false);
+pub fn control_song()->Option<Media>{
+    if MEDIA_DOCKS.lock().unwrap().is_empty() && !MEDIA_WANT.load(Ordering::Relaxed) {
+        CC_WANT.store(true,Ordering::Relaxed);
+        ensure_media();kick_media();
+    }
+    DOCK_MEDIA.lock().unwrap().clone()
+}
+
+// One gap deadline, never extended by repeated empty metadata callbacks.
+fn keep_last(since:&mut Option<Instant>,gap:bool,now:Instant)->bool{
+    if !gap {*since=None;return false}
+    now.saturating_duration_since(*since.get_or_insert(now))<Duration::from_millis(3200)
+}
+#[test]
+fn media_gap_expires_and_resets(){
+    let mut since=None;let t=Instant::now();
+    assert!(keep_last(&mut since,true,t));
+    assert!(keep_last(&mut since,true,t+Duration::from_secs(3)));
+    assert!(!keep_last(&mut since,true,t+Duration::from_millis(3200)));
+    assert!(!keep_last(&mut since,false,t+Duration::from_secs(4)));
+    assert!(keep_last(&mut since,true,t+Duration::from_secs(5)));
+}
+
 fn media_worker() {
     com();
+    let mut gap:Option<Instant>=None;
     let mut missing=0u8;
     let mut reader=likes::Reader::default();
     let mut watch:Option<Watch>=None;
     loop {
         let wanted=MEDIA_WANT.load(Ordering::Relaxed);
         let dock=!MEDIA_DOCKS.lock().unwrap().is_empty();
-        if dock && !PAUSED.load(Ordering::Relaxed) {
+        let cc=CC_WANT.swap(false,Ordering::Relaxed);
+        let mut retry=false;
+        if (dock||wanted||cc) && !PAUSED.load(Ordering::Relaxed) {
             let prev=DOCK_MEDIA.lock().unwrap().clone();
-            let session=crate::fly_cc::music_session(None);
-            let mut now=session.as_ref().and_then(|s|read_media(s,prev.as_ref(),missing==1 || missing==3));
-            update_clock(session.as_ref(),now.as_ref());
-            if let Some(m)=now.as_mut().filter(|m|netease(&m.source)) {
-                if watch.is_none() || prev.as_ref().is_none_or(|old|old.title!=m.title || old.source!=m.source) {
-                    watch=session.as_ref().and_then(Watch::new);
-                }
-                m.liked=reader.lookup(m);
-            } else {
-                watch=None;
-                reader=likes::Reader::default();
-            }
-            if now.as_ref().is_some_and(|m|m.art.is_none()) {
-                missing=if same(&prev,&now){missing.saturating_add(1)}else{1};
-            } else {missing=0;}
-            if !same(&prev,&now) {
-                *DOCK_MEDIA.lock().unwrap()=now;
-                DOCK_GEN.fetch_add(1,Ordering::Release);
-                for &id in MEDIA_DOCKS.lock().unwrap().iter() {
-                    unsafe {let _=PostMessageW(HWND(id as *mut _),WM_WIDGET_DATA,WPARAM(0),LPARAM(0));}
+            let fallback=prev.is_none() || gap.is_some_and(|t|t.elapsed()>=Duration::from_millis(3200));
+            let mut session=None;
+            let mut now=None;
+            for candidate in crate::music::candidates(fallback) {
+                if let Some(track)=read_media(&candidate,prev.as_ref(),missing==1 || missing==3) {
+                    session=Some(candidate);
+                    now=Some(track);
+                    break;
                 }
             }
-        }
-        if !dock {watch=None;}
-        if wanted && !PAUSED.load(Ordering::Relaxed) {
-            let prev = MEDIA.lock().unwrap().clone();
-            let now=crate::fly_cc::session().and_then(|s|{
-                if dock {
-                    let source=s.SourceAppUserModelId().ok()?.to_string();
-                    if let Some(shared)=DOCK_MEDIA.lock().unwrap().as_ref().filter(|m|m.source==source) {
-                        return Some(shared.clone());
+            retry=keep_last(&mut gap,prev.is_some() && now.is_none(),Instant::now());
+            if retry && cc {CC_WANT.store(true,Ordering::Relaxed);}
+            if !retry {
+                update_clock(session.as_ref(),now.as_ref());
+                if let Some(m)=now.as_mut(){
+                    crate::music::confirmed(&m.source);
+                    if let Some(s)=&session {
+                        if watch.as_ref().is_none_or(|old|old.0!=*s) {watch=Watch::new(s);}
+                    }
+                    if netease(&m.source){m.liked=reader.lookup(m);}
+                    else {reader=likes::Reader::default();}
+                }else{watch=None;reader=likes::Reader::default();}
+                missing=if now.as_ref().is_some_and(|m|m.art.is_none()){
+                    if same(&prev,&now){missing.saturating_add(1)}else{1}
+                }else{0};
+                if !same(&prev,&now) {
+                    *DOCK_MEDIA.lock().unwrap()=now.clone();
+                    DOCK_GEN.fetch_add(1,Ordering::Release);
+                    for &id in MEDIA_DOCKS.lock().unwrap().iter() {
+                        unsafe {let _=PostMessageW(HWND(id as *mut _),WM_WIDGET_DATA,WPARAM(0),LPARAM(0));}
                     }
                 }
-                read_media(&s,prev.as_ref(),false)
-            });
-            if !same(&prev, &now) {
-                *MEDIA.lock().unwrap() = now;
-                MEDIA_GEN.fetch_add(1, Ordering::Release);
-                notify();
+                if wanted && !same(&MEDIA.lock().unwrap(),&now) {
+                    *MEDIA.lock().unwrap()=now;
+                    MEDIA_GEN.fetch_add(1,Ordering::Release);
+                    notify();
+                }
             }
-        }
+        }else{watch=None;missing=0;gap=None;}
         // With both subscriptions live we only need a slow safety poll during
         // genuine inactivity. Song, play/pause and heart events signal immediately.
         let observed=watch.as_ref().is_some_and(|w|w.2.is_some()) && !wanted && missing==0;
-        let mut delay=2;
+        let mut delay=if dock||wanted||cc {2}else{30};
         if observed {
             use windows::Win32::UI::Input::KeyboardAndMouse::{LASTINPUTINFO,GetLastInputInfo};
             let mut input=LASTINPUTINFO{cbSize:std::mem::size_of::<LASTINPUTINFO>() as u32,..Default::default()};
@@ -421,8 +475,10 @@ fn media_worker() {
                 }
             }
         }
+        // Debounce bursts without delaying the first callback while idle.
+        if *MEDIA_KICK.0.lock().unwrap(){std::thread::sleep(Duration::from_millis(65));}
         let pending=MEDIA_KICK.0.lock().unwrap();
-        let (mut pending,_)=MEDIA_KICK.1.wait_timeout_while(pending,Duration::from_secs(delay),|v|!*v).unwrap();
+        let (mut pending,_)=MEDIA_KICK.1.wait_timeout_while(pending,if retry {Duration::from_millis(400)}else if missing>0 && missing<=3 {Duration::from_millis(600)}else{Duration::from_secs(delay)},|v|!*v).unwrap();
         *pending=false;
         drop(pending);
     }
@@ -437,7 +493,7 @@ pub fn media(want: bool) -> (Option<Media>, u64) {
 }
 
 /// 0 previous, 1 play / pause, 2 next.
-pub fn media_cmd(which: u8) { dispatch(which,None); }
+pub fn media_cmd(which: u8) { music_cmd(which,MEDIA.lock().unwrap().as_ref()); }
 
 pub fn netease(id:&str)->bool {
     let name=id.rsplit(['\\','/']).next().unwrap_or("").to_ascii_lowercase();
@@ -461,7 +517,7 @@ pub fn toggle_heart(media:Option<&Media>) {
     std::thread::spawn(move || {
         com();
         let Some(s)=crate::fly_cc::music_session(Some(&id)) else{return};
-        let Ok(p)=s.TryGetMediaPropertiesAsync().and_then(|op|op.get()) else{return};
+        let Some(p)=s.TryGetMediaPropertiesAsync().ok().and_then(|op|crate::music::wait(op,600)) else{return};
         let (Ok(t),Ok(a))=(p.Title(),p.Artist()) else{return};
         if t.to_string()!=title || (!a.is_empty() && a.to_string()!=artist)
             || now.elapsed()>Duration::from_millis(750) {return}
@@ -521,29 +577,29 @@ fn heart_is_scoped_and_debounced(){
 }
 
 pub fn music_cmd(which:u8,media:Option<&Media>) {
-    dispatch(which,Some(media.map(|m|m.source.clone())));
-}
-
-fn dispatch(which:u8,music:Option<Option<String>>) {
-    std::thread::spawn(move || {
+    static BUSY:AtomicBool=AtomicBool::new(false);
+    let Some(m)=media.filter(|m|m.can(which)) else{return};
+    if BUSY.swap(true,Ordering::AcqRel){return}
+    let id=m.source.clone();
+    if std::thread::Builder::new().name("music-control".into()).spawn(move || {
         com();
-        let session=match music {
-            Some(source)=>crate::fly_cc::music_session(source.as_deref()),
-            None=>crate::fly_cc::session(),
-        };
-        if let Some(s) = session {
-            let r = match which {
-                0 => s.TrySkipPreviousAsync(),
-                2 => s.TrySkipNextAsync(),
-                _ => s.TryTogglePlayPauseAsync(),
+        if let Some(s)=crate::music::select(Some(&id)) {
+            let op=match which {
+                0=>s.TrySkipPreviousAsync(),
+                2=>s.TrySkipNextAsync(),
+                _=>match s.GetPlaybackInfo() {
+                    Ok(info) if info.Controls().and_then(|c|c.IsPlayPauseToggleEnabled()).ok()==Some(false)=>{
+                        if info.PlaybackStatus().ok()==Some(windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                            {s.TryPauseAsync()}else{s.TryPlayAsync()}
+                    }
+                    _=>s.TryTogglePlayPauseAsync()
+                }
             };
-            if let Ok(op) = r {
-                let _ = op.get();
-            }
+            if let Ok(op)=op{let _=crate::music::wait(op,900);}
         }
-        std::thread::sleep(Duration::from_millis(250));
+        BUSY.store(false,Ordering::Release);
         kick_media();
-    });
+    }).is_err(){BUSY.store(false,Ordering::Release);}
 }
 
 // ------------------------------------------------------------------ weather
@@ -893,4 +949,28 @@ mod tests {
         println!("{w:?}");
         assert!(w.temp > -60.0 && w.temp < 60.0);
     }
+}
+
+#[test]
+#[ignore="Read only: samples the current Windows media session for 15 seconds"]
+fn stable_player_live() {
+    com();
+    let start=Instant::now();
+    let mut prev=None;
+    let mut gap=None;
+    let (mut polls,mut hits,mut drops,mut covers)=(0,0,0,0);
+    while start.elapsed()<Duration::from_secs(15){
+        let session=crate::music::select(None);
+        let next=session.as_ref().and_then(|s|read_media(s,prev.as_ref(),true));
+        polls+=1;
+        hits+=next.is_some() as usize;
+        covers+=next.as_ref().is_some_and(|m|m.art.is_some()) as usize;
+        if !keep_last(&mut gap,prev.is_some() && next.is_none(),Instant::now()) {
+            drops+=(prev.is_some() && next.is_none()) as usize;
+            prev=next;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    println!("polls={polls}, valid={hits}, covers={covers}, visible_losses={drops}");
+    assert!(hits>0 && drops==0);
 }

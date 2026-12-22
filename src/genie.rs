@@ -2115,7 +2115,7 @@ impl Genie {
                 let _ = ShowWindow(g.hwnd, SW_HIDE);
                 g.release_texture();
                 g.release_buffers();
-                SetTimer(self.hwnd,TIMER_COOL,3200,None);
+                SetTimer(self.hwnd,TIMER_COOL,1650,None);
             }
         }
         self.gpu_area = None; // set_area rebuilds the buffers for the next animation
@@ -2734,7 +2734,7 @@ impl Genie {
                 let h = unsafe { GetForegroundWindow() };
                 let idle = unsafe {
                     GetLastInputInfo(&mut input).as_bool()
-                        && windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(input.dwTime) > 12_000
+                        && windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(input.dwTime) > 8_000
                 };
                 if !idle { self.heap_cooled = false; }
                 if !self.busy() && self.armed.is_none() && self.last_overlay.elapsed() > Duration::from_secs(if idle { 4 } else { 12 }) {
@@ -2748,7 +2748,7 @@ impl Genie {
                     self.snaps.retain(|&k,s| {
                         let win=hwnd_of(k);
                         unsafe { IsWindow(win).as_bool() && (win==h || IsIconic(win).as_bool() ||
-                            s.at.elapsed()<Duration::from_secs(if idle { 6 } else { 14 })) }
+                            s.at.elapsed()<Duration::from_secs(if idle { 4 } else { 10 })) }
                     });
                     // Only reduce a frame whose exact full-size PNG was published.
                     // Retain a fallback for external deletion or read failure.
@@ -2769,7 +2769,7 @@ impl Genie {
                     // the Dock and animation scratch buffers have gone away.
                     // Never evict live pages or set a working set limit.
                     if idle && !self.heap_cooled && self.capture.is_none()
-                        && self.heap_pass.is_none_or(|t| t.elapsed().as_secs() >= 60)
+                        && self.heap_pass.is_none_or(|t| t.elapsed().as_secs() >= 30)
                     {
                         self.heap_cooled = true;
                         self.heap_pass = Some(Instant::now());
@@ -2838,7 +2838,7 @@ impl Genie {
                 }
             }
             GenieEv::Timer(TIMER_COOL) => {
-                if self.last_overlay.elapsed() < Duration::from_secs(3) { return; }
+                if self.last_overlay.elapsed() < Duration::from_millis(1600) { return; }
                 unsafe { let _ = KillTimer(self.hwnd,TIMER_COOL); }
                 if !self.busy() && self.armed.is_none() && self.gpu.take().is_some() {
                     self.gpu_tried = false;

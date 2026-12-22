@@ -2,12 +2,10 @@
 
 use std::sync::{Arc, Mutex};
 
-use tiny_skia::Pixmap;
-use windows::Media::Control::{
-    GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager,
-    GlobalSystemMediaTransportControlsSessionPlaybackStatus as Playback,
-};
-use windows::Storage::Streams::DataReader;
+use crate::widget_data::Media;
+#[cfg(test)]
+use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as Manager;
+pub(crate) use crate::music::select as music_session;
 
 use crate::fly_wifi::{self, spawn};
 use crate::flyout::{white, Cmd, Content, Ui, ACCENT4};
@@ -35,6 +33,7 @@ const ID_SAVER_TEXT: u32 = 16;
 const ID_MIXER: u32 = 17;
 const ID_NOTIFICATIONS: u32 = 18;
 const ID_OVERVIEW: u32 = 19;
+const ID_STAGE: u32 = 22;
 const ID_BACK: u32 = 20;
 const ID_FOOTER: u32 = 21;
 /// detail pages: power modes, output devices, monitor sliders, paired Bluetooth devices
@@ -54,54 +53,13 @@ enum Page {
     Sound,
 }
 
-static MANAGER: Mutex<Option<Manager>> = Mutex::new(None);
+
 /// what the slow reads said last time (Energy Saver ~90 ms, the Wi-Fi name ~30 ms), shown while they run again
 static LAST_SAVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LAST_WIFI: Mutex<String> = Mutex::new(String::new());
 
-pub(crate) fn session() -> Option<Session> {
-    let mut m = MANAGER.lock().unwrap();
-    if m.is_none() {
-        *m = Manager::RequestAsync().and_then(|o| o.get()).ok();
-    }
-    m.as_ref()?.GetCurrentSession().ok()
-}
-
-// Only explicitly recognised native players qualify. A browser can report
-// playback type Music even for a video, so never use that as a fallback.
-fn player(id:&str)->bool {
-    let id=id.to_ascii_lowercase();
-    let name=id.rsplit(['\\','/']).next().unwrap_or("");
-    let name=name.strip_suffix(".exe").unwrap_or(name);
-    matches!(name,"cloudmusic"|"netease.cloudmusic"|"qqmusic"|"kugou"|"kuwomusic"|"kwmusic"
-        |"spotify"|"applemusic"|"itunes"|"foobar2000"|"musicbee"|"aimp"|"aimp64"|"yesplaymusic"
-        |"lx-music-desktop"|"tidal"|"sodamusic"|"qishui"|"qishui_music"|"listen1")
-        || ["spotifyab.spotifymusic_","appleinc.applemusic_","netease.cloudmusic_",
-            "netease.163music_","tencent.qqmusic_","microsoft.zunemusic_","cloudmusic!"]
-            .iter().any(|p|id.starts_with(p))
-}
-
-pub(crate) fn music_session(bound:Option<&str>)->Option<Session> {
-    let manager={
-        let mut m=MANAGER.lock().unwrap();
-        if m.is_none(){*m=Manager::RequestAsync().and_then(|o|o.get()).ok();}
-        m.clone()?
-    };
-    let list=manager.GetSessions().ok()?;
-    let mut best=None;
-    let mut rank=0;
-    for i in 0..list.Size().ok()? {
-        let Ok(s)=list.GetAt(i) else{continue};
-        let Ok(source)=s.SourceAppUserModelId() else{continue};
-        let id=source.to_string();
-        if !player(&id) || bound.is_some_and(|b|b!=id) {continue;}
-        let playing=s.GetPlaybackInfo().and_then(|p|p.PlaybackStatus()).is_ok_and(|p|p==Playback::Playing);
-        let score=1+2*playing as u8+id.to_ascii_lowercase().contains("cloudmusic") as u8;
-        if score>rank {best=Some(s); rank=score;}
-    }
-    best
-}
-
+#[cfg(test)]
+use crate::music::known as player;
 #[test]
 fn dock_player_excludes_browser_sessions() {
     for id in ["chrome.exe","msedge.exe","firefox.exe","Chrome.123.Music","browser.cloudmusic.exe","", "Mozilla.Firefox_abc!spotify"] {
@@ -127,17 +85,10 @@ fn dock_player_probe() {
     println!("native music selected={}",music_session(None).is_some());
 }
 
-struct Media {
-    title: String,
-    artist: String,
-    playing: bool,
-    art: Option<Pixmap>,
-}
-
 #[derive(Default)]
 struct State {
     revisions: [u64;2],
-    polling: [bool;3],
+    polling: [bool;2],
     wifi_on: Option<bool>,
     wifi_sub: String,
     bt: Option<bool>, // None = no radio
@@ -190,42 +141,9 @@ fn wifi_sub(on: Option<bool>) -> String {
     }
 }
 
-fn read_media(st: &Mutex<State>) {
-    let read = || -> Option<Media> {
-        let s = music_session(None).or_else(session)?;
-        let p = s.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
-        let title = p.Title().ok()?.to_string();
-        if title.is_empty() {
-            return None;
-        }
-        let mut artist = p.Artist().map(|a| a.to_string()).unwrap_or_default();
-        if artist.is_empty() {
-            let id = s.SourceAppUserModelId().map(|a| a.to_string()).unwrap_or_default();
-            artist = crate::shell::friendly_name(None, Some(&id), &id);
-        }
-        let playing = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|x| x == Playback::Playing);
-        // keep the old art while the song is the same
-        let same = st.lock().unwrap().media.as_ref().is_some_and(|m| m.title == title && m.artist==artist && m.art.is_some());
-        let art = if same {
-            st.lock().unwrap().media.as_mut().and_then(|m| m.art.take())
-        } else {
-            (|| -> Option<Pixmap> {
-                let stream = p.Thumbnail().ok()?.OpenReadAsync().ok()?.get().ok()?;
-                let size = stream.Size().ok()? as u32;
-                if size == 0 || size > 8 << 20 {
-                    return None;
-                }
-                let r = DataReader::CreateDataReader(&stream).ok()?;
-                r.LoadAsync(size).ok()?.get().ok()?;
-                let mut buf = vec![0u8; size as usize];
-                r.ReadBytes(&mut buf).ok()?;
-                crate::gfx::image_bytes(&buf, 120)
-            })()
-        };
-        Some(Media { title, artist, playing, art })
-    };
-    let m = read();
-    st.lock().unwrap().media = m;
+fn read_media(st:&Mutex<State>){
+    let current=crate::widget_data::control_song();
+    st.lock().unwrap().media=current;
 }
 
 impl ControlCenter {
@@ -347,11 +265,7 @@ impl ControlCenter {
     fn refresh(&self) {
         self.sample_level(true);
         self.sample_level(false);
-        if std::mem::replace(&mut self.st.lock().unwrap().polling[2],true) {return;}
-        self.work(|st| {
-            read_media(st);
-            st.lock().unwrap().polling[2]=false;
-        });
+        read_media(&self.st);
     }
 
     fn is_slider(id: u32) -> bool {
@@ -379,18 +293,8 @@ impl ControlCenter {
     }
 
     fn media_cmd(&self, id: u32) {
-        self.work(move |st| {
-            if let Some(s) = music_session(None).or_else(session) {
-                let _ = match id {
-                    ID_PREV => s.TrySkipPreviousAsync(),
-                    ID_NEXT => s.TrySkipNextAsync(),
-                    _ => s.TryTogglePlayPauseAsync(),
-                }
-                .and_then(|o| o.get());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            read_media(st);
-        });
+        let state=self.st.lock().unwrap();
+        crate::widget_data::music_cmd(match id { ID_PREV=>0,ID_NEXT=>2,_=>1 },state.media.as_ref());
     }
 }
 
@@ -566,6 +470,7 @@ impl Content for ControlCenter {
             ID_DISPLAY_TEXT => self.open_page(Page::Display),
             ID_SOUND_TEXT => self.open_page(Page::Sound),
             ID_OVERVIEW => return Cmd::Overview,
+            ID_STAGE => return Cmd::Stage,
             ID_MIXER => return Cmd::Launch("ms-settings:apps-volume".into()),
             ID_NOTIFICATIONS => return Cmd::Launch("ms-settings:notifications".into()),
             ID_BACK => self.page = Page::Main,
@@ -722,7 +627,8 @@ impl ControlCenter {
             ui.heading(tx,y+21.,&m.title,13.5,Some(tw));
             ui.smooth_label_mid(tx,y+40.,&m.artist,12.,white(194),Some(tw));
             let mut bx = w - 10.0 - ctrl_w;
-            for id in [ID_PREV,ID_PLAY,ID_NEXT] {
+            for (index,id) in [ID_PREV,ID_PLAY,ID_NEXT].into_iter().enumerate() {
+                if !m.can(index as u8) { bx+=28.;continue; }
                 let by = y + (h - 28.0) / 2.0;
                 ui.hit(id,bx,by,28.,28.);
                 let (x,y)=(bx+14.,by+14.);
@@ -746,18 +652,20 @@ impl ControlCenter {
         y+=1.;
         let actions=[
             (ID_OVERVIEW,'\u{E7C4}',if zh {"窗口概览"} else {"Overview"}),
+            (ID_STAGE,'\u{E8A9}',if zh {"台前调度"} else {"Stage"}),
             (ID_NOTIFICATIONS,'\u{EA8F}',if zh {"通知设置"} else {"Notifications"}),
             (ID_MIXER,'\u{E9E9}',if zh {"混音器"} else {"Mixer"}),
             (ID_SAVER_DOT,'\u{EC0A}',if zh {"节能模式"} else {"Saver"}),
         ];
-        let count=if st.saver_tile.is_some(){4}else{3};
+        let count=if st.saver_tile.is_some(){5}else{4};
         let step=w/count as f32;
         for (i,&(id,g,label)) in actions[..count].iter().enumerate() {
             let x=(i as f32+0.5)*step;
             let cy=y+27.;
             let hot=ui.hit(id,x-step/2.,y,step,70.);
             let on=id==ID_SAVER_DOT && st.saver_tile==Some(true);
-            if on {ui.circle(x,cy,22.,(50,191,107,255));}
+            if id==ID_STAGE && crate::stage::enabled() {ui.circle(x,cy,22.,(41,134,252,255));}
+            else if on {ui.circle(x,cy,22.,(50,191,107,255));}
             else {ui.inset(x-22.,cy-22.,44.,44.,false,hot);}
             symbol(ui,id,x,cy,g);
             let tw=ui.smooth_label_width(label,11.5).min(step-2.);
@@ -983,6 +891,10 @@ fn symbol(ui:&mut Ui,id:u32,x:f32,y:f32,fallback:char){
             p.line_to(x-3.,y+10.);p.line_to(x+7.,y-2.);p.line_to(x+1.,y-2.);
             p.close();ui.mark(p,ink,0.);
         }
+        ID_STAGE=>{
+            for dy in [-8.,-2.,4.] {ui.fill(x-10.,y+dy,4.,4.,1.,ink);}
+            ui.fill(x-4.,y-8.,14.,16.,2.5,ink);
+        }
         ID_OVERVIEW=>{
             for (a,b,w,h) in [(-10.,-8.,11.,9.),(3.,-8.,7.,9.),(-10.,3.,7.,5.),(-1.,3.,11.,5.)] {
                 ui.fill(x+a,y+b,w,h,1.6,ink);
@@ -1117,11 +1029,11 @@ mod tests {
             st.saver_tile=Some(false);
             st.brightness=Some(0.7);
             st.volume=Some(0.42);
-            st.media=Some(Media{title:"夜曲".into(),artist:"周杰伦".into(),playing:false,art:None});
+            st.media=Some(Media{source:String::new(),buttons:7,liked:None,title:"夜曲".into(),artist:"周杰伦".into(),playing:false,art:None});
         }
         for scale in [1.,1.25,1.5,2.] {
             let (pm,spots)=crate::flyout::control_preview(&mut cc,scale);
-            for id in [ID_BRIGHT,ID_VOL,ID_MIXER,ID_OVERVIEW,ID_NOTIFICATIONS,ID_PLAY,ID_POWER_DOT,ID_WIFI_DOT,ID_BT_DOT,ID_SAVER_DOT] {
+            for id in [ID_BRIGHT,ID_VOL,ID_MIXER,ID_OVERVIEW,ID_STAGE,ID_NOTIFICATIONS,ID_PLAY,ID_POWER_DOT,ID_WIFI_DOT,ID_BT_DOT,ID_SAVER_DOT] {
                 let hit=spots.iter().find(|s|s.id==id).unwrap();
                 assert!(hit.x>=0. && hit.x+hit.w<=PANEL_W-2.*(PAD+crate::flyout::MARGIN)+0.1);
                 assert_eq!(spots.iter().rev().find(|s| (hit.x+hit.w/2.-s.x).abs()<=s.w && hit.x+hit.w/2.>=s.x &&

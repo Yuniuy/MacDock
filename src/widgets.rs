@@ -63,19 +63,29 @@ fn layout_changed() -> bool {
     LAST_GEOMETRY.with(|prev| *prev.borrow() != current)
 }
 const TIMER_TRANSITION: usize = 5;
-thread_local! {
-    static DESKTOP: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
-}
-
 pub fn check_weather_animation() {
     each(|w| w.check_sky());
 }
 
-pub fn desktop_focus(active: bool) {
-    if DESKTOP.with(|v| v.replace(active)) != active { each(|w| w.focus()); }
-}
-/// a new wallpaper has faded in: cut the glass again
+// One short burst per wallpaper change. Explorer may still be crossfading
+// during the first sample. No periodic timer on a stationary desktop.
 const TIMER_WALLPAPER: usize = 2;
+const WALL_DELAYS: [u32;3] = [140, 760, 1900];
+
+fn refresh_wallpaper() {
+    gfx::forget_desktop();
+    gfx::wallpaper_probe(|| each(|w| {
+        if w.paused || w.dragging {
+            // Resume/drop will rebuild at the final position.
+            w.glass=None;
+            w.shown.clear();
+        } else if w.update_glass(true) {
+            w.shown.clear();
+            w.render();
+        }
+    }));
+}
+
 const TICK_MS: u32 = 5000;
 
 type Rgb = (u8, u8, u8);
@@ -164,7 +174,6 @@ pub fn reload() {
                 w.select_card(selected);
                 w.last_priority=None;
                 w.rotate_at=std::time::Instant::now()+std::time::Duration::from_secs(90);
-                w.focus();
                 w.render();
                 let _ = ShowWindow(w.hwnd, SW_SHOWNOACTIVATE);
             }
@@ -184,7 +193,7 @@ pub fn pause(on: bool) {
         }
         if on { w.finish_light(); }
         w.paused = on;
-        w.focus();
+        if on { w.transition(true); }
         if on && w.sky.is_some() { unsafe { let _ = KillTimer(w.hwnd,TIMER_SKY); } }
         if w.primary { unsafe {
             if on {
@@ -250,7 +259,7 @@ pub fn reduce_motion(on: bool) {
 
 pub fn editing(on: bool) {
     if EDITING.with(|e| e.replace(on)) == on { return; }
-    each(|w| { w.stop_light(); w.focus(); w.shown.clear(); w.render(); });
+    each(|w| { w.stop_light(); w.shown.clear(); w.render(); });
 }
 
 // A small magnetic well, with no sudden jump at its outer edge.
@@ -314,7 +323,7 @@ pub fn preview(kind: &str) -> Option<Pixmap> {
     let t = unsafe { GetLocalTime() };
     let tasks = if zh { ["晨跑", "整理照片", "去书店"] } else { ["Run", "Photos", "Bookshop"] };
     let data = Data { t, power: Some((76,false,false)), cpu:0.22, mem:0.58, dsk:0.4,
-        media: Some(Media { liked:None, source:String::new(), title:"Blue Hour".into(), artist:"Piano".into(), playing:true, art:None }),
+        media: Some(Media { buttons:7, liked:None, source:String::new(), title:"Blue Hour".into(), artist:"Piano".into(), playing:true, art:None }),
         ai:None, notes:Arc::new(if zh { "周末计划\n骑行 · 拍照\n沿湖散步" } else { "Weekend\nCycling and photos" }.into()),
         tasks:tasks.iter().enumerate().map(|(i,s)| (i==0, s.to_string())).collect(),
         weather:vec![Some(Ok(weather))] };
@@ -624,8 +633,8 @@ struct Widgets {
     wheel: i32,
     rate: Option<[u64;2]>,
     disks: Vec<(char,u64,u64)>,
-    alpha: u8,
-    fade: Option<(std::time::Instant,u8,u8)>,
+    wall_step: usize,
+    wall_hash: u64,
     blend: Option<(std::time::Instant,Vec<u8>,Pixmap)>,
     s: f32,          // device px per DIP
     cfg: WidgetCfg,
@@ -881,7 +890,7 @@ impl Widgets {
             (&self.light,&mut self.surface,&self.glass,self.rects.first()) else {return};
         if light.foreground.is_none() {return;}
         light.paint(sf.bytes(),plate,rect,u);
-        sf.present_alpha(self.hwnd,self.pos.0,self.pos.1,self.alpha);
+        sf.present(self.hwnd,self.pos.0,self.pos.1);
     }
 
     fn light_tick(&mut self) {
@@ -896,14 +905,8 @@ impl Widgets {
         if finished {self.stop_light();}
     }
 
-    fn focus(&mut self) {
-        let target = if DESKTOP.with(|v|v.get()) || EDITING.with(|v|v.get()) || self.dragging {255} else {220};
-        self.fade = (target != self.alpha).then(|| (std::time::Instant::now(),self.alpha,target));
-        self.schedule();
-    }
-
     fn schedule(&mut self) {
-        if self.fade.is_none() && self.blend.is_none() {
+        if self.blend.is_none() {
             unsafe { let _ = KillTimer(self.hwnd,TIMER_TRANSITION); }
         } else if self.paused || REDUCED.with(|v|v.get()) || unsafe { SetTimer(self.hwnd,TIMER_TRANSITION,16,None)==0 } {
             self.transition(true);
@@ -912,25 +915,17 @@ impl Widgets {
 
     fn transition(&mut self, finish: bool) {
         let progress = |t:std::time::Instant| if finish {1.} else {gfx::reveal(t.elapsed().as_secs_f32()/0.21)};
-        if let Some((start,a,b)) = self.fade {
-            let alpha = (a as f32+(b as f32-a as f32)*progress(start)).round() as u8;
-            if self.alpha != alpha {
-                self.alpha = alpha;
-                if self.blend.is_none() { gfx::set_alpha(self.hwnd,alpha); }
-            }
-            if alpha == b { self.fade = None; }
-        }
         if let Some((start,old,new)) = &self.blend {
             let k = (progress(*start)*256.).round() as u16;
             if let Some(sf) = self.surface.as_mut() {
                 for ((out,&a),&b) in sf.bytes().iter_mut().zip(old).zip(new.data()) {
                     *out = ((a as u16*(256-k)+b as u16*k+128)>>8) as u8;
                 }
-                sf.present_alpha(self.hwnd,self.pos.0,self.pos.1,self.alpha);
+                sf.present(self.hwnd,self.pos.0,self.pos.1);
             }
             if k==256 { self.blend=None; }
         }
-        if self.fade.is_none() && self.blend.is_none() {
+        if self.blend.is_none() {
             unsafe { let _ = KillTimer(self.hwnd,TIMER_TRANSITION); }
         }
     }
@@ -1052,13 +1047,19 @@ impl Widgets {
     }
 
     /// Build the shadow and glass tile backings once.
-    fn build_glass(&mut self) {
+    fn build_glass(&mut self) { self.update_glass(false); }
 
-        let (n, m) = self.size;
-        let Some(mut pm) = Pixmap::new(n, m) else { return };
-        let u = self.u();
-        let style = self.cfg.glass.as_str();
-        let Some(mut under) = gfx::widget_wallpaper(self.pos, n, m) else { return };
+    fn update_glass(&mut self, wallpaper_only:bool) -> bool {
+        use std::hash::{Hasher, DefaultHasher};
+        let (n,m)=self.size;
+        let Some(mut under)=gfx::widget_wallpaper(self.pos,n,m) else {return false};
+        let mut hash=DefaultHasher::new();
+        hash.write(under.data());
+        let fingerprint=hash.finish();
+        if wallpaper_only && self.glass.is_some() && self.wall_hash==fingerprint {return false;}
+        let Some(mut pm)=Pixmap::new(n,m) else {return false};
+        let u=self.u();
+        let style=self.cfg.glass.as_str();
 
         // Tint the transmitted light before refraction. Applying the veil
         // after the lens also darkens the specular reflection.
@@ -1077,7 +1078,7 @@ impl Widgets {
                     pm.draw_pixmap(ox as i32,oy as i32,shadow.as_ref(),&PixmapPaint::default(),Transform::identity(),None);
                 }
             }
-            let Some((mut g,gx,gy)) = gfx::dock_glass(&under,x,y,w,h,r,8.*u,(0.,0.),(0.,0.)) else {continue};
+            let Some((mut g,gx,gy)) = gfx::dock_glass(&under,x,y,w,h,r,8.*u,(0.,0.),(0.,0.)) else {return false};
             if !frost && style!="clear" {
                 let (vc,va) = if style=="tinted" { (Self::shade(self.cfg.tiles[i].color(),-0.53),172u32) }
                     else { ((21,22,28),210u32) };
@@ -1177,6 +1178,8 @@ impl Widgets {
             }
         }
         self.glass = Some(pm);
+        self.wall_hash=fingerprint;
+        true
     }
 
     fn font(&self, dip: f32, weight: i32) -> Font {
@@ -1497,7 +1500,7 @@ impl Widgets {
                 .map(|from| (std::time::Instant::now(),from,pm.clone()));
             if self.blend.is_none() {
                 sf.bytes().copy_from_slice(pm.data());
-                sf.present_alpha(self.hwnd,self.pos.0,self.pos.1,self.alpha);
+                sf.present(self.hwnd,self.pos.0,self.pos.1);
             }
             self.schedule();
         } else { self.shown.clear(); }
@@ -1648,7 +1651,7 @@ impl Widgets {
         }} else if matches!(*pic,4|6) {
             card_rain(&mut pm,(x,y,w,h),u,seconds,self.wind,self.rain);
         }
-        sf.present_alpha(self.hwnd,self.pos.0,self.pos.1,self.alpha);
+        sf.present(self.hwnd,self.pos.0,self.pos.1);
     }
 
     /// The glass with every tile drawn on it, and the click spots noted.
@@ -2048,9 +2051,9 @@ impl Widgets {
             self.text_fit(pm, &m.title, 15.0, 700, WHITE, 0xFF, tx, y + pad + 6.0 * u, 0, tw);
             self.text_fit(pm, &m.artist, 13.0, 500, WHITE, 0xB0, tx, y + pad + 28.0 * u, 0, tw);
             let cy = y + h - pad - 20.0 * u;
-            self.media_button(pm, i, 0, tx + 16.0 * u, cy, 17.0, m.playing);
-            self.media_button(pm, i, 1, tx + 60.0 * u, cy, 22.0, m.playing);
-            self.media_button(pm, i, 2, tx + 104.0 * u, cy, 17.0, m.playing);
+            if m.can(0){ self.media_button(pm, i, 0, tx + 16.0 * u, cy, 17.0, m.playing); }
+            if m.can(1){ self.media_button(pm, i, 1, tx + 60.0 * u, cy, 22.0, m.playing); }
+            if m.can(2){ self.media_button(pm, i, 2, tx + 104.0 * u, cy, 17.0, m.playing); }
             return;
         }
         if self.k(r) > 1.5 {
@@ -2060,16 +2063,16 @@ impl Widgets {
             self.text_fit(pm, &m.title, 16.0, 700, WHITE, 0xFF, x + w / 2.0, ty, 1, w - 2.0 * pad);
             self.text_fit(pm, &m.artist, 13.0, 500, WHITE, 0xB0, x + w / 2.0, ty + 22.0 * u, 1, w - 2.0 * pad);
             let cy = y + h - pad - 18.0 * u;
-            self.media_button(pm, i, 0, x + w / 2.0 - 56.0 * u, cy, 18.0, m.playing);
-            self.media_button(pm, i, 1, x + w / 2.0, cy, 24.0, m.playing);
-            self.media_button(pm, i, 2, x + w / 2.0 + 56.0 * u, cy, 18.0, m.playing);
+            if m.can(0){ self.media_button(pm, i, 0, x + w / 2.0 - 56.0 * u, cy, 18.0, m.playing); }
+            if m.can(1){ self.media_button(pm, i, 1, x + w / 2.0, cy, 24.0, m.playing); }
+            if m.can(2){ self.media_button(pm, i, 2, x + w / 2.0 + 56.0 * u, cy, 18.0, m.playing); }
             return;
         }
         let side = 58.0 * u;
         art_or_note(self, pm, x + pad, y + pad, side);
         let (bx, by) = (x + w - pad - 18.0 * u, y + pad + 18.0 * u);
         dot(pm, bx, by, 18.0 * u, WHITE, 0x24);
-        self.media_button(pm, i, 1, bx, by, 15.0, m.playing);
+        if m.can(1){ self.media_button(pm, i, 1, bx, by, 15.0, m.playing); }
         self.text_fit(pm, &m.title, 13.0, 700, WHITE, 0xFF, x + pad, y + h - pad - 38.0 * u, 0, w - 2.0 * pad);
         self.text_fit(pm, &m.artist, 12.0, 500, WHITE, 0xB0, x + pad, y + h - pad - 19.0 * u, 0, w - 2.0 * pad);
     }
@@ -2599,7 +2602,6 @@ impl Widgets {
             return None;
         }
         self.dragging = false;
-        self.focus();
         self.drag_to_cursor(); // the drop point is where the button came up, not the last move
         unsafe {
             let _ = ReleaseCapture();
@@ -2607,6 +2609,9 @@ impl Widgets {
         let moved = std::mem::take(&mut self.drag_moved);
         if moved {
             self.snap_or_save_drag();
+        } else if self.glass.is_none() {
+            // A wallpaper change during a stationary press also needs a redraw.
+            self.render();
         }
         Some(moved)
     }
@@ -2801,9 +2806,16 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_TIMER if wp.0 == TIMER_WALLPAPER => {
             let _ = KillTimer(h, TIMER_WALLPAPER);
-            // the render shared with the dock may be from the middle of the fade (#22): take a fresh one
-            gfx::forget_desktop();
-            reload();
+            let refresh=with(h,|w| {
+                if w.wall_step>=WALL_DELAYS.len() {return false;}
+                w.wall_step+=1;
+                if let Some(&delay)=WALL_DELAYS.get(w.wall_step) {
+                    SetTimer(h,TIMER_WALLPAPER,delay,None);
+                }
+                true
+            });
+            if refresh==Some(true) {refresh_wallpaper();}
+            else if refresh.is_none() {SetTimer(h,TIMER_WALLPAPER,120,None);}
             return LRESULT(0);
         }
         WM_TIMER if wp.0 == TIMER_LAYOUT => {
@@ -2813,7 +2825,15 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_SETTINGCHANGE | WM_DISPLAYCHANGE | WM_DPICHANGED => {
             if msg == WM_SETTINGCHANGE && with(h, |w| w.primary) == Some(true) && wp.0 == 0x14 /* SPI_SETDESKWALLPAPER */ {
-                SetTimer(h, TIMER_WALLPAPER, 3500, None);
+                // Coalesce duplicate notifications without starving the first sample.
+                with(h,|w| {
+                    if w.wall_step!=0 {
+                        w.wall_step=0;
+                        if SetTimer(h,TIMER_WALLPAPER,WALL_DELAYS[0],None)==0 {
+                            w.wall_step=WALL_DELAYS.len();
+                        }
+                    }
+                });
             }
             if (msg != WM_SETTINGCHANGE || wp.0 == SPI_SETWORKAREA.0 as usize)
                 && with(h, |w| w.primary && !w.dragging) == Some(true) {
@@ -2849,7 +2869,6 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     w.transition(true);
                     w.finish_light();
                     w.dragging = true;
-                    w.focus();
                     w.drag_moved = false;
                     w.drag_start = (p.x, p.y);
                     w.initial_pos = w.pos;
@@ -2967,7 +2986,7 @@ impl Widgets {
             light: None,
             wheel: 0,
             rate: None, disks: vec![],
-            alpha: 255, fade: None, blend: None,
+            wall_step: WALL_DELAYS.len(), wall_hash: 0, blend: None,
             hwnd,
             s: 1.0,
             cfg: WidgetCfg::default(),
@@ -3117,6 +3136,65 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "interactive wallpaper crop and notification test"]
+    fn wallpaper_burst_live() {
+        use crate::widget_cfg::Tile;
+        let mut cfg=WidgetCfg {tiles:vec![Tile::new("date"),Tile::new("clock")],..Default::default()};
+        cfg.save();
+        start();
+        let h=STATE.with(|s|s.borrow()[0].hwnd);
+        let original=with(h,|w|{
+            assert!(!w.update_glass(true));
+            let plate=w.glass.as_ref().unwrap().clone();
+            // Supply a different real wallpaper crop without changing the user's desktop.
+            w.pos.0+=240;
+            w.build_glass();
+            w.pos.0-=240;
+            if w.glass.as_ref().unwrap().data()==plate.data() {
+                // A solid wallpaper has identical crops.
+                w.wall_hash^=1;
+                w.glass.as_mut().unwrap().fill(Color::TRANSPARENT);
+            }
+            (plate,w.pos,w.rotate_at)
+        }).unwrap();
+        let begin=std::time::Instant::now();
+        unsafe {
+            for _ in 0..10 {SendMessageW(h,WM_SETTINGCHANGE,WPARAM(0x14),LPARAM(0));}
+            let mut ticks=0;
+            while begin.elapsed().as_millis()<3300 {
+                let mut msg=MSG::default();
+                while PeekMessageW(&mut msg,HWND::default(),0,0,PM_REMOVE).as_bool() {
+                    let sample=msg.hwnd==h && msg.message==WM_TIMER && msg.wParam.0==TIMER_WALLPAPER;
+                    DispatchMessageW(&msg);
+                    if sample {
+                        ticks+=1;
+                        println!("sample {} complete at {} ms",ticks,begin.elapsed().as_millis());
+                        with(h,|w|{
+                            assert!(w.glass.as_ref().unwrap().data()==original.0.data());
+                            assert_eq!(w.pos,original.1);
+                            assert_eq!(w.rotate_at,original.2);
+                        }).unwrap();
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+            assert_eq!(ticks,WALL_DELAYS.len());
+            with(h,|w| {
+                assert!(!w.update_glass(true));
+                assert_eq!(w.wall_step,WALL_DELAYS.len());
+            }).unwrap();
+            pause(true);
+            refresh_wallpaper();
+            assert!(with(h,|w|w.glass.is_none()).unwrap());
+            pause(false);
+            assert!(with(h,|w|w.glass.is_some()).unwrap());
+        }
+        cfg.tiles.clear();
+        cfg.save();
+        reload();
+    }
+
+    #[test]
     #[ignore = "interactive extended display"]
     fn layout_burst_live() {
         let current = geometry();
@@ -3178,10 +3256,15 @@ mod tests {
                 assert!(w.light.is_none());
             }
         }).unwrap();
-        desktop_focus(false);
-        with(hwnd,|w| {w.transition(true); assert_eq!(w.alpha,220);}).unwrap();
-        desktop_focus(true);
-        with(hwnd,|w| {w.transition(true); assert_eq!(w.alpha,255);}).unwrap();
+        let plate=with(hwnd,|w|w.glass.as_ref().unwrap().clone()).unwrap();
+        for active in [false,true,false,true] {
+            set_raised(active);
+            with(hwnd,|w| {
+                assert!(w.blend.is_none());
+                assert!(w.glass.as_ref().unwrap().data()==plate.data());
+            }).unwrap();
+        }
+        set_raised(false);
         let first = with(hwnd,|w| w.index).unwrap();
         unsafe { SendMessageW(hwnd,WM_MOUSEWHEEL, WPARAM(120<<16), LPARAM(0)); }
         let second = with(hwnd,|w| w.index).unwrap();
@@ -3334,7 +3417,7 @@ mod tests {
         let mut t = SYSTEMTIME::default();
         (t.wYear, t.wMonth, t.wDay, t.wDayOfWeek, t.wHour, t.wMinute) = (2026, 12, 3, 4, 10, 9);
         let tasks = vec![(true, "Stretch".to_string()), (false, "Reply to Dina about the slides".to_string()), (false, "Buy milk".to_string()), (false, "Gym".to_string()), (false, "Read".to_string())];
-        let media = Some(Media { liked:None, source:String::new(), title: "Last Christmas".into(), artist: "Wham!".into(), playing: true, art: None });
+        let media = Some(Media { buttons:7, liked:None, source:String::new(), title: "Last Christmas".into(), artist: "Wham!".into(), playing: true, art: None });
         let notes = Arc::new("Pick up the parcel before 5.\nCall the bank about the card, and ask about the yearly fee too.".to_string());
         Data { t, power: Some((64, false, false)), cpu: 0.23, mem: 0.58, dsk: 0.71, media, ai: None, notes, tasks, weather: vec![weather; n] }
     }

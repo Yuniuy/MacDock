@@ -1,4 +1,4 @@
-MacDock V49.2.4  |  Windows 11 x64  |  Yuniuy Public Fork
+MacDock V49.4  |  Windows 11 x64  |  Yuniuy Public Fork
 https://github.com/Yuniuy/MacDock
 ==================================================
 
@@ -13,6 +13,20 @@ FIRST RUN
    icons and widgets will reflect your own PC.
 4. Try it out first. To launch at sign-in, open the top-left system menu and
    check "Open Dock at Login".
+
+STAGE (PREVIEW, OFF BY DEFAULT)
+• In Control Center, click Stage. Hover or click the thin line halfway down
+  the left edge. Move away to dismiss the previews.
+• Landscape screens show up to five live previews on an arc. Scroll to browse
+  without activating windows. Portrait screens keep the compact layout.
+• Click to switch groups. The first selection minimizes other eligible windows
+  on this display. Shift-click another group or drag it out onto the desktop
+  to combine it with the current group. Click your group again to cycle.
+• Right-click a group to split off its front window. Turn Stage off to restore
+  windows it minimized. Groups last for the current session only.
+• Full-screen apps pause Stage on that display. Manually minimized windows,
+  topmost windows and dialogs are generally excluded. If perspective is
+  unavailable, the dock can show flat previews instead.
 
 EVERYDAY USE
 • Settings: Open the top-left menu -> "Dock Settings…", or right-click the gap
@@ -30,12 +44,14 @@ EVERYDAY USE
   actions.
 • Launchers and main windows attempt to share one icon. "Recent Apps" filters
   out documents, links, and common installers.
-• Right-click an app icon -> "关闭当前窗口…" (Close Current Window) requests
+• Right-click an app icon -> "Close Current Window…" requests
   closing a single window; "Quit" requests closing the entire window group.
   Apps may still show save/exit prompts. If a game hangs, exit from inside it.
-• Left media area: Play audio in any app supporting Windows System Media
-  Transport Controls, then hover the track title to pause, resume, or skip.
-  Tracks without progress metadata display title only.
+• Start music in a player that exposes Windows media controls. Right-click
+  the left media area to pick a player or choose "Choose Player Automatically".
+  Common web browsers are filtered out. This choice lasts until MacDock exits.
+  Hover briefly to expand the controls if space permits. Progress and buttons
+  depend on the player. Control Center and the music widget share the selection.
 • NetEase Cloud Music heart button (optional): In NetEase Cloud Music's global
   shortcut settings, bind "Like" to Ctrl + Alt + L (resolve any shortcut
   conflict first). Clicking toggles Like/Unlike on your logged-in account.
@@ -54,14 +70,12 @@ EVERYDAY USE
   versions may share the same Windows login startup entry.
 
 ICON TOOL (OPTIONAL)
-• Double-click IconTool.exe in the extracted folder (its GUI labels are
-  currently in Chinese). Select a pinned app from the list, or click "浏览应用…"
-  (Browse App) to pick an .exe or .lnk shortcut.
-• Click "选择 PNG…" (Choose PNG) for a custom local PNG (up to 4 MB and
-  2048x2048 px), or uncheck "自动平衡" (Auto Balance) to set icon scale between
-  50% and 100%. Click "保存设置" (Save Settings) and restart MacDock.
-• To undo, select the app, click "恢复默认" (Reset to Default), and restart
-  MacDock. Overrides only affect the dock and never modify app files.
+• Open IconTool.exe. It follows the Windows display language and uses English
+  outside Simplified Chinese locales. Select a pinned app or use "Browse…".
+• Click "Choose PNG…" for a local PNG up to 4 MB and 2048 × 2048 pixels.
+  Uncheck "Auto balance" to set the icon size between 50% and 100%.
+• Click "Save" and restart MacDock. To undo, click "Reset" and restart.
+  These settings affect only the dock and leave app files unchanged.
 • Rules and PNG copies are stored in
   %APPDATA%\MacDock-Preview-V2\icon-adjustments. Resetting keeps old local PNG
   copies on disk. For batch setup, see scripts\Set-DockIcon.ps1 and the GitHub
@@ -92,6 +106,6 @@ QUIT & RESTORE TASKBAR
   and delete the extracted folder. Local settings and notes live in
   %APPDATA%\MacDock-Preview-V2 — back up or remove as desired.
 
-Based on GodrezJr2/MacDock 0.8.4. V49.2.4 is this independent fork's release
+Based on GodrezJr2/MacDock 0.8.4. V49.4 is this independent fork's release
 number. Code license: LICENSE (MIT). Licenses for Inter, Plate Display, Plate
 Text, and Source Han Sans are included in the fonts folder.

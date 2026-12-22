@@ -37,7 +37,7 @@ namespace MacDockTools
             }
             catch (Exception ex)
             {
-                MessageBox.Show(ex.Message, "MacDock 图标工具", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(ex.Message, IconText.Pick("MacDock 图标工具", "MacDock Icon Tool"), MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
@@ -45,21 +45,21 @@ namespace MacDockTools
         {
             this.rules = rules;
             SuspendLayout();
-            Text = "MacDock  ·  图标工具";
+            Text = IconText.Pick("MacDock  ·  图标工具", "MacDock  ·  Icon Tool");
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             ShowIcon = false;
-            Font = new Font("Microsoft YaHei UI", 10);
+            Font = new Font(IconText.Chinese ? "Microsoft YaHei UI" : "Segoe UI", 10);
             BackColor = Color.White;
             ForeColor = Color.FromArgb(26, 37, 57);
             AutoScroll = true;
             ClientSize = new Size(588, 458);
 
-            Caption("程序坞图标", 28, 18, 520, 36).Font = new Font(Font.FontFamily, 16, FontStyle.Bold);
-            Caption("优先选择已固定的应用。调整只在 MacDock 中生效。", 30, 56, 528, 24);
+            Caption(IconText.Pick("程序坞图标", "Dock icons"), 28, 18, 520, 36).Font = new Font(Font.FontFamily, 16, FontStyle.Bold);
+            Caption(IconText.Pick("优先选择已固定的应用。调整只在 MacDock 中生效。", "Pick a pinned app or browse for one. Changes only affect MacDock."), 30, 56, 528, 24);
             apps.DropDownStyle = ComboBoxStyle.DropDownList;
-            apps.AccessibleName = "选择应用";
+            apps.AccessibleName = IconText.Pick("选择应用", "Choose an app");
             apps.FormattingEnabled = true;
             apps.Format += delegate(object sender, ListControlConvertEventArgs e) {
                 string spec = (string)e.ListItem;
@@ -68,7 +68,7 @@ namespace MacDockTools
             };
             apps.SetBounds(32, 93, 398, 30);
             Controls.Add(apps);
-            ActionButton("浏览应用…", 442, 89, 114, BrowseApp);
+            ActionButton(IconText.Pick("浏览应用…", "Browse…"), 442, 89, 114, BrowseApp);
             target = Caption("", 30, 126, 528, 26);
             target.ForeColor = muted;
 
@@ -78,33 +78,33 @@ namespace MacDockTools
             preview.Padding = new Padding(8);
             preview.Paint += delegate(object sender, PaintEventArgs e) {
                 if (preview.Image == null)
-                    TextRenderer.DrawText(e.Graphics, png == null ? "应用原图" : "无预览", Font,
+                    TextRenderer.DrawText(e.Graphics, png == null ? IconText.Pick("应用原图", "App icon") : IconText.Pick("无预览", "No preview"), Font,
                         preview.ClientRectangle, muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             };
             Controls.Add(preview);
-            Caption("图标来源", 150, 164, 398, 23).Font = new Font(Font, FontStyle.Bold);
+            Caption(IconText.Pick("图标来源", "Icon source"), 150, 164, 398, 23).Font = new Font(Font, FontStyle.Bold);
             source = Caption("", 150, 188, 406, 27);
             source.ForeColor = muted;
-            choose = ActionButton("选择 PNG…", 152, 226, 128, BrowseImage);
-            native = ActionButton("使用应用原图", 292, 226, 140, delegate { SetSource(null); Status(""); });
+            choose = ActionButton(IconText.Pick("选择 PNG…", "Choose PNG…"), 152, 226, 128, BrowseImage);
+            native = ActionButton(IconText.Pick("使用应用原图", "Use app icon"), 292, 226, 140, delegate { SetSource(null); Status(""); });
 
-            Caption("图标大小", 30, 286, 112, 32).Font = new Font(Font, FontStyle.Bold);
-            automatic.Text = "自动平衡";
+            Caption(IconText.Pick("图标大小", "Icon size"), 30, 286, 112, 32).Font = new Font(Font, FontStyle.Bold);
+            automatic.Text = IconText.Pick("自动平衡", "Auto balance");
             automatic.SetBounds(152, 286, 112, 32);
             automatic.Checked = true;
             Controls.Add(automatic);
             percent.Minimum = 50;
             percent.Maximum = 100;
             percent.Value = 90;
-            percent.AccessibleName = "图标主体占比，百分比";
+            percent.AccessibleName = IconText.Pick("图标主体占比，百分比", "Icon size as a percentage of the frame");
             percent.SetBounds(292, 289, 78, 28);
             Controls.Add(percent);
             Caption("%", 374, 286, 34, 32);
-            Caption("取消自动平衡后，可将图标主体调到图标框的 50% 至 100%。", 30, 325, 528, 28).ForeColor = muted;
+            Caption(IconText.Pick("取消自动平衡后，可将图标主体调到图标框的 50% 至 100%。", "Turn off auto balance to set the icon size from 50% to 100%."), 30, 325, 528, 28).ForeColor = muted;
 
             status = Caption("", 30, 366, 528, 28);
-            reset = ActionButton("恢复默认", 316, 400, 112, ResetApp);
-            save = ActionButton("保存设置", 440, 400, 116, SaveApp);
+            reset = ActionButton(IconText.Pick("恢复默认", "Reset"), 316, 400, 112, ResetApp);
+            save = ActionButton(IconText.Pick("保存设置", "Save"), 440, 400, 116, SaveApp);
             save.FlatStyle = FlatStyle.Flat;
             save.FlatAppearance.BorderSize = 0;
             save.BackColor = blue;
@@ -157,8 +157,8 @@ namespace MacDockTools
 
         void BrowseApp(object sender, EventArgs e)
         {
-            using (var dialog = new OpenFileDialog { Title = "选择应用或已固定的快捷方式",
-                Filter = "应用和快捷方式 (*.exe;*.lnk)|*.exe;*.lnk", DereferenceLinks = false })
+            using (var dialog = new OpenFileDialog { Title = IconText.Pick("选择应用或已固定的快捷方式", "Choose an app or pinned shortcut"),
+                Filter = IconText.Pick("应用和快捷方式 (*.exe;*.lnk)|*.exe;*.lnk", "Apps and shortcuts (*.exe;*.lnk)|*.exe;*.lnk"), DereferenceLinks = false })
             {
                 if (dialog.ShowDialog(this) == DialogResult.OK) apps.SelectedIndex = AddApp(dialog.FileName);
             }
@@ -167,26 +167,26 @@ namespace MacDockTools
         void LoadApp()
         {
             bool active = Spec != null;
-            target.Text = active ? Spec : "没有已固定的应用，可点「浏览应用」选择 EXE 或快捷方式。";
+            target.Text = active ? Spec : IconText.Pick("没有已固定的应用，可点「浏览应用」选择 EXE 或快捷方式。", "No pinned apps. Use Browse to choose an EXE or shortcut.");
             var rule = active ? rules.Find(Spec) : null;
             string path = rule == null ? null : rules.ImagePath(rule);
             SetSource(path);
-            if (path != null) source.Text = "已保存的 PNG 图片";
+            if (path != null) source.Text = IconText.Pick("已保存的 PNG 图片", "Saved PNG");
             automatic.Checked = rule == null || rule.Size == 0;
             percent.Value = automatic.Checked ? 90 : Math.Max(50, Math.Min(100, rule.Size));
             save.Enabled = choose.Enabled = automatic.Enabled = active;
             reset.Enabled = rule != null;
             percent.Enabled = active && !automatic.Checked;
             if (rule != null && !String.IsNullOrEmpty(rule.Image) && path == null)
-                Status("已保存的图片不存在，当前使用应用原图。", true);
-            else Status("保存或恢复后，请退出并重新打开 MacDock。");
+                Status(IconText.Pick("已保存的图片不存在，当前使用应用原图。", "PNG not found. Using the app icon."), true);
+            else Status(IconText.Pick("保存或恢复后，请退出并重新打开 MacDock。", "Restart MacDock after saving or resetting."));
         }
 
         void SetSource(string file)
         {
             png = file;
             native.Enabled = png != null;
-            source.Text = png == null ? "使用应用自带的图标" : Path.GetFileName(png);
+            source.Text = png == null ? IconText.Pick("使用应用自带的图标", "Using the app icon") : Path.GetFileName(png);
             var old = preview.Image;
             preview.Image = null;
             if (old != null) old.Dispose();
@@ -224,11 +224,11 @@ namespace MacDockTools
 
         void BrowseImage(object sender, EventArgs e)
         {
-            using (var dialog = new OpenFileDialog { Title = "选择图标", Filter = "PNG 图片 (*.png)|*.png" })
+            using (var dialog = new OpenFileDialog { Title = IconText.Pick("选择图标", "Choose an icon"), Filter = IconText.Pick("PNG 图片 (*.png)|*.png", "PNG images (*.png)|*.png") })
             {
                 if (dialog.ShowDialog(this) != DialogResult.OK) return;
                 SetSource(dialog.FileName);
-                Status(preview.Image == null ? "无法预览，请确认选择了有效的 PNG 图片。" : "", preview.Image == null);
+                Status(preview.Image == null ? IconText.Pick("无法预览，请确认选择了有效的 PNG 图片。", "Cannot preview this file. Choose a valid PNG.") : "", preview.Image == null);
             }
         }
 
@@ -238,7 +238,7 @@ namespace MacDockTools
             {
                 rules.Save(Spec, png, automatic.Checked ? 0 : (int)percent.Value);
                 LoadApp();
-                Status("已保存。请退出并重新打开 MacDock。");
+                Status(IconText.Pick("已保存。请退出并重新打开 MacDock。", "Saved. Restart MacDock to apply."));
             }
             catch (Exception ex) { Status(ex.Message, true); }
         }
@@ -249,7 +249,7 @@ namespace MacDockTools
             {
                 rules.Reset(Spec);
                 LoadApp();
-                Status("已恢复默认。请退出并重新打开 MacDock。");
+                Status(IconText.Pick("已恢复默认。请退出并重新打开 MacDock。", "Defaults restored. Restart MacDock to apply."));
             }
             catch (Exception ex) { Status(ex.Message, true); }
         }

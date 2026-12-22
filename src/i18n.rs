@@ -683,6 +683,8 @@ fn zh(s: &str) -> Option<&'static str> {
         " remaining" => "可用",
         "GPU off" => "GPU 已关闭",
         "Rest —" => "其他 —",
+        "Windows could not start shutdown." => "Windows 未能启动关机流程。",
+        "Windows could not start the restart." => "Windows 未能启动重启流程。",
         "Restart now?" => "现在重新启动电脑吗？",
         "Shut down now?" => "现在关闭电脑吗？",
         "File Explorer" => "文件资源管理器",

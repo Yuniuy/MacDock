@@ -292,8 +292,8 @@ pub fn key(vks: &[u8]) {
     }
 }
 
-// Enable only the privilege already assigned to this user, for one sleep request.
-fn with_sleep_privilege(request: impl FnOnce() -> windows::core::Result<()>) -> windows::core::Result<()> {
+// Enable only the privilege already assigned to this user, for a single power request.
+fn with_power_privilege(request: impl FnOnce() -> windows::core::Result<()>) -> windows::core::Result<()> {
     use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, ERROR_SUCCESS};
     use windows::Win32::Security::*;
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -343,10 +343,60 @@ fn sleep_privilege_live() {
         result.as_bool()
     };
     let before = enabled();
-    with_sleep_privilege(|| { assert!(enabled()); Ok(()) }).unwrap();
+    with_power_privilege(|| { assert!(enabled()); Ok(()) }).unwrap();
     assert_eq!(enabled(), before);
-    assert!(with_sleep_privilege(|| { assert!(enabled()); Err(windows::core::Error::from(windows::core::HRESULT(0x80004005u32 as i32))) }).is_err());
+    assert!(with_power_privilege(|| { assert!(enabled()); Err(windows::core::Error::from(windows::core::HRESULT(0x80004005u32 as i32))) }).is_err());
     assert_eq!(enabled(), before);
+}
+
+#[derive(Clone, Copy)]
+enum PowerAction { ShutDown, Restart }
+
+impl PowerAction {
+    fn request(self, confirmed: bool, submit: impl FnOnce(windows::Win32::System::Shutdown::EXIT_WINDOWS_FLAGS)
+        -> windows::core::Result<()>) -> windows::core::Result<()> {
+        use windows::Win32::System::Shutdown::{EWX_POWEROFF, EWX_REBOOT};
+        if !confirmed {return Ok(());}
+        // Do not force apps closed. Windows can still ask users to save work.
+        submit(match self { Self::ShutDown => EWX_POWEROFF, Self::Restart => EWX_REBOOT })
+    }
+
+    fn run(self, owner: HWND) {
+        use windows::Win32::System::Shutdown::{ExitWindowsEx, SHTDN_REASON_MAJOR_OTHER};
+        let (question, failure) = match self {
+            Self::ShutDown => ("Shut down now?", "Windows could not start shutdown."),
+            Self::Restart => ("Restart now?", "Windows could not start the restart."),
+        };
+        let accepted = confirm(owner, crate::i18n::t(question));
+        let result = self.request(accepted, |flags| {
+            with_power_privilege(|| unsafe { ExitWindowsEx(flags, SHTDN_REASON_MAJOR_OTHER) })
+        });
+        if let Err(err) = result {
+            let msg = shell::wide(&format!("{}\n{} (0x{:08X})", crate::i18n::t(failure),
+                err.message(), err.code().0 as u32));
+            unsafe {
+                MessageBoxW(owner, windows::core::PCWSTR(msg.as_ptr()), w!("Dock"),
+                    MB_OK | MB_ICONWARNING | MB_TOPMOST);
+            }
+        }
+    }
+}
+
+#[test]
+fn power_requests_require_confirmation_and_propagate_errors() {
+    use windows::Win32::System::Shutdown::{EWX_POWEROFF, EWX_REBOOT};
+    for (action,expected) in [(PowerAction::ShutDown, EWX_POWEROFF),(PowerAction::Restart, EWX_REBOOT)] {
+        action.request(false, |_| panic!("cancel must never submit")).unwrap();
+        let denied=windows::core::HRESULT(0x80070005u32 as i32);
+        let err=action.request(true, |flags| {
+            assert_eq!(flags.0, expected.0);
+            Err(windows::core::Error::from(denied))
+        }).unwrap_err();
+        assert_eq!(err.code(),denied);
+        let mut calls=0;
+        action.request(true, |_| {calls+=1; Ok(())}).unwrap();
+        assert_eq!(calls,1);
+    }
 }
 
 fn confirm(owner: HWND, q: &str) -> bool {
@@ -1339,7 +1389,7 @@ impl MenuBar {
                 }
             }
             Do::Sleep => unsafe {
-                if let Err(err) = with_sleep_privilege(|| {
+                if let Err(err) = with_power_privilege(|| {
                     if SetSuspendState(false, false, false).as_bool() { Ok(()) }
                     else { Err(windows::core::Error::from_win32()) }
                 }) {
@@ -1347,16 +1397,8 @@ impl MenuBar {
                     MessageBoxW(self.hwnd, windows::core::PCWSTR(msg.as_ptr()), w!("Dock"), MB_OK | MB_ICONWARNING | MB_TOPMOST);
                 }
             },
-            Do::Restart => {
-                if confirm(self.hwnd, crate::i18n::t("Restart now?")) {
-                    shell::run_hidden("shutdown.exe", "/r /t 0");
-                }
-            }
-            Do::ShutDown => {
-                if confirm(self.hwnd, crate::i18n::t("Shut down now?")) {
-                    shell::run_hidden("shutdown.exe", "/s /t 0");
-                }
-            }
+            Do::Restart => PowerAction::Restart.run(self.hwnd),
+            Do::ShutDown => PowerAction::ShutDown.run(self.hwnd),
             Do::Lock => unsafe {
                 let _ = LockWorkStation();
             },

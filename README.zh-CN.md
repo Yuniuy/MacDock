@@ -10,7 +10,7 @@
 
 把鼠标沿着程序坞扫过去，图标会依次抬起。下雪时，再扫一次就能把玻璃边缘的积雪推开。
 
-**[下载 Windows 11 x64 便携版 · V49.4](https://github.com/Yuniuy/MacDock/releases/download/v49.4/MacDock-V49.4-Windows-x64.zip)**　·　[版本说明与校验值](https://github.com/Yuniuy/MacDock/releases/tag/v49.4)　·　[中文使用说明](docs/quick-start.zh-CN.txt)　·　[问题反馈 (Issues)](https://github.com/Yuniuy/MacDock/issues)
+**[下载 Windows 11 x64 便携版 · V49.4.1](https://github.com/Yuniuy/MacDock/releases/download/v49.4.1/MacDock-V49.4.1-Windows-x64.zip)**　·　[版本说明与校验值](https://github.com/Yuniuy/MacDock/releases/tag/v49.4.1)　·　[中文使用说明](docs/quick-start.zh-CN.txt)　·　[问题反馈 (Issues)](https://github.com/Yuniuy/MacDock/issues)
 
 下载上面的 ZIP，右键选择「全部解压」，保留 `fonts` 文件夹，双击 **`macdock.exe`**。GitHub 绿色 Code 按钮下载的是源代码。想单独调某个应用的大小或换图，双击包里的 **`IconTool.exe`**。
 
@@ -19,6 +19,10 @@
 > 首次启动默认隐藏 Windows 任务栏。想恢复时，点左上角菜单里的「退出程序坞」。AI 用量统计默认关闭。程序会在本机缓存部分窗口画面，详见下方的[数据说明](#本机数据与联网)。
 
 <p align="center"><img src="docs/cover.png" alt="MacDock · Windows 桌面，从未如此优雅" width="600"></p>
+
+## V49.4.1 热修复
+
+「关机…」和「重新启动…」确认后直接请求 Windows 执行。若请求失败，程序坞会显示系统错误。[修复说明](docs/release-v49.4.1.md)
 
 ## V49.4 更新
 
@@ -37,7 +41,7 @@
 - 完善中文界面和常用软件适配，支持从程序坞唤回已收进托盘的微信。
 - 调整多显示器下的程序坞布局，优化图标缓存与动画渲染。
 
-**V49.4** 是本分支的发布编号，Rust 包版本沿用上游的 0.8.4。本版面向 Windows 11 x64，使用 Rust、Win32 和 Direct3D 11。
+**V49.4.1** 是本分支的发布编号，Rust 包版本沿用上游的 0.8.4。本版面向 Windows 11 x64，使用 Rust、Win32 和 Direct3D 11。
 
 欢迎试用、反馈问题和参与改进。如果你转载本项目或制作介绍视频，希望你能附上[本分支的 GitHub 地址](https://github.com/Yuniuy/MacDock)，方便读者找到对应版本。
 

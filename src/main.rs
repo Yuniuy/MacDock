@@ -515,6 +515,7 @@ impl App {
                 }
                 let c = self.dock.config().clone();
                 match k {
+                    Key::StageSidebar => stage::set_sidebar(c.stage_sidebar),
                     Key::Stage => {
                         if c.stage_manager!=stage::enabled(){stage::toggle();}
                         if c.stage_manager!=stage::enabled(){self.dock.update_config(|cfg|cfg.stage_manager=stage::enabled());}
@@ -732,6 +733,7 @@ impl App {
                 self.sync_config(source, true);
                 if let Some(a) = action { return self.act(a, source); }
             }
+            Ev::Stage(h,msg,wp) if stage::geometry(h,msg,wp)=>self.update_fullscreen(),
             Ev::Stage(h,msg,wp)=>stage::event(h,msg,wp),
             Ev::Foreground(h) => {
                 stage::foreground(HWND(h as *mut _));
@@ -1184,6 +1186,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     snow::sync(app.dock.config());
 
     hang::watch(hwnd);
+    stage::set_sidebar(app.dock.cfg.stage_sidebar);
     if app.dock.cfg.stage_manager || std::env::args_os().any(|a|a=="--stage") {
         stage::startup();
         app.dock.cfg.stage_manager=stage::enabled();

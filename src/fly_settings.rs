@@ -19,6 +19,7 @@ use crate::{push, Ev};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Key {
     Stage,
+    StageSidebar,
     IconSize,
     Magnify,
     AutoHide,
@@ -217,6 +218,7 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
             c.precipitation = mode.into();
             return changed;
         }
+        Key::StageSidebar => Some(&mut c.stage_sidebar),
         Key::Stage => Some(&mut c.stage_manager),
         Key::AutoHide => Some(&mut c.auto_hide),
         Key::Recents => Some(&mut c.show_recents),
@@ -271,6 +273,7 @@ pub fn reset_animations(c: &mut Config) {
 pub fn defaults_differing(c: &Config) -> Vec<(Key, f64)> {
     let d = Config::default();
     let mut all=d.clone();
+    all.stage_manager=true;
     all.menu_bar=true;
     all.ai_usage=true;
     all.app_switcher=true;
@@ -328,28 +331,22 @@ const ID_LANGUAGE: u32 = 113;
 const ID_FONT: u32 = 114;
 const ID_DOCK_POS: u32 = 115;
 
-const W: f32 = 700.0;
-const COL_GAP: f32 = 22.0;
+const W: f32 = 768.0;
+const COL_GAP: f32 = 30.0;
 const SWITCH_H: f32 = 36.0;
 const SLIDER_H: f32 = 56.0;
 const CHOICE_H: f32 = 44.0;
-const GROUP_R: f32 = 10.0;
-const INSET: f32 = 12.0;
+const GROUP_R: f32 = 16.0;
+const INSET: f32 = 16.0;
 /// the title row, which drags the window
 const TITLE_H: f32 = 22.0;
 
-/// The sidebar's pages: title, icon (Segoe Fluent glyph) and its tile colour.
-const PANES: [(&str, char, (u8, u8, u8)); 4] = [
-    ("Dock", '\u{E75B}', (10, 132, 255)),
-    ("Menu Bar", '\u{E700}', (90, 96, 110)),
-    ("Desktop", '\u{E7F4}', (48, 176, 199)),
-    ("General", '\u{E713}', (142, 142, 147)),
-];
+/// Navigation order and localized titles.
+const PANES: [&str;4]=["Dock","Menu Bar","Desktop","General"];
 const ID_PANE: u32 = 120; // 120 + page
-const SIDE_W: f32 = 168.0;
-/// every page gets the same height, so the window doesn't jump when switching: the tallest, the Dock page with
-/// "Windows on hover" showing, fits
-const PANE_H: f32 = 648.0;
+const SIDE_W: f32 = 170.0;
+/// Reserve enough space for all twelve Dock switches at the same window height.
+const PANE_H: f32 = 606.0;
 
 fn claude_login_present()->bool{
     std::env::var_os("USERPROFILE").is_some_and(|h|
@@ -392,14 +389,20 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
                 if c.ai_usage {
                     ai.push(S(ClaudeOAuth,"Read limits from Claude Code login"));
                 }
+                ai.push(Row::Note("Usage comes from local logs. Only Claude quota lookup sends a request to Anthropic."));
                 v.push(("Usage tracking",ai));
             }
             v.push(("Windows taskbar",vec![S(HideTaskbar,"Hide the Windows taskbar")]));
         }
         2 => {
-            v.push(("Window groups",vec![S(Stage,"Stage Manager")]));
-            v.push(("",vec![S(Widgets,"Desktop widgets")]));
-            v.push(("",vec![Row::Choice(Snow,"Precipitation",&EFFECT_NAMES)]));
+            let mut group=vec![S(Stage,"Stage Manager")];
+            if c.stage_manager {
+                group.push(S(StageSidebar,"Show recent apps on the left"));
+                group.push(Row::Note(if c.stage_sidebar{"The sidebar steps aside for overlapping windows. Scroll to browse groups."}else{"Move to the middle of the left edge to reveal window groups."}));
+            }
+            v.push(("Window groups",group));
+            v.push(("Widgets",vec![S(Widgets,"Desktop widgets")]));
+            v.push(("Weather effects",vec![Row::Choice(Snow,"Mode",&EFFECT_NAMES)]));
         }
         _ => {
             v.push(("",vec![Row::Dropdown(Language)]));
@@ -518,7 +521,7 @@ impl Settings {
 
     fn group(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32, title: &str, rows: &[Row]) -> f32 {
         let top = if title.is_empty() { y } else {
-            ui.text(x + 4.0, y, t(title), 12.0, 600, white(0x99), 0.0);
+            ui.text(x + 6.0, y, t(title), 12.5, 600, (207,220,242,211), w-12.);
             y + 22.0
         };
         let h: f32 = rows
@@ -530,19 +533,35 @@ impl Settings {
                 Row::Note(s) => note_h(ui, t(s), w),
             })
             .sum();
-        ui.fill(x, top, w, h, GROUP_R, white(0x0F));
+        if let Some(path)=crate::gfx::rrect(x,top,w,h,GROUP_R) {
+            ui.gradient(&path,(x,top),(x+w*0.08,top+h),&[(0.,(210,222,255,25)),(1.,(192,207,238,15))]);
+        }
+        ui.outline(x,top,w,h,GROUP_R,0.8,white(23));
         let mut ry = top;
         let n = rows.len();
         for (i, r) in rows.iter().enumerate() {
             match *r {
                 Row::Switch(k, label) => {
-                    let label = t(label);
-                    ui.text_mid(x + INSET, ry + SWITCH_H / 2.0, label, 13.0, 400, white(0xEB), w - 90.0);
-                    if needs_restart(k) {
-                        let lw = ui.text_w(label, 13.0, 400);
-                        ui.text_mid(x + INSET + lw + 6.0, ry + SWITCH_H / 2.0 + 1.0, t("restart"), 10.5, 400, white(0x66), 0.0);
+                    let on=self.value(k)>=0.5;
+                    let id=id_of(k);
+                    let cy=ry+SWITCH_H/2.;
+                    let hover=ui.hit(id,x+3.,ry,w-6.,SWITCH_H);
+                    if hover {ui.fill(x+4.,ry+2.,w-8.,SWITCH_H-4.,12.,white(if ui.pressed==Some(id){26}else{13}));}
+                    let label=t(label);
+                    let note=t("restart");
+                    let nw=if needs_restart(k){ui.text_w(note,10.5,500)+14.}else{0.};
+                    let right=x+w-INSET-34.;
+                    ui.text_mid(x+INSET,cy,label,13.5,400,white(242),right-x-INSET-20.-nw);
+                    if nw>0. {
+                        let nx=right-nw-12.;
+                        ui.fill(nx,cy-8.,nw,16.,8.,white(16));
+                        ui.text_mid(nx+7.,cy,note,10.5,500,(203,215,236,205),nw-10.);
                     }
-                    ui.switch(id_of(k), x + w - INSET - 36.0, ry + (SWITCH_H - 20.0) / 2.0, self.value(k) >= 0.5);
+                    ui.fill(right,cy-10.,34.,20.,10.,if on{(32,136,255,255)}else{white(59)});
+                    ui.outline(right,cy-10.,34.,20.,10.,0.7,white(39));
+                    let cx=right+if on{24.}else{10.};
+                    ui.circle(cx,cy+0.7,8.6,(0,0,0,48));
+                    ui.circle(cx,cy,if ui.pressed==Some(id){7.}else{8.},white(255));
                     ry += SWITCH_H;
                 }
                 Row::Slider(k, label, lo, hi) => {
@@ -596,16 +615,16 @@ impl Settings {
                     let seg_w: Vec<f32> = text_w.iter().map(|tw| tw + pad).collect();
                     let total: f32 = seg_w.iter().sum();
                     let (sx, sy, sh) = (x + w - INSET - total, ry + (CHOICE_H - 26.0) / 2.0, 26.0);
-                    ui.fill(sx, sy, total, sh, 7.0, white(0x1A));
+                    ui.fill(sx, sy, total, sh, 13.0, (8,14,29,110));
                     let mut cx = sx;
                     for (j, o) in opts.iter().enumerate() {
                         let sw = seg_w[j];
                         let row = CHOICES.iter().position(|&key| key == k).unwrap() as u32;
                         let hov = ui.hit(ID_CHOICE + 10 * row + j as u32, cx, sy, sw, sh);
                         if j == cur {
-                            ui.fill(cx + 2.0, sy + 2.0, sw - 4.0, sh - 4.0, 5.5, white(0x5C));
+                            ui.fill(cx + 2.0, sy + 2.0, sw - 4.0, sh - 4.0, 11., (40,133,245,245));
                         } else if hov {
-                            ui.fill(cx + 2.0, sy + 2.0, sw - 4.0, sh - 4.0, 5.5, white(0x24));
+                            ui.fill(cx + 2.0, sy + 2.0, sw - 4.0, sh - 4.0, 11., white(0x24));
                         }
                         ui.text_mid(cx + pad / 2.0, sy + sh / 2.0, t(o), 12.0, 500, white(if j == cur { 0xFF } else { 0xB3 }), 0.0);
                         cx += sw;
@@ -646,12 +665,12 @@ impl Settings {
                 Row::Note(s) => {
                     let s = t(s);
                     let nh = note_h(ui, s, w);
-                    ui.text_wrap(x + INSET, ry + 8.0, s, 11.5, 400, white(0x80), w - 2.0 * INSET);
+                    ui.text_wrap(x + INSET, ry + 8.0, s, 11.5, 400, (203,215,237,190), w - 2.0 * INSET);
                     ry += nh;
                 }
             }
             if i + 1 < n && !matches!(rows[i + 1], Row::Note(_)) {
-                ui.fill(x + INSET, ry - 0.5, w - 2.0 * INSET, 1.0, 0.0, white(0x14));
+                ui.fill(x + INSET, ry - 0.35, w - 2.0 * INSET, 0.7, 0.0, white(22));
             }
         }
         ry
@@ -684,6 +703,7 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::DockTintStrength => c.dock_tint_strength,
         Key::DockGap => c.dock_gap,
         Key::Snow => EFFECTS.iter().position(|x| *x == c.precipitation).unwrap_or(0) as f64,
+        Key::StageSidebar => b(c.stage_sidebar),
         Key::Stage => b(c.stage_manager),
         Key::AutoHide => b(c.auto_hide),
         Key::Recents => b(c.show_recents),
@@ -720,7 +740,8 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 49] = [
+const ALL: [Key; 50] = [
+    Key::StageSidebar,
     Key::Stage,
     Key::IconSize, Key::Magnify, Key::AutoHide, Key::Recents, Key::WindowFan, Key::Downloads, Key::Batteries, Key::Tiles, Key::Badges,
     Key::HideTaskbar, Key::MenuBar, Key::Widgets, Key::Switcher, Key::ThisScreen, Key::PerWindow, Key::AltBacktick, Key::WinSpotlight, Key::SpotlightHotkey, Key::BatteryPct, Key::AiUsage, Key::ClaudeOAuth,
@@ -801,7 +822,89 @@ pub(crate) fn traffic_lights(ui: &mut Ui, cy: f32) {
     }
 }
 
+// A small vector desktop, rendered only when the settings window redraws.
+// The elements follow the current configuration without a screenshot cache.
+fn miniature(ui:&mut Ui,x:f32,y:f32,c:&Config,pane:usize){
+    let (w,h)=(139.,78.);
+    ui.fill(x-4.,y-2.,w+8.,h+8.,13.,(4,8,22,85));
+    ui.fill(x-3.,y-3.,w+6.,h+6.,12.,white(62));
+    if let Some(path)=crate::gfx::rrect(x,y,w,h,10.){
+        ui.gradient(&path,(x,y),(x+w,y+h),&[(0.,(41,77,172,255)),(0.48,(110,203,255,255)),(1.,(243,179,229,255))]);
+    }
+    for (i,colors) in [
+        [(0.,(62,136,249,255)),(0.62,(74,82,219,255)),(1.,(157,101,250,255))],
+        [(0.,(22,52,137,255)),(0.6,(65,103,232,255)),(1.,(212,123,219,255))],
+        [(0.,(15,31,99,255)),(0.65,(29,70,171,255)),(1.,(129,72,192,255))],
+    ].iter().enumerate(){
+        let d=i as f32;
+        let mut b=tiny_skia::PathBuilder::new();
+        b.move_to(x,y+21.+d*15.);
+        b.cubic_to(x+43.,y+64.+d*4.,x+74.,y+8.+d*32.,x+w,y+18.+d*17.);
+        b.line_to(x+w,y+h-10.);
+        b.quad_to(x+w,y+h,x+w-10.,y+h);
+        b.line_to(x+10.,y+h);
+        b.quad_to(x,y+h,x,y+h-10.);
+        b.close();
+        if let Some(path)=b.finish(){ui.gradient(&path,(x,y),(x+w,y+h),colors);}
+    }
+    if c.menu_bar{
+        ui.fill(x+4.,y+4.,131.,8.,4.,white(if pane==1{215}else{118}));
+        for (dx,len) in [(8.,4.),(16.,16.),(36.,9.),(49.,10.),(115.,3.),(121.,9.)]{
+            ui.fill(x+dx,y+7.,len,2.,1.,(16,35,83,175));
+        }
+        if c.tray_icons{ui.circle(x+104.,y+8.,1.4,(24,45,95,205));}
+        if c.ai_usage{ui.circle(x+110.,y+8.,1.4,(37,74,198,220));}
+    }
+    if c.desktop_widgets{
+        for i in 0..2{
+            let dx=x+94.+i as f32*20.;
+            ui.fill(dx,y+17.,18.,18.,5.,(26,38,99,117));
+            ui.outline(dx,y+17.,18.,18.,5.,0.65,white(112));
+            if i==0{
+                ui.circle(dx+9.,y+26.,6.,white(230));
+                ui.line(dx+9.,y+22.,dx+9.,y+26.,1.,(24,38,70,240));
+                ui.line(dx+9.,y+26.,dx+12.,y+28.,1.,(24,38,70,240));
+            }else{
+                ui.circle(dx+9.,y+26.,4.,(255,210,91,255));
+                ui.fill(dx+3.,y+26.,10.,4.,2.,white(224));
+            }
+        }
+    }
+    if c.stage_manager && c.stage_sidebar{
+        for i in 0..2{
+            ui.fill(x+5.,y+23.+i as f32*15.,17.,12.,2.5,(14,26,58,201));
+            ui.outline(x+5.,y+23.+i as f32*15.,17.,12.,2.5,0.5,white(154));
+        }
+    }
+    if c.auto_hide {ui.fill(x+53.,y+73.,33.,2.,1.,white(182));}
+    else{
+        ui.fill(x+23.,y+58.,93.,16.,7.,white(103));
+        ui.outline(x+23.,y+58.,93.,16.,7.,0.8,white(162));
+        for (i,(r,g,b)) in [(38,150,255),(255,252,250),(102,87,229),(255,114,104),(76,209,136),(254,182,63),(73,124,240)].into_iter().enumerate(){
+            let a=x+28.+12.2*i as f32;
+            ui.fill(a,y+61.,10.,10.,3.,(r,g,b,255));
+            ui.outline(a,y+61.,10.,10.,3.,0.6,white(125));
+            if i%2==0 {ui.circle(a+5.,y+66.,2.3,white(220));}
+            else{ui.fill(a+2.,y+64.,6.,2.,1.,(23,50,126,154));}
+        }
+    }
+    ui.outline(x,y,w,h,10.,0.8,white(88));
+}
+
+fn action(ui:&mut Ui,id:u32,x:f32,y:f32,w:f32,icon:char,title:&str,danger:bool){
+    let hot=ui.hit(id,x,y,w,40.);
+    ui.fill(x,y,w,40.,14.,white(if hot{36}else{19}));
+    ui.outline(x,y,w,40.,14.,0.8,white(25));
+    let tint=if danger{(255,146,139,255)}else{(146,197,255,255)};
+    ui.glyph(x+21.,y+20.,icon,15.,tint);
+    ui.text_mid(x+39.,y+20.,t(title),13.,500,if danger{tint}else{white(241)},w-65.);
+    ui.glyph(x+w-17.,y+20.,'\u{E76C}',10.,white(137));
+}
+
 impl Content for Settings {
+    fn fixed_height(&self)->Option<f32>{Some(TITLE_H+14.+PANE_H)}
+    // This window has no backdrop blur. Keep desktop text out of the reading surface.
+    fn panel_fill(&self)->(u8,u8,u8,u8){(26,28,34,255)}
     fn sync_settings(&mut self,c:&Config){
         self.cfg=c.clone();
     }
@@ -814,7 +917,7 @@ impl Content for Settings {
     }
 
     fn drag_area(&self, _x: f32, y: f32) -> bool {
-        y < TITLE_H + 4.0
+        y < TITLE_H + 11.0
     }
 
     fn redraw_on_move(&self) -> bool {
@@ -823,28 +926,51 @@ impl Content for Settings {
 
     fn draw(&mut self, ui: &mut Ui) -> f32 {
         let cw = ui.w;
-        traffic_lights(ui, TITLE_H / 2.0);
-        let ver = "MacDock";
-        let vw = ui.text_w(ver, 11.5, 400);
-        ui.text_mid(cw - vw, TITLE_H / 2.0, ver, 11.5, 400, white(0x66), 0.0);
-        let top = TITLE_H + 14.0;
-
-        // sidebar: one page at a time, like System Settings
-        let mut sy = top;
-        for (i, &(name, icon, (r, g, b))) in PANES.iter().enumerate() {
-            let hov = ui.hit(ID_PANE + i as u32, 0.0, sy, SIDE_W, 30.0);
-            if i == self.pane {
-                ui.fill(0.0, sy, SIDE_W, 30.0, 7.0, (ACCENT.0, ACCENT.1, ACCENT.2, 255));
-            } else if hov {
-                ui.fill(0.0, sy, SIDE_W, 30.0, 7.0, white(0x14));
-            }
-            ui.fill(8.0, sy + 5.0, 20.0, 20.0, 5.5, (r, g, b, 255));
-            ui.glyph(18.0, sy + 15.0, icon, 11.0, white(0xFF));
-            ui.text_mid(38.0, sy + 15.0, t(name), 13.0, if i == self.pane { 600 } else { 400 }, white(if i == self.pane { 0xFF } else { 0xE0 }), SIDE_W - 44.0);
-            sy += 32.0;
+        let top=TITLE_H+14.;
+        let bottom=top+PANE_H;
+        let due=self.restart_due();
+        // A single tinted material for the navigation column.
+        if let Some(path)=crate::gfx::rrect(-11.,-5.,SIDE_W+22.,bottom+10.,17.){
+            ui.gradient(&path,(-11.,0.),(SIDE_W,bottom),&[
+                (0.,(66,97,153,124)),(0.47,(74,86,127,89)),(1.,(74,63,111,62))]);
         }
-        let due = self.restart_due();
-        let bottom = top + PANE_H;
+        ui.outline(-11.,-5.,SIDE_W+22.,bottom+10.,17.,0.85,white(26));
+        traffic_lights(ui,TITLE_H/2.+4.);
+        miniature(ui,(SIDE_W-139.)/2.,53.,&self.cfg,self.pane);
+        let brand="MacDock";
+        ui.text_mid((SIDE_W-ui.text_w(brand,18.,650))*0.5,160.,brand,18.,650,white(252),SIDE_W);
+        let mut sy=193.;
+        for (i,&name) in PANES.iter().enumerate(){
+            let current=i==self.pane;
+            let hot=ui.hit(ID_PANE+i as u32,0.,sy,SIDE_W,38.);
+            if current{
+                if let Some(path)=crate::gfx::rrect(0.,sy,SIDE_W,38.,12.){
+                    ui.gradient(&path,(0.,sy),(SIDE_W,sy+38.),&[(0.,(36,142,255,244)),(1.,(40,103,234,240))]);
+                }
+                ui.outline(0.,sy,SIDE_W,38.,12.,0.8,white(59));
+            }else if hot{ui.fill(0.,sy,SIDE_W,38.,12.,white(22));}
+            let col=if current{white(255)}else{(185,206,244,255)};
+            let cy=sy+19.;
+            match i{
+                0=>{
+                    ui.outline(11.,cy-6.,20.,12.,4.,1.4,col);
+                    for j in 0..3{ui.fill(14.+j as f32*5.2,cy-2.,3.6,4.,1.,col);}
+                }
+                1=>{
+                    ui.outline(11.,cy-7.,20.,14.,3.,1.4,col);
+                    ui.line(12.,cy-2.,30.,cy-2.,1.2,col);
+                    ui.circle(26.,cy-4.5,0.8,col);
+                }
+                2=>{
+                    ui.outline(11.,cy-8.,20.,14.,3.,1.4,col);
+                    ui.line(21.,cy+6.,21.,cy+9.,1.4,col);
+                    ui.line(16.,cy+9.,26.,cy+9.,1.4,col);
+                }
+                _=>ui.glyph(21.,cy,'\u{E713}',18.,col),
+            }
+            ui.text_mid(42.,cy,t(name),14.,if current{600}else{450},white(if current{255}else{225}),SIDE_W-48.);
+            sy+=44.;
+        }
         if due {
             let msg = t("Restart Dock to apply the menu bar, widgets and Alt+Tab changes.");
             let mh = ui.wrapped_lines(msg, 11.5, 400, SIDE_W - 8.0).len() as f32 * ui.line_h(11.5, 400);
@@ -853,39 +979,47 @@ impl Content for Settings {
         }
 
         // the page
-        let x = SIDE_W + COL_GAP;
-        let pw = cw - x;
-        ui.text(x + 4.0, top - 4.0, t(PANES[self.pane].0), 20.0, 700, white(0xF2), 0.0);
-        let mut y = top + 34.0;
+        let x=SIDE_W+COL_GAP;
+        let pw=cw-x;
+        let captions=["Dock behavior, apps and motion","Status items and system controls","Window groups, widgets and weather","Language, search and shortcuts"];
+        ui.text_mid(x+5.,19.,t(PANES[self.pane]),23.,700,white(250),pw);
+        ui.text_mid(x+6.,47.,t(captions[self.pane]),12.5,400,(203,215,237,195),pw);
+        let mut y=76.;
         for (title, mut rows) in pane_groups(self.pane, &self.cfg) {
-            if matches!(rows.last(),Some(Row::Switch(Key::ClaudeOAuth,_))) && self.cfg.claude_usage_oauth && !self.claude_login{
+            if rows.iter().any(|row|matches!(row,Row::Switch(Key::ClaudeOAuth,_))) && self.cfg.claude_usage_oauth && !self.claude_login{
                 rows.push(Row::Note("no Claude Code login"));
             }
-            y = self.group(ui, x, y, pw, title, &rows) + 16.0;
+            y = self.group(ui, x, y, pw, title, &rows) + 18.0;
             if matches!(rows.first(),Some(Row::Switch(Key::Widgets,_))) && self.cfg.desktop_widgets && self.started[1] {
-                button(ui, ID_WIDGETS, x, y, pw, t("Edit Widgets…"), false);
-                y+=44.;
+                action(ui,ID_WIDGETS,x,y-10.,pw,'\u{E70F}',"Edit Widgets…",false);
+                y+=48.;
             }
         }
-        let bw = (pw - 10.0) / 2.0;
-        match self.pane {
-            2 => {
-                button(ui, ID_OVERVIEW, x, y, bw, t("Mission Control"), false);
-                button(ui, ID_NOTICES, x+bw+10., y, bw, t("Notification Center"), false);
-                y += 40.0;
+        let bw=(pw-12.)/2.;
+        match self.pane{
+            2=>{
+                ui.text(x+6.,y,t("Quick actions"),12.5,600,(207,220,242,211),pw);
+                y+=22.;
+                action(ui,ID_OVERVIEW,x,y,bw,'\u{E7C4}',"Mission Control",false);
+                action(ui,ID_NOTICES,x+bw+12.,y,bw,'\u{EA8F}',"Notification Center",false);
+                y+=48.;
             }
-            3 => {
-                if !due {button(ui, ID_RESTART, x, y, bw, t("Restart Dock"), false); y += 40.0;}
-                if self.confirm_reset {
-                    button_red(ui, ID_RESET_ALL, x, y, bw, t("Click again to reset"));
-                } else {
-                    button(ui, ID_RESET_ALL, x, y, bw, t("Reset to Defaults"), false);
+            3=>{
+                ui.text(x+6.,y,t("MacDock"),12.5,600,(207,220,242,211),pw);
+                y+=22.;
+                if !due{action(ui,ID_RESTART,x,y,bw,'\u{E72C}',"Restart Dock",false);}
+                let bx=if due{x}else{x+bw+12.};
+                if self.confirm_reset{
+                    button_red(ui,ID_RESET_ALL,bx,y+5.,bw,t("Click again to reset"));
+                }else{
+                    action(ui,ID_RESET_ALL,bx,y,bw,'\u{E777}',"Reset to Defaults",true);
                 }
-                y += 40.0;
+                y+=48.;
             }
-            _ => {}
+            _=>{}
         }
-        y.max(bottom)
+        debug_assert!(y<=bottom,"Settings page {} exceeds its layout: {y}",self.pane);
+        bottom
     }
 
     fn press(&mut self, id: u32, fx: f32) {
@@ -1093,9 +1227,9 @@ mod tests {
     #[test]
     fn four_pages_route_every_switch(){
         let mut c=Config::default();
-        c.menu_bar=true; c.ai_usage=true; c.app_switcher=true;
+        c.stage_manager=true; c.menu_bar=true; c.ai_usage=true; c.app_switcher=true;
         let mut seen=Vec::new();
-        for (page,count) in [12,7,2,6].into_iter().enumerate(){
+        for (page,count) in [12,7,3,6].into_iter().enumerate(){
             let before=seen.len();
             for (_,rows) in pane_groups(page,&c){
                 for row in rows{
@@ -1113,13 +1247,13 @@ mod tests {
             }
             assert_eq!(seen.len()-before,count);
         }
-        assert_eq!(seen.len(),27);
-        for key in [Key::MenuBar,Key::AiUsage,Key::Switcher]{
+        assert_eq!(seen.len(),28);
+        for key in [Key::Stage,Key::MenuBar,Key::AiUsage,Key::Switcher]{
             apply(&mut c,key,0.);
         }
         for page in 0..4{
             for (_,rows) in pane_groups(page,&c){
-                assert!(!rows.iter().any(|r|matches!(r,Row::Switch(Key::BatteryPct|Key::AiUsage|Key::ClaudeOAuth|Key::TrayIcons|Key::MenuBarFullscreen|Key::AltBacktick|Key::PerWindow|Key::ThisScreen,_))));
+                assert!(!rows.iter().any(|r|matches!(r,Row::Switch(Key::StageSidebar|Key::BatteryPct|Key::AiUsage|Key::ClaudeOAuth|Key::TrayIcons|Key::MenuBarFullscreen|Key::AltBacktick|Key::PerWindow|Key::ThisScreen,_))));
             }
         }
     }
@@ -1154,12 +1288,18 @@ mod tests {
     #[ignore]
     fn rendered_controls_dispatch() {
         let mut c=Config::default();
-        c.menu_bar=true; c.ai_usage=true; c.app_switcher=true; c.desktop_widgets=true;
+        c.stage_manager=true; c.menu_bar=true; c.ai_usage=true; c.app_switcher=true; c.desktop_widgets=true;
         let mut s=Settings::new(&c);
         for page in 0..4{
             s.click(ID_PANE+page,0.);
             assert_eq!(s.pane,page as usize);
             let (_,spots)=crate::flyout::pointer_preview(&mut s,1.25,None,None);
+            for (i,a) in spots.iter().enumerate(){
+                for b in &spots[i+1..]{
+                    assert!(a.x+a.w<=b.x+0.01 || b.x+b.w<=a.x+0.01 || a.y+a.h<=b.y+0.01 || b.y+b.h<=a.y+0.01,
+                        "overlapping controls {} and {}",a.id,b.id);
+                }
+            }
             let hit=|id|assert_eq!(spots.iter().filter(|p|p.id==id && p.w>0. && p.h>0. && p.y+p.h<TITLE_H+14.+PANE_H).count(),1,"page {page} id {id}");
             for (_,rows) in pane_groups(s.pane,&c){
                 for row in rows{
@@ -1188,7 +1328,7 @@ mod tests {
         for (lang, file) in [("en", "settings"), ("id", "settings_id"), ("zh-CN", "settings_zh_cn")] {
             crate::i18n::set(lang);
             let mut s = Settings::new(&Config::default());
-            s.cfg.menu_bar=true; s.cfg.ai_usage=true; s.cfg.stage_manager=true;
+            s.cfg.menu_bar=true; s.cfg.ai_usage=true; s.cfg.stage_manager=true; s.cfg.stage_sidebar=true;
             s.cfg.language = lang.into();
             let (w, h, px) = crate::flyout::snapshot(&mut s, 1.25);
             let path = format!(r"{}\target\{file}.png", env!("CARGO_MANIFEST_DIR"));

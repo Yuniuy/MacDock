@@ -59,6 +59,7 @@ pub struct Config {
     /// Show a dock on secondary monitors, in addition to the primary monitor.
     pub secondary_docks: bool,
     pub stage_manager: bool,
+    pub stage_sidebar: bool,
     /// macOS-style widgets on the desktop (clock, date, battery, system).
     pub desktop_widgets: bool,
     // the widget layout is its own "Widgets" object (widget_cfg.rs), written by the widget window
@@ -352,6 +353,7 @@ impl Default for Config {
             battery_percent: false,
             secondary_docks: true,
             stage_manager: false,
+            stage_sidebar: false,
             genie_ms: 500.0,
             magnify_speed: 1.0,
             hide_delay_ms: 350.0,
@@ -437,6 +439,7 @@ impl Config {
         b("BatteryPercent", &mut c.battery_percent);
         b("SecondaryDocks", &mut c.secondary_docks);
         b("StageManager", &mut c.stage_manager);
+        b("StageSidebar", &mut c.stage_sidebar);
         b("DesktopWidgets", &mut c.desktop_widgets);
         b("AppSwitcher", &mut c.app_switcher);
         b("SwitcherThisScreen", &mut c.switcher_this_screen);
@@ -571,6 +574,7 @@ impl Config {
             "BatteryPercent": self.battery_percent,
             "SecondaryDocks": self.secondary_docks,
             "StageManager": self.stage_manager,
+            "StageSidebar": self.stage_sidebar,
             "DesktopWidgets": self.desktop_widgets,
             "AppSwitcher": self.app_switcher,
             "SwitcherThisScreen": self.switcher_this_screen,
@@ -755,11 +759,12 @@ mod tests {
         assert!(!Config::default().stage_manager);
         for on in [true,false]{
             let mut c=Config::default();
-            c.stage_manager=on;
+            c.stage_manager=on; c.stage_sidebar=on;
             let mut v=c.to_value();
             v["AppsInDock"]=Value::Bool(true);
             Config::clean_visuals(&mut v);
-            assert_eq!(Config::from_value(Some(v)).unwrap().stage_manager,on);
+            let saved=Config::from_value(Some(v)).unwrap();
+            assert_eq!((saved.stage_manager,saved.stage_sidebar),(on,on));
         }
     }
     #[test]

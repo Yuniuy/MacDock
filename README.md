@@ -20,6 +20,15 @@ If MacDock makes your Windows 11 desktop nicer, consider giving it a **⭐ Star*
 
 <p align="center"><img src="docs/cover.png" alt="MacDock — Native Liquid Glass Dock for Windows 11" width="600"></p>
 
+## Stage Manager preview · source builds only
+
+These changes are not included in the V49.5 ZIP.
+
+- Open **Settings → Desktop**, turn on **Stage Manager**, then enable **Show recent apps on the left**. The sidebar stays visible when there’s room, retreats to the edge when a window overlaps it, and hides in full screen.
+- Select a preview to switch groups. Other previews slide into place with their app icons. The selected window stays minimized until its preview reaches the saved position, avoiding a second copy behind the animation.
+- Scroll to expand the sidebar on landscape displays. Move away to fold it back, or scroll again mid-transition to resume browsing.
+- The redesigned Settings window groups related controls and shows a live Dock preview.
+
 ## What's new in V49.5
 
 Enable **Stage** in Control Center or Settings → Desktop for automatic window groups. Click empty wallpaper to hide or restore the active group. This release also fixes Windows-key search and launch bounce. [Full changes and testing](docs/release-v49.5.md)

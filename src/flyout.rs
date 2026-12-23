@@ -421,6 +421,17 @@ impl Ui<'_> {
         }
     }
 
+    pub fn gradient(&mut self, path:&tiny_skia::Path, from:(f32,f32), to:(f32,f32),
+                    colors:&[(f32,(u8,u8,u8,u8))]){
+        use tiny_skia::{GradientStop,LinearGradient,Point,SpreadMode};
+        let stops=colors.iter().map(|&(v,c)|GradientStop::new(v,rgba(c))).collect();
+        if let Some(shader)=LinearGradient::new(Point::from_xy(from.0,from.1),Point::from_xy(to.0,to.1),
+            stops,SpreadMode::Pad,Transform::identity()){
+            let tf=self.tf();
+            self.pm.fill_path(path,&Paint{shader,anti_alias:true,..Default::default()},FillRule::Winding,tf,None);
+        }
+    }
+
     pub fn outline(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, width: f32, c: (u8, u8, u8, u8)) {
         if let Some(p) = gfx::rrect(x + width / 2.0, y + width / 2.0, w - width, h - width, r) {
             let mut paint = Paint::default();
@@ -669,6 +680,9 @@ impl Ui<'_> {
 
 /// One extra's body.
 pub trait Content {
+    /// A fixed-height panel can skip the full scratch surface and measure pass.
+    fn fixed_height(&self)->Option<f32>{None}
+    fn panel_fill(&self)->(u8,u8,u8,u8){PANEL_FILL}
     fn sync_settings(&mut self,_:&crate::config::Config){}
     /// Window width in DIPs, the 13 px shadow margin on both sides included (as Flyout.cs).
     fn width(&self) -> f32;
@@ -1405,7 +1419,9 @@ impl Flyout {
             Extra::Calendar=>420.,Extra::ControlCenter=>490.,Extra::Ai=>624.,_=>max_h+2.*MARGIN,
         };
         let mut rows=self.surface.as_ref().filter(|_|control).map_or((hint*s).ceil() as u32,|sf|sf.h).min(ph_max);
-        let (scratch,ch,spots0)=loop {
+        let (foreground,ch,mut spots)=if let Some(h)=self.content.fixed_height(){
+            (None,h,Vec::new())
+        }else{loop {
             let Some(mut scratch)=Pixmap::new(pw,rows) else {return};
             let mut hits=Vec::new();
             let mut ui=Ui{pm:&mut scratch,s,ox,oy,mouse:self.mouse,pressed:self.press,spots:&mut hits,w:cw,fs:s,still:true};
@@ -1415,10 +1431,8 @@ impl Flyout {
                 rows=ph_max;
                 continue;
             }
-            break (scratch,ch,hits);
-        };
-        let mut spots=spots0;
-        let foreground=(!self.kind.centred()).then_some(scratch);
+            break ((!self.kind.centred()).then_some(scratch),ch,hits);
+        }};
         // no taller than the room left between its top and the bottom of the work area (above the dock): at
         // 1080p and 150% the screen is 720 DIPs, so Settings is cut there and scrolls (issue #7)
         let top_y = self.moved.map_or(self.top_px - (7.0 * s) as i32, |m| m.1);
@@ -1497,7 +1511,7 @@ impl Flyout {
                 clear.blend_mode = tiny_skia::BlendMode::Clear;
                 pm.fill_path(&path, &clear, FillRule::Winding, Transform::identity(), None);
                 let mut paint = Paint::default();
-                paint.set_color(rgba(PANEL_FILL));
+                paint.set_color(rgba(self.content.panel_fill()));
                 paint.anti_alias = true;
                 pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
             }
@@ -1677,7 +1691,7 @@ pub fn snapshot(content: &mut dyn Content, s: f32) -> (u32, u32, Vec<u8>) {
     pm.fill(Color::from_rgba8(0x40, 0x30, 0x28, 255));
     if let Some(path) = gfx::rrect(MARGIN * s, MARGIN * s, w * s, panel_h * s, 16.0 * s) {
         let mut paint = Paint::default();
-        paint.set_color(rgba(PANEL_FILL));
+        paint.set_color(rgba(content.panel_fill()));
         paint.anti_alias = true;
         pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
     }

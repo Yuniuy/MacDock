@@ -70,6 +70,49 @@ const EDGE:usize=4;
 const REVEAL:usize=5;
 const START:usize=6;
 const RETURN:usize=7;
+const SETTLE:usize=8;
+const GEOMETRY:usize=9;
+use windows::Win32::UI::Accessibility::{SetWinEventHook,UnhookWinEvent,HWINEVENTHOOK};
+thread_local!{
+    static LOCATION:std::cell::Cell<Option<HWINEVENTHOOK>>=const{std::cell::Cell::new(None)};
+    static PENDING:std::cell::Cell<Option<HWND>>=const{std::cell::Cell::new(None)};
+}
+// Out-of-context callbacks run on the UI thread. Coalesce drag bursts into
+// one outstanding update and ignore accessibility events for child objects.
+unsafe extern "system" fn location(_:HWINEVENTHOOK,_:u32,h:HWND,obj:i32,child:i32,_:u32,_:u32){
+    if obj!=0 || child!=0 || h.is_invalid() || PENDING.get().is_some() || h!=GetForegroundWindow(){return;}
+    RAILS.with(|v|{
+        let Ok(rails)=v.try_borrow() else{return;};
+        if let Some(r)=rails.first(){
+            PENDING.set(Some(r.host));
+            if SetTimer(r.host,GEOMETRY,45,None)==0{PENDING.set(None);}
+        }
+    });
+}
+fn track_geometry(on:bool){
+    if !on{
+        if let Some(host)=PENDING.take(){cancel(host,GEOMETRY);}
+        if let Some(hook)=LOCATION.take(){unsafe{let _=UnhookWinEvent(hook);}}
+    }else if LOCATION.get().is_none(){
+        let hook=unsafe{SetWinEventHook(0x800B,0x800B,None,Some(location),0,0,2)};
+        if !hook.is_invalid(){LOCATION.set(Some(hook));}
+    }
+}
+pub fn geometry(h:HWND,msg:u32,wp:usize)->bool{
+    if msg!=WM_TIMER || wp!=GEOMETRY || PENDING.get()!=Some(h){return false;}
+    PENDING.set(None);
+    cancel(h,GEOMETRY);
+    true
+}
+thread_local! {static SIDEBAR:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+pub fn set_sidebar(on:bool){
+    SIDEBAR.set(on);
+    track_geometry(on && enabled());
+    RAILS.with(|v|for rail in v.borrow_mut().iter_mut(){rail.sync_sidebar();});
+}
+fn overlaps(a:RECT,b:RECT)->bool{
+    a.left<b.right && b.left<a.right && a.top<b.bottom && b.top<a.bottom
+}
 const MARK:windows::core::PCWSTR=w!("MacDock.Stage.v1.parked");
 thread_local! {static RAILS:RefCell<Vec<Rail>>=const{RefCell::new(Vec::new())};}
 pub fn enabled()->bool {RAILS.with(|v|v.try_borrow().is_ok_and(|v|!v.is_empty()))}
@@ -206,7 +249,9 @@ impl Thumb {
     }
 }
 fn tween(a:RECT,b:RECT,t:f32)->RECT{
-    let k=if t>=1.{1.}else{1.-(1.+7.*t)*(-7.*t).exp()};
+    // Smooth acceleration, a longer braking phase and exact endpoints.
+    let t=t.clamp(0.,1.);
+    let k=t*t*(6.-8.*t+3.*t*t);
     let m=|x,y| (x as f32+(y-x) as f32*k).round() as i32;
     rect(m(a.left,b.left),m(a.top,b.top),m(width(a),width(b)),m(height(a),height(b)))
 }
@@ -361,7 +406,17 @@ impl Spring{
         }else{true}
     }
 }
-struct Flight{host:HWND,tracks:Vec<(Thumb,Id,RECT,RECT)>,start:Instant}
+fn fit(slot:RECT,bounds:RECT)->RECT{
+    let ratio=(width(slot) as f32/width(bounds).max(1) as f32)
+        .min(height(slot) as f32/height(bounds).max(1) as f32);
+    let h=(height(bounds) as f32*ratio).round() as i32;
+    rect(slot.left,slot.top+(height(slot)-h)/2,(width(bounds) as f32*ratio).round() as i32,h)
+}
+const TRAVEL:f32=0.310;
+struct Flight{
+    host:HWND,tracks:Vec<(Thumb,Id,RECT,RECT)>,start:Instant,
+    pending:Option<(Id,bool)>,landed:Option<Instant>,outgoing:Option<Id>,
+}
 impl Drop for Flight{fn drop(&mut self){self.tracks.clear();unsafe{let _=DestroyWindow(self.host);}}}
 impl Flight{
     fn sweep(s:RECT,group:&Group,back:bool)->Option<Self>{
@@ -386,10 +441,10 @@ impl Flight{
             let mut f=Self::host(s)?;
             let host=f.host;
             if let Some(e)=out {
-                if let Some(t)=Thumb::new(host,e){f.tracks.push((t,e.id,local(e.bounds,s),to));}
+                if let Some(t)=Thumb::new(host,e){f.outgoing=Some(e.id);f.tracks.push((t,e.id,local(e.bounds,s),fit(to,e.bounds)));}
             }
             let t=Thumb::new(host,incoming)?;
-            f.tracks.push((t,incoming.id,from,local(incoming.bounds,s)));
+            f.tracks.push((t,incoming.id,fit(from,incoming.bounds),local(incoming.bounds,s)));
             f.step();
             let _=ShowWindow(host,SW_SHOWNOACTIVATE);
             Some(f)
@@ -399,25 +454,84 @@ impl Flight{
         unsafe{
             let host=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP|WS_EX_LAYERED|WS_EX_TOPMOST|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,
                 w!("STATIC"),w!("Stage motion"),WS_POPUP,s.left,s.top,width(s),height(s),None,None,GetModuleHandleW(None).ok()?,None).ok()?;
-            let f=Self{host,tracks:Vec::new(),start:Instant::now()};
+            let f=Self{host,tracks:Vec::new(),start:Instant::now(),pending:None,landed:None,outgoing:None};
             SetLayeredWindowAttributes(host,COLORREF(0),255,LWA_ALPHA).ok()?;
             Some(f)
         }
     }
+    fn progress(&self)->f32{(self.start.elapsed().as_secs_f32()/TRAVEL).min(1.)}
     fn step(&self)->bool{
-        let t=(self.start.elapsed().as_secs_f32()/0.265).min(1.);
+        let t=self.progress();
+        let fade=self.landed.map_or(1.,|at|(1.-at.elapsed().as_secs_f32()/0.064).clamp(0.,1.));
         for (thumb,id,a,b) in &self.tracks{
-            if !id.valid(){return false;}
-            thumb.show(tween(*a,*b,t),(255.*((1.-t)*6.).min(1.)) as u8);
+            if !id.valid(){continue;}
+            let leaving=self.outgoing==Some(*id);
+            let opacity=if leaving{((1.-t)*3.5).min(1.)}else{fade};
+            thumb.show(tween(*a,*b,t),(255.*opacity).round() as u8);
         }
-        t<1.
+        t<1. || (self.landed.is_some() && fade>0.)
+    }
+    fn resume(&mut self,prev:&Self){
+        let t=prev.progress();
+        for (_,id,start,_) in &mut self.tracks{
+            if let Some((_,_,a,b))=prev.tracks.iter().find(|v|v.1==*id){
+                *start=tween(*a,*b,t);
+            }
+        }
+        self.step();
     }
 }
 
+// Row coordinates are relative to the screen centre, so a count change
+// doesn't move the surviving cards when the host is recentered.
+#[derive(Clone,Copy,Default)]
+struct RowMotion{
+    ids:[Option<Id>;LIMIT],
+    from:[f32;LIMIT],offset:[f32;LIMIT],
+    opacity:[f32;LIMIT],initial:[f32;LIMIT],
+    start:Option<Instant>,
+}
+impl RowMotion{
+    fn update(&mut self,ids:[Option<Id>;LIMIT],now:Instant,animate:bool,lift:&mut [Spring;LIMIT]){
+        let n=ids.iter().flatten().count();
+        if !animate || n==0 || self.ids[0].is_none(){
+            *self=Self{ids,opacity:[1.;LIMIT],..Default::default()};
+            return;
+        }
+        if ids!=self.ids{
+            let prev=*self;
+            let shift=(n as f32-prev.ids.iter().flatten().count() as f32)*0.5;
+            let old=std::mem::take(lift);
+            *self=Self{ids,start:Some(now),..Default::default()};
+            for i in 0..n{
+                if let Some(j)=prev.ids.iter().position(|v|*v==ids[i]){
+                    self.from[i]=j as f32-i as f32+shift+prev.offset[j];
+                    self.initial[i]=prev.opacity[j];
+                    lift[i]=Spring{v:old[j].v,speed:old[j].speed};
+                }else{
+                    self.from[i]=if i==0{-0.18}else{0.18};
+                }
+            }
+        }
+        let Some(start)=self.start else{return;};
+        let elapsed=now.saturating_duration_since(start).as_secs_f32();
+        let mut moving=false;
+        for i in 0..n{
+            // The row nearest the gap moves first, followed by its neighbours.
+            let delay=if self.from[i]<0.{(n-1-i) as f32}else{i as f32}*0.014;
+            let t=((elapsed-delay)/0.285).clamp(0.,1.);
+            let k=t*t*(3.-2.*t);
+            self.offset[i]=self.from[i]*(1.-k);
+            self.opacity[i]=self.initial[i]+(1.-self.initial[i])*k;
+            moving|=t<1.;
+        }
+        if !moving{self.start=None;}
+    }
+}
 struct Rail{
     shell:shell::Shell,first:usize,full_owner:Option<Id>,expanded:bool,spread:Spring,flat:bool,scene:Option<Scene>,scroll:Scroll,
     host:HWND, overlay:Option<HWND>, badge_buf:Option<gfx::Surface>, screen:RECT, scale:f32, area:RECT, groups:Vec<Group>, thumbs:Vec<Fan>,
-    scratch:Option<gfx::Surface>,
+    rows:RowMotion,scratch:Option<gfx::Surface>,
     reveal:Spring, lift:[Spring;LIMIT], tick:Instant, closing:bool,
     icons:Vec<(Id,Option<tiny_skia::Pixmap>)>,sources:Vec<Id>,page:usize,visible:usize,hot:Option<usize>,drag:Option<(Id,POINT)>,
     peek:Option<Id>,open:bool,blocked:bool,engaged:bool,flight:Option<Flight>,follow:Option<Id>,
@@ -455,7 +569,7 @@ impl Rail {
             let host=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_LAYERED,class,
                 w!("台前调度"),WS_POPUP,0,0,1,1,None,None,instance,None).ok()?;
             let mut r=Self{shell:shell::Shell::default(),first:0,full_owner:None,expanded:false,spread:Spring::default(),flat:false,scene:None,scroll:Scroll::default(),host,overlay:None,badge_buf:None,screen:d.rect,area:d.rect,scale:(d.scale as f32).clamp(0.8,2.5),groups:vec![],
-                thumbs:vec![],scratch:None,reveal:Spring::default(),lift:Default::default(),tick:Instant::now(),closing:false,icons:vec![],sources:vec![],page:0,visible:0,hot:None,drag:None,peek:None,open:false,blocked:false,engaged:false,flight:None,follow:None};
+                thumbs:vec![],rows:RowMotion::default(),scratch:None,reveal:Spring::default(),lift:Default::default(),tick:Instant::now(),closing:false,icons:vec![],sources:vec![],page:0,visible:0,hot:None,drag:None,peek:None,open:false,blocked:false,engaged:false,flight:None,follow:None};
             r.collapse();
             Some(r)
         }
@@ -465,7 +579,7 @@ impl Rail {
         if let Some(o)=self.overlay.take(){unsafe{let _=DestroyWindow(o);}}
         self.thumbs.clear();self.scene=None;self.scroll=Scroll::default();self.badge_buf=None;self.spread=Spring::default();self.expanded=false;self.open=false;self.hot=None;self.drag=None;self.icons.clear();self.sources.clear();self.page=0;
         self.scratch=None;
-        self.reveal=Spring::default();self.lift=Default::default();self.closing=false;
+        self.rows=RowMotion::default();self.reveal=Spring::default();self.lift=Default::default();self.closing=false;
         for t in [CLOSE,EDGE,REVEAL]{cancel(self.host,t);}
         self.area=rect(self.screen.left,self.screen.top+height(self.screen)/4,self.px(4.).max(3),height(self.screen)/2);
         if self.blocked {unsafe{let _=ShowWindow(self.host,SW_HIDE);}return;}
@@ -478,6 +592,7 @@ impl Rail {
         }
     }
     fn scan(&mut self){
+        if self.pending().is_some(){return;}
         let mut found=Vec::new();
         for a in self.shell.app_windows(){
             let id=Id(a.hwnd,a.pid);
@@ -499,22 +614,67 @@ impl Rail {
         if let Some(id)=self.groups.iter().flatten().find(|e|e.id.0==fg).map(|e|e.id){select(&mut self.groups,id,false);}
     }
 
-    fn base(&self)->usize{usize::from(self.engaged && self.groups.first().is_some_and(|g|!g[0].id.marked()))}
+    fn pending(&self)->Option<Id>{self.flight.as_ref()?.pending.map(|v|v.0)}
+    fn base(&self)->usize{usize::from(self.engaged && self.groups.first().is_some_and(|g|self.pending()==Some(g[0].id) || !g[0].id.marked()))}
     fn available(&self)->usize{self.groups.len()-self.base()}
-    fn arc(&self)->bool{self.wide() && self.expanded}
+    // Keep the large host and its DWM surfaces until the return actually settles.
+    fn arc(&self)->bool{self.wide() && (self.expanded || self.spread.v>0.)}
+    fn fold(&mut self){
+        self.hot=None;
+        self.expanded=false;
+        if self.arc(){
+            // Preserve the current anchor when possible. Bring deep pages back
+            // into the compact range while the cards are still moving.
+            self.scroll.goal=self.scroll.at.min(2.);
+        }else{
+            self.page=0;
+            self.reset_scroll();
+        }
+    }
     fn begin(&mut self){
-        if self.blocked || crate::desktop_slide::active(){return;}
+        if self.blocked || self.pending().is_some() || crate::desktop_slide::active(){return;}
         self.scan();
         if self.peek.is_none() && !self.groups.is_empty(){self.apply(false);}
         self.sync_sidebar();
     }
-    // Opening is exclusively a left-edge gesture. A focus or layout change
-    // must never pin a preview over another app, even on a secondary display.
+    fn compact_width(&self)->i32{
+        if self.wide(){self.px(221.*self.unit())}else{self.px(156.)}
+    }
+    fn room(&self)->bool{
+        if !SIDEBAR.get() || self.blocked || !self.engaged || self.available()==0 ||
+            crate::desktop_slide::active() || crate::overview::awake(){return false;}
+        let h=self.pitch()*self.compact_count() as i32;
+        let zone=rect(self.screen.left,self.screen.top+(height(self.screen)-h)/2,
+            self.compact_width()+self.px(8.),h);
+        let obstructs=|hwnd:HWND|unsafe{
+            let mut b=RECT::default();
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() ||
+                GetWindowRect(hwnd,&mut b).is_err(){return false;}
+            if IsZoomed(hwnd).as_bool(){
+                return contains(self.screen,POINT{x:b.left+width(b)/2,y:b.top+height(b)/2});
+            }
+            overlaps(zone,b)
+        };
+        // Query live geometry only on existing shell events. Parked groups
+        // keep their old bounds, which must not obstruct the current group.
+        if self.base()==1 && self.groups[0].iter().any(|e|obstructs(e.id.0)){return false;}
+        let fg=unsafe{GetForegroundWindow()};
+        crate::is_desktop(fg) || shell::window_pid(fg)==std::process::id() || !obstructs(fg)
+    }
     fn sync_sidebar(&mut self){
-        if self.open && !self.blocked && self.drag.is_none(){
-            self.hot=None;
-            self.closing=true;
+        if self.blocked || self.drag.is_some(){return;}
+        if self.room(){
+            let dirty=!self.open || self.closing || self.expanded || self.hot.is_some() ||
+                self.page!=0 || self.first!=self.base() ||
+                !self.sources.iter().copied().eq(self.groups.iter().skip(self.base())
+                    .take(self.compact_count()).map(|g|g[0].id));
+            if !dirty{return;}
+            self.fold();self.closing=false;
+            self.open=true;
+            cancel(self.host,CLOSE);
             self.animate();
+        }else if self.open && !self.closing{
+            self.fold();self.closing=true;self.animate();
         }
     }
     fn outside(&self,p:POINT)->bool{
@@ -523,7 +683,7 @@ impl Rail {
     fn block(&mut self,blocked:bool){
         if self.blocked==blocked{return;}
         self.blocked=blocked;self.flight=None;self.follow=None;
-        for t in [MOTION,FOLLOW,START,RETURN]{cancel(self.host,t);}
+        for t in [MOTION,FOLLOW,START,RETURN,SETTLE]{cancel(self.host,t);}
         self.collapse();
         if !blocked{timer(self.host,START,150);}
     }
@@ -543,6 +703,14 @@ impl Rail {
         if !contains(self.area,p){return None;}
         if self.wide(){
             if !self.arc(){
+                if self.rows.start.is_some(){
+                    let y=p.y-self.area.top;
+                    return (0..self.visible).filter_map(|i|{
+                        let r=self.slot(i);
+                        let delta=(y-(r.top+r.bottom)/2).abs();
+                        (self.rows.opacity[i]>0.15 && delta<=self.pitch()/2).then_some((delta,i))
+                    }).min().map(|(_,i)|i);
+                }
                 let i=((p.y-self.area.top)/self.pitch()) as usize;
                 return (i<self.visible).then_some(i);
             }
@@ -563,7 +731,7 @@ impl Rail {
                 let k=self.unit();
                 let w=(165.+17.*z)*k;
                 let h=(112.+13.*z)*k;
-                return rect(self.px((18.+5.*z-(1.-at)*210.)*k),self.pitch()*i as i32+(self.pitch()-self.px(h))/2,self.px(w),self.px(h));
+                return rect(self.px((18.+5.*z-(1.-at)*210.)*k),(self.pitch() as f32*(i as f32+self.rows.offset[i])).round() as i32+(self.pitch()-self.px(h))/2,self.px(w),self.px(h));
             }
             let k=self.arc_scale();
             let d=self.distance(i);
@@ -574,11 +742,11 @@ impl Rail {
             let center=self.arc_h() as f32*0.5+k*d.signum()*(244.*v-24.*v*v+90.*(v-2.).max(0.));
             let left=(26.+96.*(1.-(v*0.5).powi(2)).max(0.)+7.*z-(1.-at)*554.)*k;
             let t=self.spread.v;
-            let start_y=self.arc_h() as f32*0.5+self.pitch() as f32*(self.page as f32+i as f32+0.5-self.compact_count() as f32*0.5);
+            let start_y=self.arc_h() as f32*0.5+self.pitch() as f32*(self.page as f32+i as f32+self.rows.offset[i]+0.5-self.compact_count() as f32*0.5);
             let mix=|a:f32,b:f32|a+(b-a)*t;
             let w=mix(self.px(165.+17.*z) as f32*self.unit(),w);
             let h=mix(self.px(112.+13.*z) as f32*self.unit(),h);
-            return rect(mix(self.px((18.+5.*z)*self.unit()) as f32,left).round() as i32,
+            return rect(mix(self.px((18.+5.*z-(1.-at)*210.)*self.unit()) as f32,left).round() as i32,
                 (mix(start_y,center)-h*0.5).round() as i32,w.round() as i32,h.round() as i32);
         }
         let w=111.+z*20.;
@@ -587,7 +755,7 @@ impl Rail {
     fn show(&mut self){
         if self.blocked{return;}
         self.scan();
-        if self.groups.first().is_some_and(|g|g[0].id.0==unsafe{GetForegroundWindow()}){self.apply(false);}
+        if self.pending().is_none() && self.groups.first().is_some_and(|g|g[0].id.0==unsafe{GetForegroundWindow()}){self.apply(false);}
         self.spread=Spring::default();self.expanded=false;self.closing=false;
         self.open=true;
         self.page=0;
@@ -606,20 +774,24 @@ impl Rail {
         let dt=if elapsed>0.12 {0.012}else{elapsed.clamp(0.001,0.05)};
         self.tick=Instant::now();
         let snap=!crate::flyout::motion();
-        let mut more=self.reveal.step(!self.closing,dt,snap);
+        let mut more=self.reveal.step(!self.closing,dt*0.86,snap);
         if self.arc(){
             more|=self.scroll.step(dt,snap);
-            more|=self.spread.step(true,dt,snap);
+            more|=self.spread.step(self.expanded,dt*if self.expanded{0.88}else{0.79},snap);
+            if !self.arc(){
+                self.page=0;
+                self.reset_scroll();
+            }
         }
         for (i,f) in self.lift.iter_mut().enumerate(){
-            more|=f.step(!self.closing && self.hot==Some(i),dt,snap);
+            more|=f.step(!self.closing && self.hot==Some(i),dt*0.87,snap);
         }
         if self.closing && self.reveal.v==0. {
             self.collapse();
             return;
         }
         self.paint();
-        if more {timer(self.host,REVEAL,15);}else{cancel(self.host,REVEAL);self.scratch=None;}
+        if more || self.rows.start.is_some(){timer(self.host,REVEAL,15);}else{cancel(self.host,REVEAL);self.scratch=None;}
     }
     fn paint(&mut self){
         if !self.open {return;}
@@ -636,6 +808,12 @@ impl Rail {
         self.visible=count.min(max);
         self.page=self.page.min(count.saturating_sub(self.visible));
         let entries=&self.groups[base+self.page..base+self.page+self.visible];
+        let ids=std::array::from_fn(|i|entries.get(i).map(|g|g[0].id));
+        let glide=self.wide() && !self.closing && self.reveal.v>0.95 &&
+            (!self.arc() || !self.expanded) && crate::flyout::motion();
+        let was_moving=self.rows.start.is_some();
+        self.rows.update(ids,Instant::now(),glide,&mut self.lift);
+        if !was_moving && self.rows.start.is_some(){timer(self.host,REVEAL,15);}
         if !self.sources.iter().copied().eq(entries.iter().map(|g|g[0].id)){
             let mut i=self.sources.len();
             while i>0 {
@@ -690,7 +868,7 @@ impl Rail {
             self.icons.push((id,pix));
         }
         let h=if self.arc(){self.arc_h()}else{self.pitch()*self.visible.max(1) as i32};
-        let w=if self.arc(){(564.*self.arc_scale()).ceil() as i32}else if wide{self.px(221.*self.unit())}else{self.px(156.)};
+        let w=if self.arc(){(564.*self.arc_scale()).ceil() as i32}else{self.compact_width()};
         let badge_w=if self.arc(){(140.*self.arc_scale()) as i32+side}else{self.px(30.*self.unit())+side};
         // DWM composites live previews above the host. Keep application icons on
         // a small click-through owned window, destroyed when the rail folds.
@@ -728,7 +906,7 @@ impl Rail {
             let lean=if wide{1.-0.58*z}else{1.-0.88*z};
             let fan=self.sources.iter().position(|&id|id==e.id);
             let projected=fan.is_some_and(|j|self.thumbs[j].plane.is_some());
-            let compact_d=(self.page+i) as f32-(self.compact_count() as f32-1.)*0.5;
+            let compact_d=(self.page+i) as f32+self.rows.offset[i]-(self.compact_count() as f32-1.)*0.5;
             let dist=if self.arc(){compact_d+(self.distance(i)-compact_d)*self.spread.v}else{compact_d};
             let tilt=if projected{-dist.clamp(-1.6,1.6)*(4.5+4.*self.spread.v)*self.arc_scale()*lean}else{0.};
             let depth=if projected{(0.115+0.045*dist.abs().min(2.))*lean}else{0.};
@@ -737,6 +915,11 @@ impl Rail {
                 let start=if i+self.page<self.compact_count(){1.}else{0.};
                 let end=((2.5-self.distance(i).abs())*2.).clamp(0.,1.);
                 reveal*(start+(end-start)*self.spread.v)
+            }else{reveal};
+            let reveal=reveal*self.rows.opacity[i];
+            // The moving thumbnail owns these pixels until it reaches its slot.
+            let reveal=if let Some(f)=self.flight.as_ref().filter(|f|f.outgoing==Some(e.id)){
+                reveal*((f.progress()-0.68)/0.26).clamp(0.,1.)
             }else{reveal};
             let a=|alpha:f32|(alpha*reveal) as u8;
             let scale=(width(r) as f32/width(e.bounds) as f32).min(height(r) as f32/height(e.bounds) as f32);
@@ -831,19 +1014,18 @@ impl Rail {
             self.flat=true;self.thumbs.clear();self.sources.clear();self.scene=None;
             self.paint();return;
         }
-        if self.spread.speed!=0. || self.scroll.velocity!=0. || self.reveal.speed!=0. || self.lift.iter().any(|l|l.speed!=0.) {self.scratch=Some(sf);}
+        if self.rows.start.is_some() || self.spread.speed!=0. || self.scroll.velocity!=0. || self.reveal.speed!=0. || self.lift.iter().any(|l|l.speed!=0.) {self.scratch=Some(sf);}
         unsafe{let _=ShowWindow(self.host,SW_SHOWNOACTIVATE);}
     }
     fn wallpaper(&mut self,focus:bool){
-        if self.blocked || !self.engaged || self.drag.is_some(){return;}
+        if self.blocked || !self.engaged || self.drag.is_some() || self.pending().is_some(){return;}
         self.follow=None;
         for t in [FOLLOW,RETURN,START]{cancel(self.host,t);}
-        self.sync_sidebar();
+        timer(self.host,SETTLE,120);
         if let Some(id)=self.peek.take(){
             if id.marked() && select(&mut self.groups,id,false){
                 self.flight=Flight::sweep(self.screen,&self.groups[0],true);
-                if self.flight.is_some(){timer(self.host,MOTION,16);}
-                self.apply(focus);
+                self.launch(focus);
             }
             return;
         }
@@ -867,13 +1049,74 @@ impl Rail {
             for e in g {e.remember();e.id.park();}
         }
     }
+    // Keep the selected group parked until its DWM preview reaches the
+    // saved bounds. No opacity/style changes to foreign windows.
+    fn launch(&mut self,focus:bool){
+        cancel(self.host,FOLLOW);self.follow=None;
+        let id=self.groups[0][0].id;
+        if let Some(f)=self.flight.as_mut().filter(|_|id.marked()){
+            f.pending=Some((id,focus));
+            f.start=Instant::now();
+            if unsafe{SetTimer(self.host,MOTION,12,None)}!=0 {
+                self.peek=None;
+                for g in self.groups.iter_mut().skip(1){
+                    for e in g{e.remember();e.id.park();}
+                }
+                self.hot=None;
+                self.sync_sidebar();
+                return;
+            }
+        }
+        self.flight=None;
+        self.apply(focus);
+        self.hot=None;self.sync_sidebar();
+    }
+    fn motion_tick(&mut self){
+        let Some(f)=self.flight.as_mut() else{return;};
+        if let Some(at)=f.landed{
+            if at.elapsed().as_millis()<180 && f.tracks.iter().any(|(_,id,_,_)|
+                Some(*id)!=f.outgoing && id.valid() && unsafe{IsIconic(id.0).as_bool()}){
+                timer(self.host,MOTION,12);
+                return;
+            }
+        }
+        let more=f.step();
+        if !more {
+            if let Some((id,focus))=f.pending.take(){
+                if id.valid() && self.groups.first().is_some_and(|g|g[0].id==id){
+                    // Keep the last frame opaque through asynchronous restore.
+                    f.landed=Some(Instant::now());
+                    self.apply(focus);
+                    if self.open{self.paint();}
+                    self.sync_sidebar();
+                    timer(self.host,SETTLE,110);
+                    timer(self.host,MOTION,12);
+                    return;
+                }
+                self.flight=None;
+                self.begin();
+                return;
+            }
+            self.flight=None;
+        }else{
+            if f.outgoing.is_some() && f.pending.is_some() && f.progress()>0.68 && self.open && !self.closing {
+                self.paint();
+            }
+            timer(self.host,MOTION,12);
+        }
+    }
+    fn return_slot(&self)->RECT{
+        let k=if self.wide(){self.unit()}else{1.};
+        let h=self.px(if self.wide(){112.*k}else{72.});
+        let center=height(self.screen)/2-self.pitch()*(self.compact_count().max(1) as i32-1)/2;
+        rect(self.px(18.*k),center-h/2,self.px(if self.wide(){165.*k}else{111.}),h)
+    }
     fn choose(&mut self,id:Id,join:bool,slot:usize){
         if !id.valid() || self.blocked || !unsafe{eligible(id.0)}{return;}
         // A modal dialog, close or external restore may have arrived during a drag.
         if self.groups.iter().flatten().any(|e|!e.id.valid()) {self.show();return;}
         let from=self.slot(slot);
-        if self.wide(){self.page=0;self.scroll=Scroll::default();}
-        let to=self.slot(0);
+        let to=self.return_slot();
         let offset=|r:RECT|rect(r.left,r.top+self.area.top-self.screen.top,width(r),height(r));
         let old=self.groups.first().map(|g|g[0].clone());
         let id=if !join && self.groups.first().is_some_and(|g|g[0].id==id && g.len()>1) {
@@ -885,22 +1128,10 @@ impl Rail {
         let last=self.flight.take();
         cancel(self.host,MOTION);
         if changed {
-            self.flight=Flight::start(self.screen,offset(from),offset(to),if join{None}else{old.as_ref()},&self.groups[0][0]);
-            if let Some(f)=self.flight.as_mut(){
-                if let Some(prev)=last {
-                    let t=(prev.start.elapsed().as_secs_f32()/0.265).min(1.);
-                    for (_,id,start,_) in &mut f.tracks {
-                        if let Some((_,_,a,b))=prev.tracks.iter().find(|v|v.1==*id){
-                            *start=tween(*a,*b,t);
-                        }
-                    }
-                    f.step();
-                }
-                timer(self.host,MOTION,16);
-            }
+            self.flight=Flight::start(self.screen,offset(from),to,if join{None}else{old.as_ref()},&self.groups[0][0]);
+            if let (Some(f),Some(prev))=(self.flight.as_mut(),last.as_ref()){f.resume(prev);}
         }
-        self.apply(true);
-        self.hot=None;self.page=0;self.scroll=Scroll::default();self.closing=true;self.animate();
+        self.launch(true);
     }
     fn follow(&mut self){
         let Some(id)=self.follow.take() else{return};
@@ -908,6 +1139,10 @@ impl Rail {
         if self.blocked || !id.valid() || unsafe{GetForegroundWindow()}!=id.0{return;}
         if crate::desktop_slide::active() || crate::desktop_slide::recent(){
             self.follow=Some(id);timer(self.host,FOLLOW,450);return;
+        }
+        if self.pending().is_some(){
+            self.flight=None;cancel(self.host,MOTION);
+            if self.open{self.paint();}
         }
         self.scan();
         if self.groups.first().is_some_and(|g|g[0].id==id){
@@ -933,14 +1168,18 @@ impl Rail {
                 if !self.open {timer(self.host,EDGE,90);}
                 else {
                     let hot=self.index(p);
-                    if self.hot!=hot || self.closing {self.closing=false;self.hot=hot;self.animate();}
+                    if self.hot!=hot || self.closing {
+                        if hot.is_some() && self.arc(){self.expanded=true;}
+                        self.closing=false;self.hot=hot;self.animate();
+                    }
                 }
             }
-            0x02a3=>{cancel(self.host,EDGE);if self.drag.is_none() && self.open{timer(self.host,CLOSE,210);}}
+            0x02a3=>{cancel(self.host,EDGE);if self.drag.is_none() && self.open{timer(self.host,CLOSE,95);}}
             WM_TIMER=>{
                 cancel(self.host,wp);
                 match wp {
                     START=>self.begin(),
+                    SETTLE=>self.sync_sidebar(),
                     RETURN if self.peek.is_none() && self.engaged && !self.blocked && self.drag.is_none()=>{
                         if self.groups.first().is_some_and(|g|g.iter().all(|e|!e.id.valid())) &&
                            crate::is_desktop(unsafe{GetForegroundWindow()}) && !crate::desktop_slide::active() && !crate::desktop_slide::recent(){
@@ -953,10 +1192,7 @@ impl Rail {
                     CLOSE if self.open && self.drag.is_none() && self.outside(p)=>self.sync_sidebar(),
                     REVEAL=>self.animate(),
                     FOLLOW=>self.follow(),
-                    MOTION=>{
-                        if self.flight.as_ref().is_some_and(Flight::step){timer(self.host,MOTION,16);}
-                        else {self.flight=None;}
-                    }
+                    MOTION=>self.motion_tick(),
                     _=>{}
                 }
             }
@@ -973,17 +1209,18 @@ impl Rail {
             WM_LBUTTONUP=>{
                 if let Some((id,start))=self.drag.take(){
                     unsafe{let _=ReleaseCapture();}
-                    let i=self.index(start).unwrap_or(0);
+                    // A moving card may have left the press coordinates by release.
+                    let Some(i)=self.rows.ids.iter().position(|v|*v==Some(id)) else{return;};
                     if p.x>=self.area.right && contains(self.screen,p) {
                         self.choose(id,true,i);
-                    }else if self.index(p)==Some(i){
+                    }else if self.index(p)==Some(i) || (start.x.abs_diff(p.x)<4 && start.y.abs_diff(p.y)<4){
                         self.choose(id,unsafe{GetAsyncKeyState(VK_SHIFT.0 as i32)}<0,i);
                     }
                     if !contains(self.area,p){timer(self.host,CLOSE,320);}
                 }
             }
             WM_CAPTURECHANGED=>{self.drag=None;if self.open && !contains(self.area,p){timer(self.host,CLOSE,320);}}
-            WM_RBUTTONUP if self.open=>{
+            WM_RBUTTONUP if self.open && self.pending().is_none()=>{
                 if let Some(i)=self.index(p) {
                     let Some(id)=self.groups.get(self.first+self.page+i).map(|g|g[0].id) else{return;};
                     if split(&mut self.groups,id){self.apply(true);self.paint();}
@@ -993,12 +1230,11 @@ impl Rail {
                 if self.wide(){
                     let count=self.available();
                     if count==0{return;}
-                    if !self.expanded{
-                        self.expanded=true;
+                    if !self.arc(){
                         let anchor=self.index_before_expand(p).min(count-1);
                         self.scroll=Scroll{at:anchor as f32,goal:anchor as f32,velocity:0.};
-                        self.lift=Default::default();
                     }
+                    self.expanded=true;
                     self.scroll.wheel((wp>>16) as i16,count);
                     self.closing=false;
                     self.hot=None;
@@ -1017,6 +1253,7 @@ pub fn event(h:HWND,msg:u32,wp:usize){
 }
 pub fn off(){
     if !enabled(){return;}
+    track_geometry(false);
     TRACK_TAP.store(false,Ordering::Relaxed);SERIAL.fetch_add(1,Ordering::Relaxed);DOWN.take();
     crate::genie::stage_edge(HWND::default());
     drop(RAILS.take());
@@ -1037,6 +1274,7 @@ pub fn toggle(){
     let rails=std::iter::once(display::Display::primary()).chain(display::secondary()).filter_map(Rail::new).collect();
     RAILS.set(rails);
     TRACK_TAP.store(enabled(),Ordering::Relaxed);
+    track_geometry(SIDEBAR.get() && enabled());
     RAILS.with(|v|if let Some(r)=v.borrow().first(){crate::genie::stage_edge(r.host);});
     RAILS.with(|v|for r in v.borrow().iter(){timer(r.host,START,100);});
 }
@@ -1081,7 +1319,11 @@ pub fn fullscreen(screen:Option<RECT>){
         }
         r.block(full || r.full_owner.is_some());
         // Reuse the regular desktop refresh if a resize lost WM_MOUSELEAVE.
-        if r.open && !r.closing && r.drag.is_none() && r.outside(cursor()){
+        if SIDEBAR.get() && !r.blocked && r.drag.is_none() && r.engaged &&
+            r.groups.iter().flatten().any(|e|!e.id.valid()){
+            r.scan();
+        }
+        if !r.blocked && r.drag.is_none() && (r.open || SIDEBAR.get()) && (!r.open || r.outside(cursor())){
             r.sync_sidebar();
         }
     });
@@ -1097,15 +1339,17 @@ pub fn activate_parked(h:HWND)->bool{
             if rail.blocked || !rail.engaged || !id.marked(){continue;}
             if !rail.groups.iter().flatten().any(|e|e.id==id){continue;}
             rail.scan();
-            let previous=rail.groups.first().and_then(|g|g.first()).filter(|e|!e.id.marked()).cloned();
+            if rail.pending()==Some(id){return true;}
+            let previous=rail.groups.first().and_then(|g|g.first()).cloned();
+            let side=rail.return_slot();
+            let from=rail.sources.iter().position(|v|*v==id).filter(|&i|rail.open && i<rail.visible)
+                .map(|i|{let mut r=rail.slot(i);let dy=rail.area.top-rail.screen.top;r.top+=dy;r.bottom+=dy;r})
+                .unwrap_or(side);
             if !select(&mut rail.groups,id,false){return false;}
-            let side=rect(rail.px(8.),height(rail.screen)/2-rail.px(48.),rail.px(146.),rail.px(96.));
-            rail.flight=Flight::start(rail.screen,side,side,previous.as_ref(),&rail.groups[0][0]);
-            if rail.flight.is_some(){timer(rail.host,MOTION,16);}
-            rail.follow=None;cancel(rail.host,FOLLOW);
-            rail.apply(true);
-            rail.hot=None;
-            if rail.open{rail.closing=true;rail.animate();}
+            let last=rail.flight.take();
+            rail.flight=Flight::start(rail.screen,from,side,previous.as_ref(),&rail.groups[0][0]);
+            if let (Some(f),Some(prev))=(rail.flight.as_mut(),last.as_ref()){f.resume(prev);}
+            rail.launch(true);
             return true;
         }
         false
@@ -1134,11 +1378,11 @@ pub fn moved(h:HWND){
     if !enabled(){return;}
     let p=cursor();
     RAILS.with(|v|for r in v.borrow_mut().iter_mut(){
-        if r.open && !r.blocked{r.sync_sidebar();}
-        if r.engaged && !r.blocked && contains(r.screen,p) && p.x<r.screen.left+r.px(24.)
+        if !r.blocked && (r.open || SIDEBAR.get()){r.sync_sidebar();}
+        if r.engaged && !r.blocked && r.pending().is_none() && contains(r.screen,p) && p.x<r.screen.left+r.px(24.)
             && split(&mut r.groups,Id(h,shell::window_pid(h))){
             r.apply(true);
-            if r.open{r.paint();}
+            r.sync_sidebar();
         }
     });
 }
@@ -1242,6 +1486,29 @@ mod tests{
         }
     }
     #[test]
+    fn sidebar_reorder_tracks_window_identity(){
+        let mut m=RowMotion::default();
+        let mut lift:[Spring;LIMIT]=Default::default();
+        let ids=|a:[usize;4]|std::array::from_fn(|i|a.get(i).map(|&id|fake(id).id));
+        let t=Instant::now();
+        let at=|ms|t+std::time::Duration::from_millis(ms);
+        m.update(ids([1,2,3,4]),t,true,&mut lift);
+        lift[1].v=0.7;
+        m.update(ids([5,1,2,4]),t,true,&mut lift);
+        assert_eq!(m.offset[1],-1.);
+        assert_eq!(m.offset[3],0.);
+        assert_eq!(lift[2].v,0.7);
+        m.update(ids([5,1,2,4]),at(135),true,&mut lift);
+        assert!(m.offset[1]>-1. && m.offset[1]<0.);
+        let y=1.+m.offset[1];
+        m.update(ids([3,5,1,2]),at(135),true,&mut lift);
+        assert!((2.+m.offset[2]-y).abs()<0.001);
+        m.update(ids([3,5,1,2]),at(510),true,&mut lift);
+        assert!(m.start.is_none() && m.offset[2]==0.);
+        m.update(ids([1,2,3,4]),at(520),false,&mut lift);
+        assert!(m.start.is_none() && m.opacity[0]==1.);
+    }
+    #[test]
     fn motion_uses_monitor_coordinates(){
         let screen=rect(-1920,-360,1920,1080);
         let r=local(rect(-1820,-310,1300,900),screen);
@@ -1327,6 +1594,8 @@ mod tests{
             assert_eq!(r.available(),r.groups.len());
             assert!(clients.iter().all(|e|e.id.marked()));
             r.wallpaper(false);pump(80);
+            assert!(clients[..2].iter().all(|e|e.id.marked() && IsIconic(e.id.0).as_bool()));
+            pump(260);r.motion_tick();pump(80);r.motion_tick();
             assert!(clients[..2].iter().all(|e|!e.id.marked() && !IsIconic(e.id.0).as_bool()));
             assert!(split(&mut r.groups,clients[1].id));
             r.apply(false);pump(80);
@@ -1368,6 +1637,14 @@ mod tests{
             r.block(false);cancel(r.host,START);
             assert!(!r.open && width(r.area)<=10);
             println!("auto-hide, full-screen suppression, edge restore OK");
+            SIDEBAR.set(true);
+            let active=r.groups[0][0].id.0;
+            let original=r.groups[0][0].bounds;
+            // Exercise only the temporary fixture, never reposition a user window.
+            SetWindowPos(active,HWND::default(),d.rect.left+10,d.rect.top+height(d.rect)/3,0,0,SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOZORDER).unwrap();
+            assert!(!r.room());
+            SetWindowPos(active,HWND::default(),original.left,original.top,0,0,SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOZORDER).unwrap();
+            SIDEBAR.set(false);
             r.open=true;r.reveal.v=1.;r.paint();
             if std::env::var_os("ARC_QUICK").is_some(){
                 r.expanded=true;r.spread.v=1.;
@@ -1390,6 +1667,27 @@ mod tests{
                     pump(1);
                 }
                 println!("wheel round trip, focus unchanged={}",fg==GetForegroundWindow());
+                crate::flyout::set_motion(true);
+                r.scroll.at=(r.available()-1) as f32;
+                r.paint();
+                r.fold();
+                assert!(r.arc());
+                for frame in 0..40 {
+                    let prev=r.spread.v;
+                    r.tick=Instant::now()-std::time::Duration::from_millis(16);
+                    r.animate();
+                    // A reversal preserves velocity and may coast briefly.
+                    assert!((prev-r.spread.v).abs()<0.25, "frame={frame}, {prev} -> {}", r.spread.v);
+                    if frame<=4 {assert!(r.spread.v<=prev);}
+                    if frame==4 {
+                        assert!(r.arc());
+                        r.event(WM_MOUSEWHEEL,(120usize)<<16);
+                        assert!(r.expanded && r.spread.v>0.);
+                        r.fold();
+                    }
+                }
+                assert!(!r.arc() && r.page==0 && width(r.area)==r.compact_width());
+                println!("deep return and interrupted fold OK");
             }
             let handles=r.thumbs.iter().map(|t|t.parts[0].0).collect::<Vec<_>>();
             for i in 0..12 {r.hot=Some(i%r.visible);r.paint();}
@@ -1413,6 +1711,23 @@ mod tests{
             }
             pump(1);
             assert!(r.scratch.is_none());
+            if r.wide() && r.visible>=3 {
+                let stayed=r.groups[1][0].id;
+                let first=r.slot(0).top;
+                r.groups[1..=3].rotate_right(1);
+                r.paint();
+                assert_eq!(r.slot(1).top,first);
+                r.rows.start=Some(Instant::now()-std::time::Duration::from_millis(120));
+                r.paint();
+                let mid=r.slot(1);
+                let p=POINT{x:r.area.left+mid.left+18,y:r.area.top+(mid.top+mid.bottom)/2};
+                assert_eq!(r.index(p),Some(1));
+                assert_eq!(r.rows.ids[1],Some(stayed));
+                r.rows.start=Some(Instant::now()-std::time::Duration::from_millis(400));
+                r.animate();
+                assert!(first<mid.top && mid.top<r.slot(1).top && r.rows.start.is_none());
+                println!("live sidebar reflow + moving hit test OK: {first} -> {} -> {}",mid.top,r.slot(1).top);
+            }
             let now=Instant::now();
             for i in 0..80 {
                 let e=r.groups[1][0].clone();
@@ -1445,6 +1760,27 @@ mod tests{
             while f.step(){pump(15);}
             drop(f);
             sample("after animation");
+            for turn in 0..3 {
+                let old=r.groups[0][0].clone();
+                let next=r.groups[1][0].clone();
+                assert!(select(&mut r.groups,next.id,false));
+                let previous=r.flight.take();
+                r.flight=Flight::start(d.rect,a,b,Some(&old),&next);
+                if let Some(prev)=previous{r.flight.as_mut().unwrap().resume(&prev);}
+                r.launch(false);
+                pump(35);
+                assert_eq!(r.pending(),Some(next.id));
+                assert!(IsIconic(next.id.0).as_bool());
+                if turn==0 {continue;}
+                r.motion_tick();
+                pump(350);
+                r.motion_tick();
+                pump(90);
+                r.motion_tick();
+                assert!(r.flight.is_none() && !next.id.marked() && !IsIconic(next.id.0).as_bool());
+                assert!(old.id.marked());
+            }
+            println!("delayed live handoff and reversal OK");
             r.collapse();
             assert!(r.thumbs.is_empty());
             for e in &clients{e.id.release();}

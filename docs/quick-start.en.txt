@@ -15,15 +15,17 @@ FIRST RUN
    check "Open Dock at Login".
 
 STAGE (PREVIEW, OFF BY DEFAULT)
-• In Control Center, click Stage. Hover or click the thin line halfway down
-  the left edge. Move away to dismiss the previews.
-• Landscape screens show up to five live previews on an arc. Scroll to browse
-  without activating windows. Portrait screens keep the compact layout.
-• Click to switch groups. The first selection minimizes other eligible windows
-  on this display. Shift-click another group or drag it out onto the desktop
-  to combine it with the current group. Click your group again to cycle.
-• Right-click a group to split off its front window. Turn Stage off to restore
-  windows it minimized. Groups last for the current session only.
+• V49.5 source preview: enable Stage in Control Center or Settings > Desktop.
+  It immediately groups eligible windows by app on each display and minimizes
+  other groups. In the V49.4.1 download, management starts on first selection.
+• Move to the middle of the left edge to reveal other groups. Move away to
+  hide them. Scroll on landscape screens to expand into an arc. Portrait
+  displays use compact pages. Click a preview to switch.
+• Shift-click or drag a group onto the desktop to combine it with the active
+  group. Right-click a group to split off its front window.
+• In V49.5, click empty wallpaper to put the active group away on that
+  display. Click again to restore it. Turn Stage off to restore windows it
+  minimized. The switch is saved, but groups last only for this session.
 • Full-screen apps pause Stage on that display. Manually minimized windows,
   topmost windows and dialogs are generally excluded. If perspective is
   unavailable, the dock can show flat previews instead.

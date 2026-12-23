@@ -669,6 +669,7 @@ impl Ui<'_> {
 
 /// One extra's body.
 pub trait Content {
+    fn sync_settings(&mut self,_:&crate::config::Config){}
     /// Window width in DIPs, the 13 px shadow margin on both sides included (as Flyout.cs).
     fn width(&self) -> f32;
     /// Panel padding (left/right, top/bottom).
@@ -1007,6 +1008,7 @@ impl Flyout {
     }
 
     /// Bring a minimized window panel back and to the front.
+    pub fn sync_settings(&mut self,c:&crate::config::Config){self.content.sync_settings(c);self.render();}
     pub fn raise(&mut self) {
         unsafe {
             if IsIconic(self.hwnd).as_bool() {

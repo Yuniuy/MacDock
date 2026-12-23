@@ -32,10 +32,11 @@ const TIMER_PENDING: usize = 2;
 const TIMER_DISARM: usize = 3;
 const TIMER_COOL: usize = 4;
 const WM_CAPTURED: u32 = WM_APP + 5;
-const WM_HOOK_DOWN: u32 = WM_APP + 6;
+pub(crate) const WM_HOOK_DOWN: u32 = WM_APP + 6;
 const WM_HOOK_UP: u32 = WM_APP + 7;
 const WM_DESKTOP_MENU:u32=WM_APP+8;
 const WM_CAPTION_NEAR:u32=WM_APP+9;
+pub(crate) const WM_STAGE_UP:u32=WM_APP+11;
 const WM_CAPTION_READY:u32=WM_APP+10;
 const TIMER_PRIME:usize=5;
 static CAP_RIGHT:AtomicI32=AtomicI32::new(i32::MIN);
@@ -1325,6 +1326,14 @@ unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
     if code >= 0 {
         let ms = &*(l.0 as *const MSLLHOOKSTRUCT);
         let ov = hwnd_of(OVERLAY.load(Ordering::Relaxed));
+        if ov.is_invalid(){
+            let edge=hwnd_of(STAGE_EDGE.load(Ordering::Relaxed));
+            if !edge.is_invalid() && matches!(w.0 as u32,WM_LBUTTONDOWN|WM_LBUTTONUP){
+                let msg=if w.0 as u32==WM_LBUTTONDOWN{WM_HOOK_DOWN}else{WM_STAGE_UP};
+                let _=PostMessageW(edge,msg,WPARAM(ms.pt.x as usize),LPARAM(ms.pt.y as isize));
+            }
+            return CallNextHookEx(None,code,w,l);
+        }
         // Leave normal Explorer context menus alone. Resolve only deliberate
         // Ctrl+right clicks on the desktop, never on other applications.
         if w.0==WM_RBUTTONDOWN as usize {
@@ -1356,6 +1365,9 @@ unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
         if w.0 == WM_LBUTTONDOWN as usize {
             let _ = PostMessageW(ov, WM_HOOK_DOWN, WPARAM(ms.pt.x as u32 as usize), LPARAM(ms.pt.y as isize));
         } else if w.0 == WM_LBUTTONUP as usize {
+            if crate::stage::TRACK_TAP.load(Ordering::Relaxed){
+                let _=PostMessageW(ov,WM_STAGE_UP,WPARAM(ms.pt.x as usize),LPARAM(ms.pt.y as isize));
+            }
             let armed = ARMED_FOR.load(Ordering::Acquire);
             if armed != 0 {
                 let near = (ms.pt.x - ARM_X.load(Ordering::Relaxed)).abs() < 12 && (ms.pt.y - ARM_Y.load(Ordering::Relaxed)).abs() < 12;
@@ -1366,12 +1378,21 @@ unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
     CallNextHookEx(None, code, w, l)
 }
 
+static STAGE_EDGE:AtomicIsize=AtomicIsize::new(0);
+pub fn stage_edge(edge:HWND){
+    STAGE_EDGE.store(edge.0 as isize,Ordering::Relaxed);
+    if OVERLAY.load(Ordering::Relaxed)==0 {
+        if edge.is_invalid(){stop_mouse_hook();}else{start_mouse_hook();}
+    }
+}
 fn start_mouse_hook() {
-    if HOOK_THREAD.load(Ordering::Relaxed) != 0 {
+    if HOOK_THREAD.compare_exchange(0,u32::MAX,Ordering::AcqRel,Ordering::Relaxed).is_err() {
         return;
     }
-    let _ = std::thread::Builder::new().name("mouse-hook".into()).spawn(|| unsafe {
-        HOOK_THREAD.store(GetCurrentThreadId(), Ordering::Relaxed);
+    if std::thread::Builder::new().name("mouse-hook".into()).spawn(|| unsafe {
+        let mut msg=MSG::default();
+        let _=PeekMessageW(&mut msg,None,0,0,PM_NOREMOVE);
+        if HOOK_THREAD.compare_exchange(u32::MAX,GetCurrentThreadId(),Ordering::AcqRel,Ordering::Relaxed).is_err(){return;}
         let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), HINSTANCE::from(GetModuleHandleW(None).unwrap_or_default()), 0);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
@@ -1380,12 +1401,13 @@ fn start_mouse_hook() {
         if let Ok(h) = hook {
             let _ = UnhookWindowsHookEx(h);
         }
-    });
+    }).is_err(){HOOK_THREAD.store(0,Ordering::Release);}
 }
 
 fn stop_mouse_hook() {
+    if STAGE_EDGE.load(Ordering::Relaxed)!=0{return;}
     let tid = HOOK_THREAD.swap(0, Ordering::Relaxed);
-    if tid != 0 {
+    if tid != 0 && tid!=u32::MAX {
         unsafe {
             let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
         }
@@ -1400,6 +1422,7 @@ unsafe extern "system" fn overlay_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_TIMER => push(Ev::Genie(GenieEv::Timer(w.0))),
         WM_CAPTURED => push(Ev::Genie(GenieEv::Captured(w.0))),
+        WM_STAGE_UP => push(Ev::StageTap(w.0 as i32,l.0 as i32,false)),
         WM_DESKTOP_MENU => push(Ev::DesktopMenu(w.0 as i32,l.0 as i32)),
         WM_CAPTION_NEAR => push(Ev::Genie(GenieEv::Near(w.0 as u32 as i32,l.0 as i32))),
         WM_CAPTION_READY => push(Ev::Genie(GenieEv::CaptionReady)),
@@ -1618,6 +1641,7 @@ impl Genie {
             let wins=job.live();
             if let Some(&h)=wins.first() { restore_async(h,wins); }
         }
+        OVERLAY.store(0,Ordering::Relaxed);
         stop_mouse_hook();
         if let Some(on) = self.original_min_animate.take() {
             set_min_animate(on);

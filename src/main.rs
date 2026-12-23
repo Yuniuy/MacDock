@@ -61,7 +61,7 @@ mod wireless;
 use std::cell::RefCell;
 
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Threading::CreateMutexW;
@@ -84,6 +84,7 @@ pub enum Ev {
     MoveSizeEnd(isize),
     Settings(fly_settings::Change),
     OverviewPick(HWND,u32),
+    StageTap(i32,i32,bool),
     DesktopMenu(i32,i32),
     /// Alt+Space
     Spotlight,
@@ -101,7 +102,7 @@ fn ev_kind(e: &Ev) -> u32 {
         Ev::Genie(_) => 2,
         Ev::Bar(_) => 3,
         Ev::Fly(..) => 4,
-        Ev::Stage(..)=>13,
+        Ev::StageTap(..)|Ev::Stage(..)=>13,
         Ev::Foreground(_) => 5,
         Ev::MinimizeStart(_) => 6,
         Ev::MoveSizeEnd(_) => 7,
@@ -252,6 +253,7 @@ impl App {
     fn act(&mut self, a: Act, source: HWND) -> bool {
         match a {
             Act::DockClick { front, wins, active } => {
+                if !active && stage::activate_parked(front){return true;}
                 if self.genie.as_mut().is_some_and(|g| g.reverse_click(&wins)) {
                     return true;
                 }
@@ -488,8 +490,7 @@ impl App {
                 return true;
             }
             Change::Restart => {
-                restart();
-                return false;
+                return !restart();
             }
             Change::OpenConfig => {
                 shell::launch(&config::path());
@@ -514,8 +515,19 @@ impl App {
                 }
                 let c = self.dock.config().clone();
                 match k {
+                    Key::Stage => {
+                        if c.stage_manager!=stage::enabled(){stage::toggle();}
+                        if c.stage_manager!=stage::enabled(){self.dock.update_config(|cfg|cfg.stage_manager=stage::enabled());}
+                        self.update_fullscreen();
+                    }
                     Key::WinSpotlight => winkey::set(c.win_spotlight),
-                    Key::SpotlightHotkey => set_spotlight_hotkey(c.spotlight_hotkey),
+                    Key::SpotlightHotkey => {
+                        if old.spotlight_hotkey!=c.spotlight_hotkey && !set_spotlight_hotkey(c.spotlight_hotkey){
+                            self.dock.update_config(|cfg|cfg.spotlight_hotkey=old.spotlight_hotkey);
+                            let msg=shell::wide(i18n::t("Alt+Space is unavailable. Check other keyboard shortcuts."));
+                            unsafe{MessageBoxW(self.win.as_ref().map(|w|w.hwnd).unwrap_or_default(),windows::core::PCWSTR(msg.as_ptr()),w!("MacDock"),MB_OK|MB_ICONWARNING);}
+                        }
+                    }
                     Key::AltBacktick => switcher::set_backtick(c.alt_backtick),
                     Key::MenuBarFullscreen => self.update_fullscreen(),
                     Key::Genie => {
@@ -625,7 +637,8 @@ impl App {
     // Propagate a saved change before another screen handles input and saves its copy.
     fn sync_config(&mut self, source: HWND, relayout: bool) {
         let cfg = if source == self.dock.hwnd {
-            if !std::mem::take(&mut self.dock.config_dirty) || self.secondary.is_empty() { return; }
+            if !std::mem::take(&mut self.dock.config_dirty) {return;}
+            if self.secondary.is_empty() && (self.win.is_none() || self.win_widgets){return;}
             self.dock.cfg.clone()
         } else {
             let Some(d) = self.secondary.iter_mut().find(|d| d.hwnd == source) else { return };
@@ -633,6 +646,7 @@ impl App {
             self.dock.mirror_config(&d.cfg, relayout);
             self.dock.cfg.clone()
         };
+        if let Some(w)=self.win.as_mut().filter(|_| !self.win_widgets){w.sync_settings(&cfg);}
         for d in &mut self.secondary { if d.hwnd != source { d.mirror_config(&cfg, relayout); } }
     }
 
@@ -668,13 +682,14 @@ impl App {
                     return true;
                 }
                 if primary && matches!(de, DockEv::DisplaySettled) {
-                    stage::off();
                     desktop_slide::cancel();
                     self.dock.handle(de);
                     gfx::forget_desktop();
                     flyout::forget_backdrop();
                     picker::hide();
                     self.refresh_displays(true);
+                    stage::displays_settled();
+                    self.update_fullscreen();
                     return true;
                 }
                 if primary && matches!(de, DockEv::Backdrop(true)) {
@@ -807,7 +822,7 @@ impl App {
                             shell::launch(&t);
                         }
                         flyout::Cmd::Overview => overview::open(),
-                        flyout::Cmd::Stage => {stage::toggle();self.update_fullscreen();}
+                        flyout::Cmd::Stage => return self.on_settings(fly_settings::Change::Set(fly_settings::Key::Stage,if stage::enabled(){0.}else{1.},true)),
                         flyout::Cmd::Notices => push(Ev::Notices),
                         flyout::Cmd::Pin(t) => self.dock.pin(&t),
                         flyout::Cmd::Manage(t, c) => {
@@ -863,7 +878,9 @@ impl App {
                     if !same {self.fly=Some(flyout::Flyout::open(menubar::Extra::Notifications,Box::new(badges::Center::new()),right,8,self.dock.dpi));}
                 }
             }
+            Ev::StageTap(x,y,down)=>stage::tap(POINT{x,y},down),
             Ev::Genie(ge) => {
+                if let genie::GenieEv::Down(x,y)=&ge {stage::tap(POINT{x:*x,y:*y},true);}
                 if let Some(g) = self.genie.as_mut() {
                     g.handle(ge);
                 }
@@ -916,10 +933,12 @@ mod monitor_tests {
 }
 
 /// Start a fresh copy that waits for this one to quit (the caller then returns false to end the loop).
-fn restart() {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).arg("--restart").spawn();
-    }
+fn restart()->bool {
+    let Ok(exe)=std::env::current_exe() else{return false;};
+    let mut cmd=std::process::Command::new(exe);
+    cmd.arg("--restart");
+    if stage::enabled(){cmd.arg("--stage");}
+    cmd.spawn().is_ok()
 }
 
 /// Below medium integrity (a Low Mandatory Label on the exe or its folder carries over to the process).
@@ -1041,13 +1060,13 @@ fn fullscreen_rect(fg: HWND) -> Option<RECT> {
 /// Alt+Space opens Spotlight (macOS has Cmd+Space; Win+Space is taken by the keyboard layouts). A hotkey belongs to the
 /// thread that registers it, so this runs on the main thread (at start and on each change), whose queue gets WM_HOTKEY.
 /// Another app may already hold Alt+Space (Flow Launcher does): then the registration just fails and Spotlight is still on the menu bar.
-fn set_spotlight_hotkey(on: bool) {
+fn set_spotlight_hotkey(on: bool)->bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT, VK_SPACE};
     unsafe {
         if on {
-            let _ = RegisterHotKey(HWND::default(), 1, MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32);
+            RegisterHotKey(HWND::default(), 1, MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32).is_ok()
         } else {
-            let _ = UnregisterHotKey(HWND::default(), 1);
+            UnregisterHotKey(HWND::default(), 1).is_ok()
         }
     }
 }
@@ -1157,15 +1176,17 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     if want_switcher {
         switcher::set_backtick(app.dock.config().alt_backtick);
         switcher::start();
-        fan::start();
     }
+    // Hover previews belong to Dock, independently of Alt+Tab.
+    fan::start();
     picker::start();
     winkey::set(app.dock.config().win_spotlight);
     snow::sync(app.dock.config());
 
     hang::watch(hwnd);
-    if std::env::args_os().any(|a|a=="--stage") {
+    if app.dock.cfg.stage_manager || std::env::args_os().any(|a|a=="--stage") {
         stage::startup();
+        app.dock.cfg.stage_manager=stage::enabled();
         app.update_fullscreen();
     }
     if std::env::args().any(|a| a == "--settings") {
@@ -1180,7 +1201,10 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         .collect();
 
     unsafe {
-        set_spotlight_hotkey(app.dock.config().spotlight_hotkey);
+        if app.dock.cfg.spotlight_hotkey && !set_spotlight_hotkey(true){
+            app.dock.cfg.spotlight_hotkey=false;
+            if let Some(w)=app.win.as_mut().filter(|_|!app.win_widgets){w.sync_settings(&app.dock.cfg);}
+        }
         // Optional target for Windows precision touchpad gesture mapping.
         use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey,MOD_CONTROL,MOD_ALT,MOD_NOREPEAT,VK_F3};
         let notices_key=RegisterHotKey(HWND::default(),3,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,b'N' as u32).is_ok();
@@ -1209,7 +1233,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                     break;
                 }
                 if msg.message == WM_HOTKEY {
-                    if msg.wParam.0==1 {push(Ev::Spotlight);}
+                    if msg.wParam.0==1 || (msg.wParam.0==winkey::SPOTLIGHT_TAP && app.dock.cfg.win_spotlight) {push(Ev::Spotlight);}
                     else if overview_key && msg.wParam.0==2 {overview::open();}
                     else if notices_key && msg.wParam.0==3 {push(Ev::Notices);}
                 }
@@ -1228,7 +1252,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                     break 'run;
                 }
                 if msg.message == WM_HOTKEY {
-                    if msg.wParam.0==1 {push(Ev::Spotlight);}
+                    if msg.wParam.0==1 || (msg.wParam.0==winkey::SPOTLIGHT_TAP && app.dock.cfg.win_spotlight) {push(Ev::Spotlight);}
                     else if overview_key && msg.wParam.0==2 {overview::open();}
                     else if notices_key && msg.wParam.0==3 {push(Ev::Notices);}
                 }

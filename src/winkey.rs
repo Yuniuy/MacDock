@@ -19,6 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 static ON: AtomicBool = AtomicBool::new(false);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
+// Keep the synthetic tap distinct from Alt+Space (1), overview (2) and notices (3).
+pub const SPOTLIGHT_TAP:usize=4;
 /// the thread whose message loop turns WM_HOTKEY into Spotlight
 static MAIN_THREAD: AtomicU32 = AtomicU32::new(0);
 /// a Win key is down
@@ -92,7 +94,7 @@ unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
     if step(win, down) {
         // a key between Win's press and release makes it a shortcut, so Start stays shut
         SendInput(&[key_input(0xE8, false), key_input(0xE8, true)], size_of::<INPUT>() as i32);
-        let _ = PostThreadMessageW(MAIN_THREAD.load(Ordering::Relaxed), WM_HOTKEY, WPARAM(2), LPARAM(0));
+        let _ = PostThreadMessageW(MAIN_THREAD.load(Ordering::Relaxed), WM_HOTKEY, WPARAM(SPOTLIGHT_TAP), LPARAM(0));
     }
     CallNextHookEx(HHOOK::default(), code, wp, lp)
 }

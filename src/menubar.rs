@@ -1310,7 +1310,7 @@ impl MenuBar {
             (Entry::Sep, Do::None),
             (Entry::item("Show Battery Percentage").checked(self.battery_pct), Do::Opt(BarOpt::BatteryPercent)),
             (Entry::item("Show AI Usage").checked(self.ai), Do::Opt(BarOpt::AiUsage)),
-            (Entry::item("Show Tray Icons").checked(self.tray), Do::Opt(BarOpt::TrayIcons)),
+            (Entry::item("Background apps button").checked(self.tray), Do::Opt(BarOpt::TrayIcons)),
             (Entry::Sep, Do::None),
             (Entry::item("Automatically Hide Dock").checked(self.auto_hide_dock), Do::AutoHide),
             (Entry::item("Open Dock at Login").checked(at_login()), Do::Login),
@@ -1494,7 +1494,7 @@ impl MenuBar {
         if self.tray {
             right.push(Item::Chevron);
         }
-        if self.ai && self.ai_available {
+        if self.ai {
             right.push(Item::Ai);
         }
         if self.battery.is_some() {

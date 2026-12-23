@@ -595,7 +595,7 @@ fn best_pinned_match(items: &[Item], w: &AppWindow) -> Option<usize> {
     owner
 }
 
-fn running_identity(w: &AppWindow) -> String {
+pub(crate) fn running_identity(w: &AppWindow) -> String {
     if let Some(profile) = &w.profile_directory {
         let app = w.aumid.as_deref().or(w.exe.as_deref()).unwrap_or("unknown");
         return format!("{}#profile:{}", app, profile).to_lowercase();
@@ -1426,6 +1426,14 @@ impl Dock {
     /// The Settings panel changed the config (already saved): redo what depends on what changed. `relayout`
     /// is false while a size slider is still being dragged (icons are cut again once it is let go).
     pub fn settings_changed(&mut self, old: &Config, relayout: bool) {
+        if old.launch_bounce && !self.cfg.launch_bounce {
+            // A slow launcher can remain pending after the preference changes.
+            // Stop its arc immediately, without cancelling attention notifications.
+            for item in &mut self.items {
+                if !item.attention_bounce {item.bounce_t=0.;}
+            }
+            self.wake();
+        }
         if old.live_glass != self.cfg.live_glass {
             // off: stop every capture and fall back to the wallpaper glass; on: the next frame starts them again
             if let Some(b) = self.backdrop.as_mut() {
@@ -2510,7 +2518,7 @@ impl Dock {
         let Some(l) = it.launch.clone() else { return false };
         shell::launch(&l);
         if it.folder {
-            it.bounce_t = 0.001;
+            if self.cfg.launch_bounce {it.bounce_t = 0.001;}
         } else {
             it.launching = true;
             it.launch_started = Instant::now();

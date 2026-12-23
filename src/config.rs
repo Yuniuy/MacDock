@@ -58,6 +58,7 @@ pub struct Config {
     pub battery_percent: bool,
     /// Show a dock on secondary monitors, in addition to the primary monitor.
     pub secondary_docks: bool,
+    pub stage_manager: bool,
     /// macOS-style widgets on the desktop (clock, date, battery, system).
     pub desktop_widgets: bool,
     // the widget layout is its own "Widgets" object (widget_cfg.rs), written by the widget window
@@ -350,6 +351,7 @@ impl Default for Config {
             alt_backtick: true,
             battery_percent: false,
             secondary_docks: true,
+            stage_manager: false,
             genie_ms: 500.0,
             magnify_speed: 1.0,
             hide_delay_ms: 350.0,
@@ -434,6 +436,7 @@ impl Config {
         b("DockBatteries", &mut c.dock_batteries);
         b("BatteryPercent", &mut c.battery_percent);
         b("SecondaryDocks", &mut c.secondary_docks);
+        b("StageManager", &mut c.stage_manager);
         b("DesktopWidgets", &mut c.desktop_widgets);
         b("AppSwitcher", &mut c.app_switcher);
         b("SwitcherThisScreen", &mut c.switcher_this_screen);
@@ -567,6 +570,7 @@ impl Config {
             "DockBatteries": self.dock_batteries,
             "BatteryPercent": self.battery_percent,
             "SecondaryDocks": self.secondary_docks,
+            "StageManager": self.stage_manager,
             "DesktopWidgets": self.desktop_widgets,
             "AppSwitcher": self.app_switcher,
             "SwitcherThisScreen": self.switcher_this_screen,
@@ -746,6 +750,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stage_is_opt_in_and_survives_clean_save(){
+        assert!(!Config::default().stage_manager);
+        for on in [true,false]{
+            let mut c=Config::default();
+            c.stage_manager=on;
+            let mut v=c.to_value();
+            v["AppsInDock"]=Value::Bool(true);
+            Config::clean_visuals(&mut v);
+            assert_eq!(Config::from_value(Some(v)).unwrap().stage_manager,on);
+        }
+    }
     #[test]
     fn secondary_docks_default_true_and_round_trip() {
         let default = Config::default();

@@ -9,12 +9,67 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use std::{cell::RefCell,time::Instant};
 
+use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
+pub static TRACK_TAP:AtomicBool=AtomicBool::new(false);
+static SERIAL:AtomicUsize=AtomicUsize::new(0);
+static CHECKING:AtomicBool=AtomicBool::new(false);
+const WALLPAPER:u32=WM_APP+75;
+thread_local! {static DOWN:std::cell::Cell<Option<(POINT,Instant)>>=const{std::cell::Cell::new(None)};}
+
+fn desktop_surface(p:POINT)->bool{
+    unsafe{
+        let h=WindowFromPoint(p);
+        crate::is_desktop(GetAncestor(h,GA_ROOT)) &&
+            matches!(crate::class_of(h).as_str(),"SysListView32"|"SHELLDLL_DefView"|"WorkerW"|"Progman")
+    }
+}
+unsafe fn blank(p:POINT)->bool{
+    use windows::Win32::UI::Accessibility::AccessibleObjectFromPoint;
+    if !desktop_surface(p){return false;}
+    let h=WindowFromPoint(p);
+    if crate::class_of(h)!="SysListView32"{return true;}
+    let mut obj=None;
+    let mut child=windows::core::VARIANT::default();
+    if AccessibleObjectFromPoint(p,&mut obj,&mut child).is_err(){return false;}
+    // CHILDID_SELF and ROLE_SYSTEM_LIST. Never interpret a failed hit test as wallpaper.
+    i32::try_from(&child)==Ok(0) && obj.and_then(|o|o.get_accRole(&child).ok())
+        .and_then(|v|i32::try_from(&v).ok())==Some(33)
+}
+fn click(a:POINT,b:POINT,ms:u128)->bool{ms<500 && a.x.abs_diff(b.x)<4 && a.y.abs_diff(b.y)<4}
+pub fn tap(p:POINT,down:bool){
+    if !enabled(){return;}
+    let seq=SERIAL.fetch_add(1,Ordering::Relaxed)+1;
+    if down{
+        DOWN.set(desktop_surface(p).then(||(p,Instant::now())));
+        return;
+    }
+    let Some((a,t))=DOWN.take() else{return;};
+    if !click(a,p,t.elapsed().as_millis()) || !desktop_surface(p) ||
+        [VK_SHIFT,VK_CONTROL,VK_MENU].iter().any(|k|unsafe{GetAsyncKeyState(k.0 as i32)}<0){return;}
+    let Some(host)=RAILS.with(|v|v.borrow().iter().find(|r|!r.blocked && r.engaged && contains(r.screen,p)).map(|r|r.host.0 as usize)) else{return;};
+    if CHECKING.swap(true,Ordering::Acquire){return;}
+    // Explorer accessibility providers can stall. Keep both UI and input threads free.
+    if std::thread::Builder::new().spawn(move||unsafe{
+        use windows::Win32::System::Com::*;
+        if CoInitializeEx(None,COINIT_APARTMENTTHREADED).is_ok(){
+            let ok=blank(p) && (a==p || blank(a));
+            CoUninitialize();
+            if ok && t.elapsed().as_millis()<650 && SERIAL.load(Ordering::Relaxed)==seq {
+                let _=PostMessageW(HWND(host as *mut _),WALLPAPER,WPARAM(seq),LPARAM(0));
+            }
+        }
+        CHECKING.store(false,Ordering::Release);
+    }).is_err(){CHECKING.store(false,Ordering::Release);}
+}
+
 const LIMIT:usize=5;
 const CLOSE:usize=1;
 const MOTION:usize=2;
 const FOLLOW:usize=3;
 const EDGE:usize=4;
 const REVEAL:usize=5;
+const START:usize=6;
+const RETURN:usize=7;
 const MARK:windows::core::PCWSTR=w!("MacDock.Stage.v1.parked");
 thread_local! {static RAILS:RefCell<Vec<Rail>>=const{RefCell::new(Vec::new())};}
 pub fn enabled()->bool {RAILS.with(|v|v.try_borrow().is_ok_and(|v|!v.is_empty()))}
@@ -65,18 +120,58 @@ pub fn recover(){
 }
 pub fn parked(h:HWND)->bool {enabled() && unsafe{!GetPropW(h,MARK).is_invalid()}}
 #[derive(Clone)]
-struct Entry{id:Id,bounds:RECT,title:String}
+struct Entry{id:Id,bounds:RECT,title:String,app:String,layout:Option<WINDOWPLACEMENT>}
+impl Entry {
+    fn remember(&mut self){
+        if !self.id.valid() || self.id.marked(){return;}
+        unsafe{
+            if IsIconic(self.id.0).as_bool(){return;}
+            let mut place=WINDOWPLACEMENT{length:std::mem::size_of::<WINDOWPLACEMENT>() as u32,..Default::default()};
+            if GetWindowPlacement(self.id.0,&mut place).is_ok(){self.layout=Some(place);}
+            let mut r=RECT::default();
+            if GetWindowRect(self.id.0,&mut r).is_ok(){self.bounds=r;}
+        }
+    }
+    fn restore(&self){
+        if !self.id.marked(){return;}
+        // Leave a window restored by the user alone. Only repair drift in a
+        // parked window, retaining Win32's normal placement and maximize flag.
+        unsafe{
+            if let Some(saved)=self.layout.filter(|_|IsIconic(self.id.0).as_bool()){
+                let mut now=WINDOWPLACEMENT{length:saved.length,..Default::default()};
+                if GetWindowPlacement(self.id.0,&mut now).is_ok() &&
+                   (now.rcNormalPosition!=saved.rcNormalPosition ||
+                    ((now.flags.0 & WPF_RESTORETOMAXIMIZED.0)!=0)!=(saved.showCmd==SW_SHOWMAXIMIZED.0 as u32)){
+                    now.rcNormalPosition=saved.rcNormalPosition;
+                    now.flags=WPF_ASYNCWINDOWPLACEMENT;
+                    now.showCmd=if saved.showCmd==SW_SHOWMAXIMIZED.0 as u32{saved.showCmd}else{SW_SHOWNOACTIVATE.0 as u32};
+                    if SetWindowPlacement(self.id.0,&now).is_ok(){
+                        let _=RemovePropW(self.id.0,MARK);return;
+                    }
+                }
+            }
+        }
+        self.id.release();
+    }
+}
 type Group=Vec<Entry>;
 fn reconcile(groups:&mut Vec<Group>, mut list:Vec<Entry>){
     for group in groups.iter_mut(){
         group.retain_mut(|e|{
             let Some(i)=list.iter().position(|a|a.id==e.id) else{return false};
-            *e=list.remove(i);
+            let mut fresh=list.remove(i);
+            fresh.layout=e.layout;
+            *e=fresh;
             true
         });
     }
     groups.retain(|g|!g.is_empty());
-    groups.extend(list.into_iter().map(|e|vec![e]));
+    // Only attach new members. Explicit splits and mixed-app groups survive scans.
+    for e in list{
+        if let Some(group)=groups.iter_mut().find(|g|g.iter().any(|v|v.app==e.app)){
+            group.push(e);
+        }else{groups.push(vec![e]);}
+    }
 }
 fn select(groups:&mut Vec<Group>,id:Id,join:bool)->bool{
     let Some(i)=groups.iter().position(|g|g.iter().any(|e|e.id==id)) else{return false};
@@ -269,13 +364,27 @@ impl Spring{
 struct Flight{host:HWND,tracks:Vec<(Thumb,Id,RECT,RECT)>,start:Instant}
 impl Drop for Flight{fn drop(&mut self){self.tracks.clear();unsafe{let _=DestroyWindow(self.host);}}}
 impl Flight{
+    fn sweep(s:RECT,group:&Group,back:bool)->Option<Self>{
+        if !crate::flyout::motion(){return None;}
+        let mut f=Self::host(s)?;
+        for e in group.iter().rev().take(6){
+            let Some(t)=Thumb::new(f.host,e) else{continue;};
+            let a=local(e.bounds,s);
+            let x=if a.left+a.right<=width(s){-width(a)}else{width(s)};
+            let b=rect(x,a.top,width(a),height(a));
+            let (start,end)=if back{(b,a)}else{(a,b)};
+            f.tracks.push((t,e.id,start,end));
+        }
+        if f.tracks.is_empty(){return None;}
+        f.step();
+        unsafe{let _=ShowWindow(f.host,SW_SHOWNOACTIVATE);}
+        Some(f)
+    }
     fn start(s:RECT,from:RECT,to:RECT,out:Option<&Entry>,incoming:&Entry)->Option<Self>{
         if !crate::flyout::motion() {return None;}
         unsafe{
-            let host=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP|WS_EX_LAYERED|WS_EX_TOPMOST|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,
-                w!("STATIC"),w!("Stage motion"),WS_POPUP,s.left,s.top,width(s),height(s),None,None,GetModuleHandleW(None).ok()?,None).ok()?;
-            let mut f=Self{host,tracks:Vec::new(),start:Instant::now()};
-            SetLayeredWindowAttributes(host,COLORREF(0),255,LWA_ALPHA).ok()?;
+            let mut f=Self::host(s)?;
+            let host=f.host;
             if let Some(e)=out {
                 if let Some(t)=Thumb::new(host,e){f.tracks.push((t,e.id,local(e.bounds,s),to));}
             }
@@ -283,6 +392,15 @@ impl Flight{
             f.tracks.push((t,incoming.id,from,local(incoming.bounds,s)));
             f.step();
             let _=ShowWindow(host,SW_SHOWNOACTIVATE);
+            Some(f)
+        }
+    }
+    fn host(s:RECT)->Option<Self>{
+        unsafe{
+            let host=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP|WS_EX_LAYERED|WS_EX_TOPMOST|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,
+                w!("STATIC"),w!("Stage motion"),WS_POPUP,s.left,s.top,width(s),height(s),None,None,GetModuleHandleW(None).ok()?,None).ok()?;
+            let f=Self{host,tracks:Vec::new(),start:Instant::now()};
+            SetLayeredWindowAttributes(host,COLORREF(0),255,LWA_ALPHA).ok()?;
             Some(f)
         }
     }
@@ -297,12 +415,12 @@ impl Flight{
 }
 
 struct Rail{
-    flat:bool,scene:Option<Scene>,scroll:Scroll,
+    shell:shell::Shell,first:usize,full_owner:Option<Id>,expanded:bool,spread:Spring,flat:bool,scene:Option<Scene>,scroll:Scroll,
     host:HWND, overlay:Option<HWND>, badge_buf:Option<gfx::Surface>, screen:RECT, scale:f32, area:RECT, groups:Vec<Group>, thumbs:Vec<Fan>,
     scratch:Option<gfx::Surface>,
     reveal:Spring, lift:[Spring;LIMIT], tick:Instant, closing:bool,
     icons:Vec<(Id,Option<tiny_skia::Pixmap>)>,sources:Vec<Id>,page:usize,visible:usize,hot:Option<usize>,drag:Option<(Id,POINT)>,
-    open:bool,blocked:bool,engaged:bool,flight:Option<Flight>,follow:Option<Id>,
+    peek:Option<Id>,open:bool,blocked:bool,engaged:bool,flight:Option<Flight>,follow:Option<Id>,
 }
 impl Drop for Rail{
     fn drop(&mut self){
@@ -313,7 +431,11 @@ impl Drop for Rail{
 unsafe extern "system" fn proc(h:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
     match msg {
         WM_MOUSEACTIVATE=>return LRESULT(MA_NOACTIVATE as isize),
-        WM_MOUSEMOVE|WM_LBUTTONDOWN|WM_LBUTTONUP|WM_RBUTTONUP|WM_MOUSEWHEEL|WM_TIMER|WM_CAPTURECHANGED|0x02a3=>{
+        crate::genie::WM_HOOK_DOWN|crate::genie::WM_STAGE_UP=>{
+            crate::push(crate::Ev::StageTap(wp.0 as i32,lp.0 as i32,msg==crate::genie::WM_HOOK_DOWN));
+            return LRESULT(0);
+        }
+        WALLPAPER|WM_MOUSEMOVE|WM_LBUTTONDOWN|WM_LBUTTONUP|WM_RBUTTONUP|WM_MOUSEWHEEL|WM_TIMER|WM_CAPTURECHANGED|0x02a3=>{
             crate::push(crate::Ev::Stage(h,msg,wp.0));return LRESULT(0)
         }
         _=>{}
@@ -332,8 +454,8 @@ impl Rail {
             RegisterClassW(&wc);
             let host=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_LAYERED,class,
                 w!("台前调度"),WS_POPUP,0,0,1,1,None,None,instance,None).ok()?;
-            let mut r=Self{flat:false,scene:None,scroll:Scroll::default(),host,overlay:None,badge_buf:None,screen:d.rect,area:d.rect,scale:(d.scale as f32).clamp(0.8,2.5),groups:vec![],
-                thumbs:vec![],scratch:None,reveal:Spring::default(),lift:Default::default(),tick:Instant::now(),closing:false,icons:vec![],sources:vec![],page:0,visible:0,hot:None,drag:None,open:false,blocked:false,engaged:false,flight:None,follow:None};
+            let mut r=Self{shell:shell::Shell::default(),first:0,full_owner:None,expanded:false,spread:Spring::default(),flat:false,scene:None,scroll:Scroll::default(),host,overlay:None,badge_buf:None,screen:d.rect,area:d.rect,scale:(d.scale as f32).clamp(0.8,2.5),groups:vec![],
+                thumbs:vec![],scratch:None,reveal:Spring::default(),lift:Default::default(),tick:Instant::now(),closing:false,icons:vec![],sources:vec![],page:0,visible:0,hot:None,drag:None,peek:None,open:false,blocked:false,engaged:false,flight:None,follow:None};
             r.collapse();
             Some(r)
         }
@@ -341,7 +463,7 @@ impl Rail {
     fn px(&self,v:f32)->i32{(self.scale*v).round() as i32}
     fn collapse(&mut self){
         if let Some(o)=self.overlay.take(){unsafe{let _=DestroyWindow(o);}}
-        self.thumbs.clear();self.scene=None;self.scroll=Scroll::default();self.badge_buf=None;self.open=false;self.hot=None;self.drag=None;self.icons.clear();self.sources.clear();self.page=0;
+        self.thumbs.clear();self.scene=None;self.scroll=Scroll::default();self.badge_buf=None;self.spread=Spring::default();self.expanded=false;self.open=false;self.hot=None;self.drag=None;self.icons.clear();self.sources.clear();self.page=0;
         self.scratch=None;
         self.reveal=Spring::default();self.lift=Default::default();self.closing=false;
         for t in [CLOSE,EDGE,REVEAL]{cancel(self.host,t);}
@@ -357,7 +479,7 @@ impl Rail {
     }
     fn scan(&mut self){
         let mut found=Vec::new();
-        for a in shell::Shell::overview_windows(false){
+        for a in self.shell.app_windows(){
             let id=Id(a.hwnd,a.pid);
             let mut bounds=RECT::default();
             unsafe{
@@ -370,22 +492,60 @@ impl Rail {
             }
             let center=POINT{x:bounds.left+width(bounds)/2,y:bounds.top+height(bounds)/2};
             if width(bounds)<90 || height(bounds)<60 || !contains(self.screen,center){continue;}
-            found.push(Entry{id,bounds,title:a.title});
+            found.push(Entry{id,bounds,app:crate::dock::running_identity(&a),layout:None,title:a.title});
         }
         reconcile(&mut self.groups,found);
         let fg=unsafe{GetForegroundWindow()};
         if let Some(id)=self.groups.iter().flatten().find(|e|e.id.0==fg).map(|e|e.id){select(&mut self.groups,id,false);}
     }
 
+    fn base(&self)->usize{usize::from(self.engaged && self.groups.first().is_some_and(|g|!g[0].id.marked()))}
+    fn available(&self)->usize{self.groups.len()-self.base()}
+    fn arc(&self)->bool{self.wide() && self.expanded}
+    fn begin(&mut self){
+        if self.blocked || crate::desktop_slide::active(){return;}
+        self.scan();
+        if self.peek.is_none() && !self.groups.is_empty(){self.apply(false);}
+        self.sync_sidebar();
+    }
+    // Opening is exclusively a left-edge gesture. A focus or layout change
+    // must never pin a preview over another app, even on a secondary display.
+    fn sync_sidebar(&mut self){
+        if self.open && !self.blocked && self.drag.is_none(){
+            self.hot=None;
+            self.closing=true;
+            self.animate();
+        }
+    }
+    fn outside(&self,p:POINT)->bool{
+        !contains(self.area,p) || (self.wide() && unsafe{WindowFromPoint(p)}!=self.host)
+    }
+    fn block(&mut self,blocked:bool){
+        if self.blocked==blocked{return;}
+        self.blocked=blocked;self.flight=None;self.follow=None;
+        for t in [MOTION,FOLLOW,START,RETURN]{cancel(self.host,t);}
+        self.collapse();
+        if !blocked{timer(self.host,START,150);}
+    }
     fn wide(&self)->bool{width(self.screen)>height(self.screen)}
     fn unit(&self)->f32{(height(self.screen) as f32/self.scale/980.).clamp(0.77,1.24)}
     fn arc_scale(&self)->f32{(height(self.screen) as f32/1080.).min(width(self.screen) as f32/1480.).min(1.55)}
     fn arc_h(&self)->i32{(986.*self.arc_scale()).round() as i32}
     fn distance(&self,i:usize)->f32{self.page as f32+i as f32-self.scroll.at}
-    fn pitch(&self)->i32{if self.wide(){self.px(148.*self.unit())}else{self.px(113.)}}
+    fn compact_count(&self)->usize{
+        self.available().min(((height(self.screen)-self.px(130.))/self.pitch()).clamp(1,4) as usize)
+    }
+    fn pitch(&self)->i32{if self.wide(){self.px(150.*self.unit())}else{self.px(113.)}}
+    fn index_before_expand(&self,p:POINT)->usize{
+        self.hot.unwrap_or_else(||((p.y-self.area.top).max(0)/self.pitch()) as usize)
+    }
     fn index(&self,p:POINT)->Option<usize>{
         if !contains(self.area,p){return None;}
         if self.wide(){
+            if !self.arc(){
+                let i=((p.y-self.area.top)/self.pitch()) as usize;
+                return (i<self.visible).then_some(i);
+            }
             return (0..self.visible).find(|&i|{
                 let r=self.slot(i);
                 self.distance(i).abs()<=2.35 && p.y>=self.area.top+r.top && p.y<self.area.top+r.bottom &&
@@ -399,6 +559,12 @@ impl Rail {
         let z=self.lift[i].v;
         let at=(self.reveal.v*(1.+0.07*i as f32)-0.07*i as f32).clamp(0.,1.);
         if self.wide(){
+            if !self.arc(){
+                let k=self.unit();
+                let w=(165.+17.*z)*k;
+                let h=(112.+13.*z)*k;
+                return rect(self.px((18.+5.*z-(1.-at)*210.)*k),self.pitch()*i as i32+(self.pitch()-self.px(h))/2,self.px(w),self.px(h));
+            }
             let k=self.arc_scale();
             let d=self.distance(i);
             let v=d.abs().min(2.5);
@@ -407,7 +573,13 @@ impl Rail {
             let h=(227.+8.*z)*f*k;
             let center=self.arc_h() as f32*0.5+k*d.signum()*(244.*v-24.*v*v+90.*(v-2.).max(0.));
             let left=(26.+96.*(1.-(v*0.5).powi(2)).max(0.)+7.*z-(1.-at)*554.)*k;
-            return rect(left.round() as i32,(center-h*0.5).round() as i32,w.round() as i32,h.round() as i32);
+            let t=self.spread.v;
+            let start_y=self.arc_h() as f32*0.5+self.pitch() as f32*(self.page as f32+i as f32+0.5-self.compact_count() as f32*0.5);
+            let mix=|a:f32,b:f32|a+(b-a)*t;
+            let w=mix(self.px(165.+17.*z) as f32*self.unit(),w);
+            let h=mix(self.px(112.+13.*z) as f32*self.unit(),h);
+            return rect(mix(self.px((18.+5.*z)*self.unit()) as f32,left).round() as i32,
+                (mix(start_y,center)-h*0.5).round() as i32,w.round() as i32,h.round() as i32);
         }
         let w=111.+z*20.;
         rect(self.px(16.+5.*z-(1.-at)*96.),self.pitch()*i as i32+self.px(16.-6.*z),self.px(w),self.px(72.+12.*z))
@@ -415,14 +587,17 @@ impl Rail {
     fn show(&mut self){
         if self.blocked{return;}
         self.scan();
+        if self.groups.first().is_some_and(|g|g[0].id.0==unsafe{GetForegroundWindow()}){self.apply(false);}
+        self.spread=Spring::default();self.expanded=false;self.closing=false;
         self.open=true;
         self.page=0;
         self.reset_scroll();
+        timer(self.host,CLOSE,240);
         self.tick=Instant::now();
         self.animate();
     }
     fn reset_scroll(&mut self){
-        let pos=if self.wide() && self.groups.len()>=3{1.}else{0.};
+        let pos=if self.arc() && self.available()>=3{1.}else{0.};
         self.scroll=Scroll{at:pos,goal:pos,velocity:0.};
     }
     fn animate(&mut self){
@@ -432,29 +607,35 @@ impl Rail {
         self.tick=Instant::now();
         let snap=!crate::flyout::motion();
         let mut more=self.reveal.step(!self.closing,dt,snap);
-        if self.wide(){more|=self.scroll.step(dt,snap);}
+        if self.arc(){
+            more|=self.scroll.step(dt,snap);
+            more|=self.spread.step(true,dt,snap);
+        }
         for (i,f) in self.lift.iter_mut().enumerate(){
             more|=f.step(!self.closing && self.hot==Some(i),dt,snap);
         }
-        if self.closing && self.reveal.v==0. {self.collapse();return;}
+        if self.closing && self.reveal.v==0. {
+            self.collapse();
+            return;
+        }
         self.paint();
         if more {timer(self.host,REVEAL,15);}else{cancel(self.host,REVEAL);self.scratch=None;}
     }
     fn paint(&mut self){
         if !self.open {return;}
         use crate::overview::{panel,label};
-        let count=self.groups.len();
+        let base=self.base();self.first=base;let count=self.groups.len()-base;
         let max=if self.wide(){
             if !self.flat && self.scene.is_none() && count>0{self.scene=unsafe{Scene::new(self.host)};self.flat=self.scene.is_none();}
             let end=count.saturating_sub(1) as f32;
             self.scroll.goal=self.scroll.goal.clamp(0.,end);
             self.scroll.at=self.scroll.at.clamp(0.,end);
             self.page=(self.scroll.at.round() as usize).saturating_sub(2);
-            LIMIT
+            if self.arc(){LIMIT}else{self.compact_count()}
         }else{((height(self.screen)-self.px(164.))/self.pitch()).clamp(1,4) as usize};
         self.visible=count.min(max);
         self.page=self.page.min(count.saturating_sub(self.visible));
-        let entries=&self.groups[self.page..self.page+self.visible];
+        let entries=&self.groups[base+self.page..base+self.page+self.visible];
         if !self.sources.iter().copied().eq(entries.iter().map(|g|g[0].id)){
             let mut i=self.sources.len();
             while i>0 {
@@ -508,9 +689,9 @@ impl Rail {
             }
             self.icons.push((id,pix));
         }
-        let h=if wide{self.arc_h()}else{self.pitch()*self.visible.max(1) as i32};
-        let w=if wide{(564.*self.arc_scale()).ceil() as i32}else{self.px(156.)};
-        let badge_w=(140.*self.arc_scale()) as i32+side;
+        let h=if self.arc(){self.arc_h()}else{self.pitch()*self.visible.max(1) as i32};
+        let w=if self.arc(){(564.*self.arc_scale()).ceil() as i32}else if wide{self.px(221.*self.unit())}else{self.px(156.)};
+        let badge_w=if self.arc(){(140.*self.arc_scale()) as i32+side}else{self.px(30.*self.unit())+side};
         // DWM composites live previews above the host. Keep application icons on
         // a small click-through owned window, destroyed when the rail folds.
         if wide && self.overlay.is_none(){
@@ -522,7 +703,7 @@ impl Rail {
         self.area=rect(self.screen.left,self.screen.top+(height(self.screen)-h)/2,w,h);
         let Some(mut sf)=self.scratch.take().filter(|s|s.w==w as u32 && s.h==h as u32)
             .or_else(||gfx::Surface::new(w as u32,h as u32)) else{self.collapse();return};
-        if wide {
+        if self.arc() {
             // Leave the outside of the arc click-through while keeping the
             // approach from the left edge and the gaps between cards navigable.
             let bytes=sf.bytes();
@@ -539,7 +720,7 @@ impl Rail {
             panel(&mut pm,rect(5,h/2-18,w-10,36),16.,[25,29,40,220]);
             label(&mut pm,if crate::i18n::lang()==crate::i18n::Lang::ZhCn{"暂无可调度窗口"}else{"No windows"},w/2,h/2,13,w-14);
         }
-        for (i,g) in self.groups.iter().skip(self.page).take(self.visible).enumerate(){
+        for (i,g) in self.groups.iter().skip(base+self.page).take(self.visible).enumerate(){
             let e=&g[0];
             let r=self.slot(i);
             let z=self.lift[i].v;
@@ -547,11 +728,16 @@ impl Rail {
             let lean=if wide{1.-0.58*z}else{1.-0.88*z};
             let fan=self.sources.iter().position(|&id|id==e.id);
             let projected=fan.is_some_and(|j|self.thumbs[j].plane.is_some());
-            let dist=self.distance(i);
-            let tilt=if projected{-dist.clamp(-1.6,1.6)*8.5*self.arc_scale()*lean}else{0.};
+            let compact_d=(self.page+i) as f32-(self.compact_count() as f32-1.)*0.5;
+            let dist=if self.arc(){compact_d+(self.distance(i)-compact_d)*self.spread.v}else{compact_d};
+            let tilt=if projected{-dist.clamp(-1.6,1.6)*(4.5+4.*self.spread.v)*self.arc_scale()*lean}else{0.};
             let depth=if projected{(0.115+0.045*dist.abs().min(2.))*lean}else{0.};
             let reveal=(self.reveal.v*(1.+0.07*i as f32)-0.07*i as f32).clamp(0.,1.);
-            let reveal=if wide{reveal*((2.5-dist.abs())*2.).clamp(0.,1.)}else{reveal};
+            let reveal=if self.arc(){
+                let start=if i+self.page<self.compact_count(){1.}else{0.};
+                let end=((2.5-self.distance(i).abs())*2.).clamp(0.,1.);
+                reveal*(start+(end-start)*self.spread.v)
+            }else{reveal};
             let a=|alpha:f32|(alpha*reveal) as u8;
             let scale=(width(r) as f32/width(e.bounds) as f32).min(height(r) as f32/height(e.bounds) as f32);
             let tw=((width(e.bounds) as f32*scale) as i32).max(if wide{44}else{BANDS as i32});
@@ -645,18 +831,40 @@ impl Rail {
             self.flat=true;self.thumbs.clear();self.sources.clear();self.scene=None;
             self.paint();return;
         }
-        if self.scroll.velocity!=0. || self.reveal.speed!=0. || self.lift.iter().any(|l|l.speed!=0.) {self.scratch=Some(sf);}
+        if self.spread.speed!=0. || self.scroll.velocity!=0. || self.reveal.speed!=0. || self.lift.iter().any(|l|l.speed!=0.) {self.scratch=Some(sf);}
         unsafe{let _=ShowWindow(self.host,SW_SHOWNOACTIVATE);}
+    }
+    fn wallpaper(&mut self,focus:bool){
+        if self.blocked || !self.engaged || self.drag.is_some(){return;}
+        self.follow=None;
+        for t in [FOLLOW,RETURN,START]{cancel(self.host,t);}
+        self.sync_sidebar();
+        if let Some(id)=self.peek.take(){
+            if id.marked() && select(&mut self.groups,id,false){
+                self.flight=Flight::sweep(self.screen,&self.groups[0],true);
+                if self.flight.is_some(){timer(self.host,MOTION,16);}
+                self.apply(focus);
+            }
+            return;
+        }
+        let Some(group)=self.groups.first_mut() else{return;};
+        if !group.iter().all(|e|e.id.valid() && !e.id.marked() && unsafe{eligible(e.id.0) && !IsIconic(e.id.0).as_bool()}){return;}
+        self.flight=Flight::sweep(self.screen,group,false);
+        if self.flight.is_some(){timer(self.host,MOTION,16);}
+        for e in group.iter_mut(){e.remember();e.id.park();}
+        if group.iter().all(|e|e.id.marked()){self.peek=Some(group[0].id);}
+        else{for e in group.iter(){e.restore();}}
     }
     fn apply(&mut self,focus:bool) {
         if self.blocked || self.groups.is_empty() || !self.groups[0][0].id.valid(){return;}
         let active=self.groups[0][0].id;
         if unsafe{IsIconic(active.0).as_bool()} && !active.marked(){return;}
+        self.peek=None;
         self.engaged=true;
-        for e in self.groups[0].iter().rev(){e.id.release();}
+        for e in self.groups[0].iter().rev(){e.restore();}
         if focus && active.valid(){shell::activate(active.0);}
-        for g in self.groups.iter().skip(1){
-            for e in g {e.id.park();}
+        for g in self.groups.iter_mut().skip(1){
+            for e in g {e.remember();e.id.park();}
         }
     }
     fn choose(&mut self,id:Id,join:bool,slot:usize){
@@ -665,7 +873,7 @@ impl Rail {
         if self.groups.iter().flatten().any(|e|!e.id.valid()) {self.show();return;}
         let from=self.slot(slot);
         if self.wide(){self.page=0;self.scroll=Scroll::default();}
-        let to=self.slot(1);
+        let to=self.slot(0);
         let offset=|r:RECT|rect(r.left,r.top+self.area.top-self.screen.top,width(r),height(r));
         let old=self.groups.first().map(|g|g[0].clone());
         let id=if !join && self.groups.first().is_some_and(|g|g[0].id==id && g.len()>1) {
@@ -692,23 +900,30 @@ impl Rail {
             }
         }
         self.apply(true);
-        self.hot=None;self.page=0;self.scroll=Scroll::default();self.animate();
+        self.hot=None;self.page=0;self.scroll=Scroll::default();self.closing=true;self.animate();
     }
     fn follow(&mut self){
         let Some(id)=self.follow.take() else{return};
-        if self.groups.first().is_some_and(|g|g[0].id==id) && !id.marked(){return;}
-        if self.blocked || !self.engaged || !id.valid() || unsafe{GetForegroundWindow()}!=id.0
-            || crate::desktop_slide::active() || crate::desktop_slide::recent(){return;}
+        if self.peek.is_none() && self.engaged && self.groups.first().is_some_and(|g|g[0].id==id) && !id.marked(){return;}
+        if self.blocked || !id.valid() || unsafe{GetForegroundWindow()}!=id.0{return;}
+        if crate::desktop_slide::active() || crate::desktop_slide::recent(){
+            self.follow=Some(id);timer(self.host,FOLLOW,450);return;
+        }
         self.scan();
         if self.groups.first().is_some_and(|g|g[0].id==id){
             self.apply(false);
-            if self.open {self.paint();}
+            self.hot=None;self.sync_sidebar();
         }
     }
     fn event(&mut self,msg:u32,wp:usize){
         if self.blocked{return;}
         let p=cursor();
         match msg{
+            WALLPAPER if wp==SERIAL.load(Ordering::Relaxed) && crate::is_desktop(unsafe{GetForegroundWindow()})
+                && !crate::desktop_slide::active() && !crate::desktop_raised() && !crate::overview::awake()=>{
+                self.scan();
+                self.wallpaper(true);
+            }
             WM_MOUSEMOVE=>{
                 cancel(self.host,CLOSE);
                 unsafe{
@@ -725,8 +940,17 @@ impl Rail {
             WM_TIMER=>{
                 cancel(self.host,wp);
                 match wp {
-                    EDGE if !self.open && contains(self.area,p)=>self.show(),
-                    CLOSE if self.drag.is_none() && (!contains(self.area,p) || (self.wide() && unsafe{WindowFromPoint(p)}!=self.host))=>{self.closing=true;self.animate();}
+                    START=>self.begin(),
+                    RETURN if self.peek.is_none() && self.engaged && !self.blocked && self.drag.is_none()=>{
+                        if self.groups.first().is_some_and(|g|g.iter().all(|e|!e.id.valid())) &&
+                           crate::is_desktop(unsafe{GetForegroundWindow()}) && !crate::desktop_slide::active() && !crate::desktop_slide::recent(){
+                            self.scan();
+                            if self.groups.first().is_some_and(|g|g[0].id.marked()){self.apply(true);}
+                            if self.open{self.paint();}
+                        }
+                    }
+                    EDGE if !self.open && !self.outside(p)=>self.show(),
+                    CLOSE if self.open && self.drag.is_none() && self.outside(p)=>self.sync_sidebar(),
                     REVEAL=>self.animate(),
                     FOLLOW=>self.follow(),
                     MOTION=>{
@@ -739,10 +963,10 @@ impl Rail {
             WM_LBUTTONDOWN=>{
                 if !self.open {self.show();return;}
                 if !self.wide() && p.y<self.area.top+self.px(9.) && self.page>0 {self.page-=1;self.paint();return;}
-                if !self.wide() && p.y>=self.area.bottom-self.px(9.) && self.page+self.visible<self.groups.len(){self.page+=1;self.paint();return;}
+                if !self.wide() && p.y>=self.area.bottom-self.px(9.) && self.page+self.visible<self.available(){self.page+=1;self.paint();return;}
                 if let Some(i)=self.index(p){
                     if self.wide(){self.scroll.goal=self.scroll.at;self.scroll.velocity=0.;}
-                    let id=self.groups[self.page+i][0].id;
+                    let Some(id)=self.groups.get(self.first+self.page+i).map(|g|g[0].id) else{return;};
                     self.drag=Some((id,p));unsafe{SetCapture(self.host);}
                 }
             }
@@ -761,13 +985,21 @@ impl Rail {
             WM_CAPTURECHANGED=>{self.drag=None;if self.open && !contains(self.area,p){timer(self.host,CLOSE,320);}}
             WM_RBUTTONUP if self.open=>{
                 if let Some(i)=self.index(p) {
-                    let id=self.groups[self.page+i][0].id;
+                    let Some(id)=self.groups.get(self.first+self.page+i).map(|g|g[0].id) else{return;};
                     if split(&mut self.groups,id){self.apply(true);self.paint();}
                 }
             }
             WM_MOUSEWHEEL if self.open && self.drag.is_none()=>{
                 if self.wide(){
-                    self.scroll.wheel((wp>>16) as i16,self.groups.len());
+                    let count=self.available();
+                    if count==0{return;}
+                    if !self.expanded{
+                        self.expanded=true;
+                        let anchor=self.index_before_expand(p).min(count-1);
+                        self.scroll=Scroll{at:anchor as f32,goal:anchor as f32,velocity:0.};
+                        self.lift=Default::default();
+                    }
+                    self.scroll.wheel((wp>>16) as i16,count);
                     self.closing=false;
                     self.hot=None;
                     self.animate();
@@ -785,6 +1017,8 @@ pub fn event(h:HWND,msg:u32,wp:usize){
 }
 pub fn off(){
     if !enabled(){return;}
+    TRACK_TAP.store(false,Ordering::Relaxed);SERIAL.fetch_add(1,Ordering::Relaxed);DOWN.take();
+    crate::genie::stage_edge(HWND::default());
     drop(RAILS.take());
     recover();
 }
@@ -802,29 +1036,97 @@ pub fn toggle(){
     if enabled(){off();return;}
     let rails=std::iter::once(display::Display::primary()).chain(display::secondary()).filter_map(Rail::new).collect();
     RAILS.set(rails);
+    TRACK_TAP.store(enabled(),Ordering::Relaxed);
+    RAILS.with(|v|if let Some(r)=v.borrow().first(){crate::genie::stage_edge(r.host);});
+    RAILS.with(|v|for r in v.borrow().iter(){timer(r.host,START,100);});
+}
+// A work-area change (including our own taskbar reservation) is not a
+// request to disable Stage. Rebuild only after a real topology or DPI change.
+pub fn displays_settled(){
+    if !enabled(){return;}
+    let screens=std::iter::once(display::Display::primary()).chain(display::secondary()).collect::<Vec<_>>();
+    let matches=RAILS.with(|v|{
+        let rails=v.borrow();
+        rails.len()==screens.len() && screens.iter().all(|d|rails.iter().any(|r|
+            r.screen==d.rect && (r.scale-(d.scale as f32).clamp(0.8,2.5)).abs()<0.001))
+    });
+    if !matches{off();toggle();}
+}
+fn covers_monitor(window:RECT,screen:RECT)->bool{
+    // DWM can report a border just outside the monitor or round at scaled DPI.
+    (window.left-screen.left).abs()<=12 && (window.top-screen.top).abs()<=12 &&
+    (window.right-screen.right).abs()<=12 && (window.bottom-screen.bottom).abs()<=12
 }
 pub fn fullscreen(screen:Option<RECT>){
+    if !enabled(){return;}
+    let fg=unsafe{GetForegroundWindow()};
     RAILS.with(|v|for r in v.borrow_mut().iter_mut(){
-        let blocked=screen==Some(r.screen);
-        if blocked!=r.blocked {
-            r.blocked=blocked;r.flight=None;r.follow=None;
-            cancel(r.host,MOTION);cancel(r.host,FOLLOW);
-            r.collapse();
+        let full=screen.is_some_and(|b|covers_monitor(b,r.screen));
+        if full {
+            if shell::window_pid(fg)!=std::process::id(){r.full_owner=Some(Id(fg,shell::window_pid(fg)));}
+        }else if let Some(id)=r.full_owner{
+            // A full-screen video may continue on one monitor while the user
+            // works on the other. Forget it once it exits or loses that screen.
+            let mut b=RECT::default();
+            let replaced=unsafe{GetWindowRect(fg,&mut b).is_ok() &&
+                contains(r.screen,POINT{x:b.left+width(b)/2,y:b.top+height(b)/2}) &&
+                shell::window_pid(fg)!=std::process::id()};
+            let mut cloaked=0u32;
+            if replaced || !id.valid() || unsafe{
+                !IsWindowVisible(id.0).as_bool() || IsIconic(id.0).as_bool() ||
+                GetWindowLongPtrW(id.0,GWL_STYLE)&WS_CAPTION.0 as isize==WS_CAPTION.0 as isize ||
+                GetWindowRect(id.0,&mut b).is_err() || !covers_monitor(b,r.screen) ||
+                (DwmGetWindowAttribute(id.0,DWMWA_CLOAKED,&mut cloaked as *mut u32 as *mut _,4).is_ok() && cloaked!=0)
+            }{r.full_owner=None;}
+        }
+        r.block(full || r.full_owner.is_some());
+        // Reuse the regular desktop refresh if a resize lost WM_MOUSELEAVE.
+        if r.open && !r.closing && r.drag.is_none() && r.outside(cursor()){
+            r.sync_sidebar();
         }
     });
 }
+// A dock click should restore just the selected workspace, even when the
+// dock icon owns several windows that were deliberately split apart.
+pub fn activate_parked(h:HWND)->bool{
+    if !parked(h){return false;}
+    RAILS.with(|rails|{
+        let mut rails=rails.borrow_mut();
+        let id=Id(h,shell::window_pid(h));
+        for rail in rails.iter_mut(){
+            if rail.blocked || !rail.engaged || !id.marked(){continue;}
+            if !rail.groups.iter().flatten().any(|e|e.id==id){continue;}
+            rail.scan();
+            let previous=rail.groups.first().and_then(|g|g.first()).filter(|e|!e.id.marked()).cloned();
+            if !select(&mut rail.groups,id,false){return false;}
+            let side=rect(rail.px(8.),height(rail.screen)/2-rail.px(48.),rail.px(146.),rail.px(96.));
+            rail.flight=Flight::start(rail.screen,side,side,previous.as_ref(),&rail.groups[0][0]);
+            if rail.flight.is_some(){timer(rail.host,MOTION,16);}
+            rail.follow=None;cancel(rail.host,FOLLOW);
+            rail.apply(true);
+            rail.hot=None;
+            if rail.open{rail.closing=true;rail.animate();}
+            return true;
+        }
+        false
+    })
+}
 pub fn foreground(h:HWND){
     if !enabled(){return;}
+    if crate::is_desktop(h){
+        RAILS.with(|v|for r in v.borrow().iter(){if r.engaged {timer(r.host,RETURN,180);}});
+        return;
+    }
     let mut b=RECT::default();
     unsafe{
         if !eligible(h) || IsIconic(h).as_bool() || GetWindowRect(h,&mut b).is_err(){return;}
     }
     let p=POINT{x:b.left+width(b)/2,y:b.top+height(b)/2};
     RAILS.with(|v|for r in v.borrow_mut().iter_mut(){
-        if r.engaged && !r.blocked && contains(r.screen,p) && r.drag.is_none()
-            && !r.groups.first().is_some_and(|g|g[0].id.0==h && g[0].id.valid() && !g[0].id.marked()){
+        if !r.blocked && contains(r.screen,p) && r.drag.is_none()
+            && !(r.engaged && r.groups.first().is_some_and(|g|g[0].id.0==h && g[0].id.valid() && !g[0].id.marked())){
             r.follow=Some(Id(h,shell::window_pid(h)));
-            timer(r.host,FOLLOW,130);
+            timer(r.host,FOLLOW,82);
         }
     });
 }
@@ -832,6 +1134,7 @@ pub fn moved(h:HWND){
     if !enabled(){return;}
     let p=cursor();
     RAILS.with(|v|for r in v.borrow_mut().iter_mut(){
+        if r.open && !r.blocked{r.sync_sidebar();}
         if r.engaged && !r.blocked && contains(r.screen,p) && p.x<r.screen.left+r.px(24.)
             && split(&mut r.groups,Id(h,shell::window_pid(h))){
             r.apply(true);
@@ -844,7 +1147,53 @@ pub fn moved(h:HWND){
 #[cfg(test)]
 mod tests{
     use super::*;
-    fn fake(n:usize)->Entry{Entry{id:Id(HWND(n as *mut _),n as u32),bounds:rect(80,50,800,600),title:n.to_string()}}
+    fn fake(n:usize)->Entry{Entry{id:Id(HWND(n as *mut _),n as u32),bounds:rect(80,50,800,600),app:n.to_string(),layout:None,title:n.to_string()}}
+    #[test]
+    fn wallpaper_click_rejects_drag_and_hold(){
+        let p=POINT{x:-200,y:34};
+        assert!(click(p,p,100));
+        assert!(!click(p,POINT{x:-210,..p},100));
+        assert!(!click(p,p,620));
+    }
+    #[test]
+    #[ignore]
+    fn wallpaper_probe(){
+        unsafe{
+            use windows::Win32::System::Com::*;
+            CoInitializeEx(None,COINIT_APARTMENTTHREADED).ok().unwrap();
+            for d in std::iter::once(display::Display::primary()).chain(display::secondary()){
+                for i in 1..10{
+                    for j in 1..10{
+                        let p=POINT{x:d.rect.left+width(d.rect)*i/10,y:d.rect.top+height(d.rect)*j/10};
+                        if blank(p){println!("wallpaper {},{} {}",p.x,p.y,crate::class_of(WindowFromPoint(p)));CoUninitialize();return;}
+                    }
+                }
+            }
+            CoUninitialize();
+            panic!("No exposed wallpaper detected");
+        }
+    }
+    #[test]
+    fn fullscreen_matches_only_its_monitor(){
+        let screen=rect(-1920,0,1920,1080);
+        assert!(covers_monitor(screen,screen));
+        assert!(covers_monitor(rect(-1928,-8,1936,1096),screen));
+        assert!(!covers_monitor(rect(0,0,1920,1080),screen));
+        assert!(!covers_monitor(rect(-1920,30,1920,990),screen));
+    }
+    #[test]
+    fn auto_group_respects_split_and_profiles(){
+        let mut gs=Vec::new();
+        let list=||{let mut v=vec![fake(1),fake(2),fake(3)];v[1].app="1".into();v[2].app="1#profile:b".into();v};
+        reconcile(&mut gs,list());
+        assert_eq!((gs.len(),gs[0].len()),(2,2));
+        assert!(split(&mut gs,fake(2).id));
+        reconcile(&mut gs,list());
+        assert_eq!(gs.len(),3);
+        assert!(select(&mut gs,fake(3).id,true));
+        reconcile(&mut gs,list());
+        assert_eq!((gs.len(),gs[0].len()),(2,2));
+    }
     #[test]
     fn split_merge_and_reused_handles(){
         let mut gs=Vec::new();
@@ -931,7 +1280,7 @@ mod tests{
                     SendMessageW(h,WM_SETICON,WPARAM(ICON_BIG as usize),LPARAM(icon.0 as isize));
                 }
                 let _=ShowWindow(h,SW_SHOWNOACTIVATE);
-                list.push(Entry{id:Id(h,shell::window_pid(h)),bounds,title:format!("Stage test {}",i+1)});
+                list.push(Entry{id:Id(h,shell::window_pid(h)),bounds,app:i.to_string(),layout:None,title:format!("Stage test {}",i+1)});
             }
             let mut msg=MSG::default();
             let mut pump=|ms:u128|{
@@ -970,13 +1319,58 @@ mod tests{
                 println!("idle {:.3}s CPU {:.3}ms messages {}",start.elapsed().as_secs_f32(),(cpu()-before) as f64/10000.,n);
             }
             reconcile(&mut r.groups,list);
+            r.apply(false);pump(80);
+            assert_eq!(r.available(),clients.len()-1);
+            assert!(select(&mut r.groups,clients[1].id,true));
+            r.apply(false);pump(80);
+            r.wallpaper(false);pump(80);
+            assert_eq!(r.available(),r.groups.len());
+            assert!(clients.iter().all(|e|e.id.marked()));
+            r.wallpaper(false);pump(80);
+            assert!(clients[..2].iter().all(|e|!e.id.marked() && !IsIconic(e.id.0).as_bool()));
+            assert!(split(&mut r.groups,clients[1].id));
+            r.apply(false);pump(80);
+            assert!(r.groups[1][0].id.marked());
+            assert!(r.groups[1][0].layout.is_some());
+            // Test native placement drift without moving any user window.
+            let parked=&r.groups[1][0];
+            let mut altered=parked.layout.unwrap();
+            altered.rcNormalPosition.left+=47;
+            altered.rcNormalPosition.right+=47;
+            altered.showCmd=SW_SHOWMINNOACTIVE.0 as u32;
+            SetWindowPlacement(parked.id.0,&altered).unwrap();
+            parked.restore();pump(80);
+            let mut actual=RECT::default();
+            GetWindowRect(parked.id.0,&mut actual).unwrap();
+            assert_eq!(actual,parked.bounds);
+            assert!(!IsIconic(parked.id.0).as_bool());
+            println!("placement drift repaired");
+            r.apply(false);pump(50);
             r.open=true;r.reveal.v=1.;r.reset_scroll();
             r.paint();
             println!("projected={}",r.thumbs.iter().filter(|t|t.plane.is_some()).count());
             assert_eq!(r.thumbs.len(),r.visible);
             if r.wide(){assert!(r.thumbs.iter().all(|t|t.parts.len()==1));}
+            assert!(!r.sources.contains(&r.groups[0][0].id));
+            assert_eq!(r.sources[0],r.groups[1][0].id);
+            println!("active excluded, compact {}x{}",width(r.area),height(r.area));
             sample("visible");
+            r.sync_sidebar();
+            for _ in 0..42 {
+                if !r.open{break;}
+                r.tick=Instant::now()-std::time::Duration::from_millis(16);
+                r.animate();
+                pump(1);
+            }
+            assert!(!r.open && r.thumbs.is_empty() && r.overlay.is_none());
+            r.block(true);
+            assert!(!IsWindowVisible(r.host).as_bool());
+            r.block(false);cancel(r.host,START);
+            assert!(!r.open && width(r.area)<=10);
+            println!("auto-hide, full-screen suppression, edge restore OK");
+            r.open=true;r.reveal.v=1.;r.paint();
             if std::env::var_os("ARC_QUICK").is_some(){
+                r.expanded=true;r.spread.v=1.;
                 r.scroll.at=2.;r.scroll.goal=2.;r.paint();
                 let _=DwmFlush();pump(250);
                 let pm=gfx::capture_screen(r.area.left,r.area.top,width(r.area) as u32,height(r.area) as u32).unwrap();
@@ -984,14 +1378,15 @@ mod tests{
                 drop(r);for e in &clients{let _=DestroyWindow(e.id.0);}return;
             }
             if r.wide(){
+                assert!(!r.expanded);r.hot=Some(0);
                 let fg=GetForegroundWindow();
                 for delta in [-120i16,-120,-120,-120,-120,120,120,120,120,120]{
                     r.event(WM_MOUSEWHEEL,(delta as u16 as usize)<<16);
-                    r.scroll.step(0.016,true);r.paint();
+                    assert!(r.expanded);r.spread.step(true,0.016,true);r.scroll.step(0.016,true);r.paint();
                     let i=r.scroll.at as usize-r.page;
                     let dest=r.slot(i);
                     assert_eq!(r.index(POINT{x:r.area.left+dest.left+16,y:r.area.top+height(r.area)/2}),Some(i));
-                    assert_eq!(r.sources[i],r.groups[r.scroll.at as usize][0].id);
+                    assert_eq!(r.sources[i],r.groups[r.base()+r.scroll.at as usize][0].id);
                     pump(1);
                 }
                 println!("wheel round trip, focus unchanged={}",fg==GetForegroundWindow());
@@ -1031,6 +1426,7 @@ mod tests{
                 assert!(IsIconic(r.groups[1][0].id.0).as_bool());
                 if i==9 || i==79 {sample(&format!("switch {}",i+1));}
             }
+            assert!(!r.sources.contains(&r.groups[0][0].id));
             println!("80 switches in {:?}",now.elapsed());
             if std::env::var_os("STAGE_PREVIEW").is_some(){
                 r.scroll.at=2.;r.scroll.goal=2.;
@@ -1079,6 +1475,12 @@ mod tests{
             let _=ShowWindow(hwnd,SW_RESTORE);
             assert!(restored,"lost maximized state");
             pump(80);
+            let mut maximized=e.clone();
+            let _=ShowWindow(hwnd,SW_MAXIMIZE);pump(60);
+            maximized.remember();maximized.id.park();pump(100);
+            maximized.restore();pump(100);
+            assert!(IsZoomed(hwnd).as_bool());
+            let _=ShowWindow(hwnd,SW_RESTORE);pump(60);
             let warm=sample("maximize only");
             for _ in 0..25 {
                 let mut rail=Rail::new(d).unwrap();

@@ -20,6 +20,10 @@ If MacDock makes your Windows 11 desktop nicer, consider giving it a **⭐ Star*
 
 <p align="center"><img src="docs/cover.png" alt="MacDock — Native Liquid Glass Dock for Windows 11" width="600"></p>
 
+## V49.5 source preview
+
+The download above still installs V49.4.1. Building this branch adds automatic window groups, wallpaper clicks to clear and restore a workspace, and revised settings. It also fixes Windows-key search and an icon bounce that could continue after being disabled. [Changes and testing](docs/release-v49.5.md)
+
 ## V49.4.1 hotfix
 
 **Shut Down…** and **Restart…** now send a native Windows request after confirmation. If the request fails, the dock displays the system error. [Hotfix notes](docs/release-v49.4.1.md)

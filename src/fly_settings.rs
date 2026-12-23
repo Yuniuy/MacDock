@@ -18,6 +18,7 @@ use crate::{push, Ev};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Key {
+    Stage,
     IconSize,
     Magnify,
     AutoHide,
@@ -216,6 +217,7 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
             c.precipitation = mode.into();
             return changed;
         }
+        Key::Stage => Some(&mut c.stage_manager),
         Key::AutoHide => Some(&mut c.auto_hide),
         Key::Recents => Some(&mut c.show_recents),
         Key::WindowFan => Some(&mut c.window_fan),
@@ -268,7 +270,22 @@ pub fn reset_animations(c: &mut Config) {
 /// The settings in this window whose value differs from the default, with the default value.
 pub fn defaults_differing(c: &Config) -> Vec<(Key, f64)> {
     let d = Config::default();
-    ALL.iter().filter_map(|&k| {
+    let mut all=d.clone();
+    all.menu_bar=true;
+    all.ai_usage=true;
+    all.app_switcher=true;
+    let mut keys=Vec::new();
+    for pane in 0..PANES.len(){
+        for (_,rows) in pane_groups(pane,&all){
+            for row in rows{
+                match row{
+                    Row::Switch(k,_)|Row::Choice(k,..)|Row::Dropdown(k)=>keys.push(k),
+                    _=>{}
+                }
+            }
+        }
+    }
+    keys.into_iter().filter_map(|k| {
         let v = value_of(&d, k);
         (value_of(c, k) != v).then_some((k, v))
     }).collect()
@@ -300,6 +317,8 @@ enum Row {
 
 const ID_RESTART: u32 = 100;
 const ID_RESET_ALL: u32 = 103;
+const ID_OVERVIEW:u32=105;
+const ID_NOTICES:u32=106;
 const ID_WIDGETS: u32 = 104;
 const ID_CLOSE: u32 = 110;
 const ID_MIN: u32 = 111;
@@ -332,55 +351,67 @@ const SIDE_W: f32 = 168.0;
 /// "Windows on hover" showing, fits
 const PANE_H: f32 = 648.0;
 
+fn claude_login_present()->bool{
+    std::env::var_os("USERPROFILE").is_some_and(|h|
+        std::path::PathBuf::from(h).join(".claude").join(".credentials.json").is_file())
+}
+
 /// A page's groups: (title, rows); rows that do nothing in the current setup are left out.
 fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
     let mut v: Vec<(&'static str, Vec<Row>)> = Vec::new();
+    use Key::*;
+    use Row::Switch as S;
     match p {
         0 => {
-            let mut dock = vec![
-                Row::Switch(Key::AutoHide, "Automatically hide the dock"),
-                Row::Switch(Key::FullscreenReveal, "Show dock over full-screen apps"),
-                Row::Switch(Key::Recents, "Show recent apps"),
-                Row::Switch(Key::WindowFan, "Show an app's windows on hover"),
-            ];
-            dock.extend([
-                Row::Switch(Key::ClickCycles, "Click cycles through an app's windows"),
-                Row::Switch(Key::Downloads, "Show Downloads stack"),
-                Row::Switch(Key::Batteries, "Wireless device batteries"),
-                Row::Switch(Key::Badges, "Notification badges"),
-            ]);
-            dock.extend([
-                Row::Switch(Key::Genie, "Genie effect when minimizing"),
-                Row::Switch(Key::LaunchBounce, "Bounce icons while apps open"),
-                Row::Switch(Key::ReduceMotion, "Reduce motion"),
-            ]);
-            v.push(("", dock));
+            v.push(("Dock behavior",vec![
+                S(AutoHide,"Automatically hide the dock"),
+                S(FullscreenReveal,"Reveal Dock at the edge in full screen"),
+                S(SecondaryDocks,"Bottom dock on every monitor"),
+                S(WindowFan,"Preview windows on hover"),
+                S(ClickCycles,"Click cycles through an app's windows"),
+            ]));
+            v.push(("Dock items",vec![
+                S(Recents,"Show recent apps"), S(Downloads,"Show Downloads stack"),
+                S(Batteries,"Show battery when a supported device connects"), S(Badges,"Notification badges"),
+            ]));
+            v.push(("Animation",vec![
+                S(Genie,"Animate minimize and restore"),
+                S(LaunchBounce,"Bounce icons while apps open"), S(ReduceMotion,"Reduce motion"),
+            ]));
         }
         1 => {
-            let mut bar = vec![Row::Switch(Key::MenuBar, "Menu bar")];
+            let mut bar=vec![S(MenuBar,"Menu bar")];
             if c.menu_bar {
-                bar.push(Row::Switch(Key::BatteryPct, "Battery percentage"));
-                bar.push(Row::Switch(Key::TrayIcons, "Tray icons in the menu bar"));
-                bar.push(Row::Switch(Key::AiUsage, "AI usage in the menu bar"));
-                if c.ai_usage { bar.push(Row::Switch(Key::ClaudeOAuth, "Claude limits from your Claude login")); }
-                bar.push(Row::Switch(Key::MenuBarFullscreen, "Menu bar over full-screen apps"));
+                bar.push(S(MenuBarFullscreen,"Keep menu bar over non-exclusive full screen"));
+                bar.push(S(BatteryPct,"Battery percentage"));
+                bar.push(S(TrayIcons,"Background apps button"));
             }
-            v.push(("", bar));
-            v.push(("", vec![Row::Switch(Key::HideTaskbar, "Hide the Windows taskbar")]));
+            v.push(("Status area",bar));
+            if c.menu_bar {
+                let mut ai=vec![S(AiUsage,"AI usage in the menu bar")];
+                if c.ai_usage {
+                    ai.push(S(ClaudeOAuth,"Read limits from Claude Code login"));
+                }
+                v.push(("Usage tracking",ai));
+            }
+            v.push(("Windows taskbar",vec![S(HideTaskbar,"Hide the Windows taskbar")]));
         }
         2 => {
-            v.push(("", vec![Row::Choice(Key::Snow, "Precipitation", &EFFECT_NAMES)]));
-            v.push(("", vec![Row::Switch(Key::Widgets, "Desktop widgets")]));
-            let mut tab = vec![Row::Switch(Key::Switcher, "Mac-style Alt+Tab")];
-            if c.app_switcher {
-                tab.push(Row::Switch(Key::ThisScreen, "Alt+Tab: windows on this screen only"));
-                tab.push(Row::Switch(Key::PerWindow, "Alt+Tab: one entry per window"));
-                tab.push(Row::Switch(Key::AltBacktick, "Alt+` switches between an app's windows"));
-            }
-            v.push(("", tab));
-            v.push(("", vec![Row::Switch(Key::WinSpotlight, "Windows key opens Spotlight"), Row::Switch(Key::SpotlightHotkey, "Alt+Space opens Spotlight"), Row::Switch(Key::SecondaryDocks, "Bottom dock on every monitor")]));
+            v.push(("Window groups",vec![S(Stage,"Stage Manager")]));
+            v.push(("",vec![S(Widgets,"Desktop widgets")]));
+            v.push(("",vec![Row::Choice(Snow,"Precipitation",&EFFECT_NAMES)]));
         }
-        _ => v.push(("", vec![Row::Dropdown(Key::Language)])),
+        _ => {
+            v.push(("",vec![Row::Dropdown(Language)]));
+            v.push(("Search",vec![S(WinSpotlight,"Windows key opens Spotlight"),S(SpotlightHotkey,"Alt+Space opens Spotlight")]));
+            let mut tab=vec![S(Switcher,"Mac-style Alt+Tab")];
+            if c.app_switcher {
+                tab.push(S(ThisScreen,"Alt+Tab: windows on this screen only"));
+                tab.push(S(PerWindow,"Alt+Tab: one entry per window"));
+                tab.push(S(AltBacktick,"Alt+` switches between an app's windows"));
+            }
+            v.push(("Window switching",tab));
+        }
     }
     v
 }
@@ -404,6 +435,7 @@ fn font_name(index: usize) -> &'static str {
 }
 
 pub struct Settings {
+    claude_login:bool,
     cfg: Config,
     /// the restart-only settings as this process started with them
     started: [bool; 4],
@@ -415,7 +447,7 @@ pub struct Settings {
 
 impl Settings {
     pub fn new(cfg: &Config) -> Settings {
-        Settings { cfg: cfg.clone(), started: restart_state(cfg), confirm_reset: false, pane: 0 }
+        Settings { claude_login:claude_login_present(), cfg: cfg.clone(), started: restart_state(cfg), confirm_reset: false, pane: 0 }
     }
 
     /// The restart-only settings this process is actually running with.
@@ -652,6 +684,7 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::DockTintStrength => c.dock_tint_strength,
         Key::DockGap => c.dock_gap,
         Key::Snow => EFFECTS.iter().position(|x| *x == c.precipitation).unwrap_or(0) as f64,
+        Key::Stage => b(c.stage_manager),
         Key::AutoHide => b(c.auto_hide),
         Key::Recents => b(c.show_recents),
         Key::WindowFan => b(c.window_fan),
@@ -687,7 +720,8 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 48] = [
+const ALL: [Key; 49] = [
+    Key::Stage,
     Key::IconSize, Key::Magnify, Key::AutoHide, Key::Recents, Key::WindowFan, Key::Downloads, Key::Batteries, Key::Tiles, Key::Badges,
     Key::HideTaskbar, Key::MenuBar, Key::Widgets, Key::Switcher, Key::ThisScreen, Key::PerWindow, Key::AltBacktick, Key::WinSpotlight, Key::SpotlightHotkey, Key::BatteryPct, Key::AiUsage, Key::ClaudeOAuth,
     Key::TrayIcons, Key::SecondaryDocks, Key::Genie, Key::GenieMs, Key::MagnifySpeed, Key::HideDelay, Key::HideSpeed, Key::ReduceMotion,
@@ -768,6 +802,9 @@ pub(crate) fn traffic_lights(ui: &mut Ui, cy: f32) {
 }
 
 impl Content for Settings {
+    fn sync_settings(&mut self,c:&Config){
+        self.cfg=c.clone();
+    }
     fn width(&self) -> f32 {
         W
     }
@@ -787,9 +824,9 @@ impl Content for Settings {
     fn draw(&mut self, ui: &mut Ui) -> f32 {
         let cw = ui.w;
         traffic_lights(ui, TITLE_H / 2.0);
-        let ver = "Local".to_owned();
-        let vw = ui.text_w(&ver, 11.5, 400);
-        ui.text_mid(cw - vw, TITLE_H / 2.0, &ver, 11.5, 400, white(0x66), 0.0);
+        let ver = "MacDock";
+        let vw = ui.text_w(ver, 11.5, 400);
+        ui.text_mid(cw - vw, TITLE_H / 2.0, ver, 11.5, 400, white(0x66), 0.0);
         let top = TITLE_H + 14.0;
 
         // sidebar: one page at a time, like System Settings
@@ -820,18 +857,25 @@ impl Content for Settings {
         let pw = cw - x;
         ui.text(x + 4.0, top - 4.0, t(PANES[self.pane].0), 20.0, 700, white(0xF2), 0.0);
         let mut y = top + 34.0;
-        for (title, rows) in pane_groups(self.pane, &self.cfg.clone()) {
+        for (title, mut rows) in pane_groups(self.pane, &self.cfg) {
+            if matches!(rows.last(),Some(Row::Switch(Key::ClaudeOAuth,_))) && self.cfg.claude_usage_oauth && !self.claude_login{
+                rows.push(Row::Note("no Claude Code login"));
+            }
             y = self.group(ui, x, y, pw, title, &rows) + 16.0;
+            if matches!(rows.first(),Some(Row::Switch(Key::Widgets,_))) && self.cfg.desktop_widgets && self.started[1] {
+                button(ui, ID_WIDGETS, x, y, pw, t("Edit Widgets…"), false);
+                y+=44.;
+            }
         }
         let bw = (pw - 10.0) / 2.0;
         match self.pane {
             2 => {
-                button(ui, ID_WIDGETS, x, y, pw, t("Edit Widgets…"), false);
+                button(ui, ID_OVERVIEW, x, y, bw, t("Mission Control"), false);
+                button(ui, ID_NOTICES, x+bw+10., y, bw, t("Notification Center"), false);
                 y += 40.0;
             }
             3 => {
-                button(ui, ID_RESTART, x, y, bw, t("Restart Dock"), due);
-                y += 40.0;
+                if !due {button(ui, ID_RESTART, x, y, bw, t("Restart Dock"), false); y += 40.0;}
                 if self.confirm_reset {
                     button_red(ui, ID_RESET_ALL, x, y, bw, t("Click again to reset"));
                 } else {
@@ -926,7 +970,9 @@ impl Content for Settings {
             ID_ZOOM => return Cmd::Zoom,
             ID_RESTART => push(Ev::Settings(Change::Restart)),
             _ if (ID_PANE..ID_PANE + PANES.len() as u32).contains(&id) => self.pane = (id - ID_PANE) as usize,
-            ID_WIDGETS => push(Ev::Settings(Change::EditWidgets(usize::MAX))),
+            ID_OVERVIEW => crate::overview::open(),
+            ID_NOTICES => push(Ev::Notices),
+            ID_WIDGETS if self.cfg.desktop_widgets && self.started[1] => push(Ev::Settings(Change::EditWidgets(usize::MAX))),
             _ if (ID_CHOICE..ID_CHOICE + 10 * CHOICES.len() as u32).contains(&id) => {
                 let offset = id - ID_CHOICE;
                 self.set(CHOICES[(offset / 10) as usize], (offset % 10) as f64, true)
@@ -1025,7 +1071,8 @@ mod tests {
         apply(&mut c, Key::Language, 2.0);
         apply(&mut c, Key::ReduceMotion, 1.0);
         let diff = defaults_differing(&c);
-        assert_eq!(diff.len(), 4);
+        assert_eq!(diff.len(), 3);
+        assert!(!diff.iter().any(|(k,_)|*k==Key::IconSize));
         for (k, v) in diff {
             apply(&mut c, k, v);
         }
@@ -1043,6 +1090,39 @@ mod tests {
         assert_eq!(c.dock_gap, config::DOCK_GAP.1);
     }
 
+    #[test]
+    fn four_pages_route_every_switch(){
+        let mut c=Config::default();
+        c.menu_bar=true; c.ai_usage=true; c.app_switcher=true;
+        let mut seen=Vec::new();
+        for (page,count) in [12,7,2,6].into_iter().enumerate(){
+            let before=seen.len();
+            for (_,rows) in pane_groups(page,&c){
+                for row in rows{
+                    if let Row::Switch(k,_)=row{
+                        assert!(!seen.contains(&k),"{k:?}");
+                        assert_eq!(Settings::key_of(id_of(k)),Some(k));
+                        let mut copy=c.clone();
+                        let next=1.-value_of(&copy,k);
+                        assert!(apply(&mut copy,k,next),"{k:?}");
+                        assert_eq!(value_of(&copy,k),next);
+                        assert_eq!(restart_state(&copy)!=restart_state(&c),needs_restart(k));
+                        seen.push(k);
+                    }
+                }
+            }
+            assert_eq!(seen.len()-before,count);
+        }
+        assert_eq!(seen.len(),27);
+        for key in [Key::MenuBar,Key::AiUsage,Key::Switcher]{
+            apply(&mut c,key,0.);
+        }
+        for page in 0..4{
+            for (_,rows) in pane_groups(page,&c){
+                assert!(!rows.iter().any(|r|matches!(r,Row::Switch(Key::BatteryPct|Key::AiUsage|Key::ClaudeOAuth|Key::TrayIcons|Key::MenuBarFullscreen|Key::AltBacktick|Key::PerWindow|Key::ThisScreen,_))));
+            }
+        }
+    }
     #[test]
     fn precipitation_menu_matches_settings() {
         let mut c = Config::default();
@@ -1072,11 +1152,43 @@ mod tests {
     /// Render the window to target/settings.png and settings_id.png (cargo test snapshot -- --ignored).
     #[test]
     #[ignore]
+    fn rendered_controls_dispatch() {
+        let mut c=Config::default();
+        c.menu_bar=true; c.ai_usage=true; c.app_switcher=true; c.desktop_widgets=true;
+        let mut s=Settings::new(&c);
+        for page in 0..4{
+            s.click(ID_PANE+page,0.);
+            assert_eq!(s.pane,page as usize);
+            let (_,spots)=crate::flyout::pointer_preview(&mut s,1.25,None,None);
+            let hit=|id|assert_eq!(spots.iter().filter(|p|p.id==id && p.w>0. && p.h>0. && p.y+p.h<TITLE_H+14.+PANE_H).count(),1,"page {page} id {id}");
+            for (_,rows) in pane_groups(s.pane,&c){
+                for row in rows{
+                    if let Row::Switch(k,_)=row{
+                        hit(id_of(k));
+                        for want in [1.-value_of(&c,k),value_of(&c,k)]{
+                            s.click(id_of(k),0.);
+                            assert_eq!(s.value(k),want);
+                            let event=crate::EVENTS.with(|q|q.borrow_mut().pop());
+                            assert!(matches!(event,Some(Ev::Settings(Change::Set(key,n,true))) if key==k && n==want));
+                        }
+                    }
+                }
+            }
+            if page==2{
+                for id in [ID_WIDGETS,ID_OVERVIEW,ID_NOTICES,ID_CHOICE,ID_CHOICE+1,ID_CHOICE+2,ID_CHOICE+3]{hit(id);}
+            }
+            if page==3{
+                for id in [ID_RESTART,ID_RESET_ALL,ID_LANGUAGE]{hit(id);}
+            }
+        }
+    }
+    #[test]
+    #[ignore]
     fn snapshot() {
         for (lang, file) in [("en", "settings"), ("id", "settings_id"), ("zh-CN", "settings_zh_cn")] {
             crate::i18n::set(lang);
             let mut s = Settings::new(&Config::default());
-            s.cfg.menu_bar = false; // show the restart state
+            s.cfg.menu_bar=true; s.cfg.ai_usage=true; s.cfg.stage_manager=true;
             s.cfg.language = lang.into();
             let (w, h, px) = crate::flyout::snapshot(&mut s, 1.25);
             let path = format!(r"{}\target\{file}.png", env!("CARGO_MANIFEST_DIR"));

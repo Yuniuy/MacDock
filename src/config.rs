@@ -429,7 +429,7 @@ impl Config {
         b("AiUsage", &mut c.ai_usage);
         b("ClaudeUsageOAuth", &mut c.claude_usage_oauth);
         b("ShowRecents", &mut c.show_recents);
-        c.update_check = false; // Local builds never call the upstream updater.
+        b("YunineUpdateCheck", &mut c.update_check); // Never inherit opt-in for a different repository.
         b("WindowFan", &mut c.window_fan);
         b("WinKeySpotlight", &mut c.win_spotlight);
         b("SpotlightHotkey", &mut c.spotlight_hotkey);
@@ -562,7 +562,7 @@ impl Config {
             "IconOverrides": self.icon_overrides,
             "Recent": self.recent,
             "ShowRecents": self.show_recents,
-            "UpdateCheck": self.update_check,
+            "YunineUpdateCheck": self.update_check,
             "WindowFan": self.window_fan,
             "WinKeySpotlight": self.win_spotlight,
             "SpotlightHotkey": self.spotlight_hotkey,
@@ -754,6 +754,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn fork_updates_require_separate_consent(){
+        let mut value=Config::default().to_value();
+        value["AppsInDock"]=Value::Bool(true);
+        value["UpdateCheck"]=Value::Bool(true);
+        assert!(!Config::from_value(Some(value.clone())).unwrap().update_check);
+        value["YunineUpdateCheck"]=Value::Bool(true);
+        let cfg=Config::from_value(Some(value)).unwrap();
+        assert!(cfg.update_check && cfg.to_value()["YunineUpdateCheck"]==true);
+    }
     #[test]
     fn stage_is_opt_in_and_survives_clean_save(){
         assert!(!Config::default().stage_manager);

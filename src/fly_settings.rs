@@ -35,6 +35,7 @@ pub enum Key {
     Switcher,
     ThisScreen,
     PerWindow,
+    UpdateCheck,
     WinSpotlight,
     /// Alt+Space opens Spotlight (main.rs registers the hotkey)
     SpotlightHotkey,
@@ -234,6 +235,7 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::ThisScreen => Some(&mut c.switcher_this_screen),
         Key::PerWindow => Some(&mut c.switcher_per_window),
         Key::AltBacktick => Some(&mut c.alt_backtick),
+        Key::UpdateCheck => Some(&mut c.update_check),
         Key::WinSpotlight => Some(&mut c.win_spotlight),
         Key::SpotlightHotkey => Some(&mut c.spotlight_hotkey),
         Key::BatteryPct => Some(&mut c.battery_percent),
@@ -318,6 +320,7 @@ enum Row {
     Swatches(Key, &'static str),
 }
 
+const ID_CHECK: u32 = 116;
 const ID_RESTART: u32 = 100;
 const ID_RESET_ALL: u32 = 103;
 const ID_OVERVIEW:u32=105;
@@ -405,7 +408,7 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
             v.push(("Weather effects",vec![Row::Choice(Snow,"Mode",&EFFECT_NAMES)]));
         }
         _ => {
-            v.push(("",vec![Row::Dropdown(Language)]));
+            v.push(("",vec![Row::Dropdown(Language), S(UpdateCheck,"Automatically check GitHub for updates")]));
             v.push(("Search",vec![S(WinSpotlight,"Windows key opens Spotlight"),S(SpotlightHotkey,"Alt+Space opens Spotlight")]));
             let mut tab=vec![S(Switcher,"Mac-style Alt+Tab")];
             if c.app_switcher {
@@ -719,6 +722,7 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::ThisScreen => b(c.switcher_this_screen),
         Key::PerWindow => b(c.switcher_per_window),
         Key::AltBacktick => b(c.alt_backtick),
+        Key::UpdateCheck => b(c.update_check),
         Key::WinSpotlight => b(c.win_spotlight),
         Key::SpotlightHotkey => b(c.spotlight_hotkey),
         Key::BatteryPct => b(c.battery_percent),
@@ -740,7 +744,7 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 50] = [
+const ALL: [Key; 51] = [
     Key::StageSidebar,
     Key::Stage,
     Key::IconSize, Key::Magnify, Key::AutoHide, Key::Recents, Key::WindowFan, Key::Downloads, Key::Batteries, Key::Tiles, Key::Badges,
@@ -748,7 +752,7 @@ const ALL: [Key; 50] = [
     Key::TrayIcons, Key::SecondaryDocks, Key::Genie, Key::GenieMs, Key::MagnifySpeed, Key::HideDelay, Key::HideSpeed, Key::ReduceMotion,
     Key::Language, Key::InterfaceFont, Key::LaunchpadStyle, Key::Seasonal, Key::Snow, Key::LiveGlass, Key::LaunchBounce, Key::BounceUntilOpened,
     Key::DockTint, Key::DockTintColor, Key::DockTintStrength, Key::DockGap, Key::DockPosition, Key::MenuBarSolid,
-    Key::FullscreenReveal, Key::WindowPreview, Key::WindowDots, Key::ClickCycles, Key::MenuBarFullscreen,
+    Key::FullscreenReveal, Key::WindowPreview, Key::WindowDots, Key::ClickCycles, Key::MenuBarFullscreen, Key::UpdateCheck,
 ];
 
 fn id_of(k: Key) -> u32 {
@@ -1005,8 +1009,10 @@ impl Content for Settings {
                 y+=48.;
             }
             3=>{
-                ui.text(x+6.,y,t("MacDock"),12.5,600,(207,220,242,211),pw);
+                ui.text(x+6.,y,&format!("MacDock  {}",crate::update::VERSION),12.5,600,(207,220,242,211),pw);
                 y+=22.;
+                action(ui,ID_CHECK,x,y,pw,'\u{E895}',"Check for updates",false);
+                y+=48.;
                 if !due{action(ui,ID_RESTART,x,y,bw,'\u{E72C}',"Restart Dock",false);}
                 let bx=if due{x}else{x+bw+12.};
                 if self.confirm_reset{
@@ -1102,6 +1108,7 @@ impl Content for Settings {
             ID_CLOSE => return Cmd::Close,
             ID_MIN => return Cmd::Minimize,
             ID_ZOOM => return Cmd::Zoom,
+            ID_CHECK => crate::update::check(true),
             ID_RESTART => push(Ev::Settings(Change::Restart)),
             _ if (ID_PANE..ID_PANE + PANES.len() as u32).contains(&id) => self.pane = (id - ID_PANE) as usize,
             ID_OVERVIEW => crate::overview::open(),
@@ -1229,7 +1236,7 @@ mod tests {
         let mut c=Config::default();
         c.stage_manager=true; c.menu_bar=true; c.ai_usage=true; c.app_switcher=true;
         let mut seen=Vec::new();
-        for (page,count) in [12,7,3,6].into_iter().enumerate(){
+        for (page,count) in [12,7,3,7].into_iter().enumerate(){
             let before=seen.len();
             for (_,rows) in pane_groups(page,&c){
                 for row in rows{
@@ -1247,7 +1254,7 @@ mod tests {
             }
             assert_eq!(seen.len()-before,count);
         }
-        assert_eq!(seen.len(),28);
+        assert_eq!(seen.len(),29);
         for key in [Key::Stage,Key::MenuBar,Key::AiUsage,Key::Switcher]{
             apply(&mut c,key,0.);
         }
@@ -1318,7 +1325,7 @@ mod tests {
                 for id in [ID_WIDGETS,ID_OVERVIEW,ID_NOTICES,ID_CHOICE,ID_CHOICE+1,ID_CHOICE+2,ID_CHOICE+3]{hit(id);}
             }
             if page==3{
-                for id in [ID_RESTART,ID_RESET_ALL,ID_LANGUAGE]{hit(id);}
+                for id in [ID_CHECK,ID_RESTART,ID_RESET_ALL,ID_LANGUAGE]{hit(id);}
             }
         }
     }

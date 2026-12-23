@@ -6,6 +6,7 @@
 // the json! in config.rs writes out the whole config object: one more key than the default limit allows
 #![recursion_limit = "256"]
 
+mod update;
 mod backdrop;
 mod badges;
 mod config;
@@ -521,6 +522,7 @@ impl App {
                         if c.stage_manager!=stage::enabled(){self.dock.update_config(|cfg|cfg.stage_manager=stage::enabled());}
                         self.update_fullscreen();
                     }
+                    Key::UpdateCheck => update::enable(c.update_check),
                     Key::WinSpotlight => winkey::set(c.win_spotlight),
                     Key::SpotlightHotkey => {
                         if old.spotlight_hotkey!=c.spotlight_hotkey && !set_spotlight_hotkey(c.spotlight_hotkey){
@@ -1186,6 +1188,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     snow::sync(app.dock.config());
 
     hang::watch(hwnd);
+    update::start(app.dock.cfg.update_check);
     stage::set_sidebar(app.dock.cfg.stage_sidebar);
     if app.dock.cfg.stage_manager || std::env::args_os().any(|a|a=="--stage") {
         stage::startup();

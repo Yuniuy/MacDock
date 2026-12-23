@@ -1,4 +1,4 @@
-MacDock V49.4.1  |  Windows 11 x64  |  Yuniuy Public Fork
+MacDock V49.5  |  Windows 11 x64  |  Yuniuy Public Fork
 https://github.com/Yuniuy/MacDock
 ==================================================
 
@@ -14,10 +14,10 @@ FIRST RUN
 4. Try it out first. To launch at sign-in, open the top-left system menu and
    check "Open Dock at Login".
 
-STAGE (PREVIEW, OFF BY DEFAULT)
-• V49.5 source preview: enable Stage in Control Center or Settings > Desktop.
+STAGE (OFF BY DEFAULT)
+• Enable Stage in Control Center or Settings > Desktop.
   It immediately groups eligible windows by app on each display and minimizes
-  other groups. In the V49.4.1 download, management starts on first selection.
+  other groups.
 • Move to the middle of the left edge to reveal other groups. Move away to
   hide them. Scroll on landscape screens to expand into an arc. Portrait
   displays use compact pages. Click a preview to switch.
@@ -108,6 +108,6 @@ QUIT & RESTORE TASKBAR
   and delete the extracted folder. Local settings and notes live in
   %APPDATA%\MacDock-Preview-V2 — back up or remove as desired.
 
-Based on GodrezJr2/MacDock 0.8.4. V49.4.1 is this independent fork's release
+Based on GodrezJr2/MacDock 0.8.4. V49.5 is this independent fork's release
 number. Code license: LICENSE (MIT). Licenses for Inter, Plate Display, Plate
 Text, and Source Han Sans are included in the fonts folder.

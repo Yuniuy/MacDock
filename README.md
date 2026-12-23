@@ -1,4 +1,4 @@
-English | **[简体中文](README.zh-CN.md)** · **[便携版直接下载 (V49.4.1)](https://github.com/Yuniuy/MacDock/releases/download/v49.4.1/MacDock-V49.4.1-Windows-x64.zip)**
+English | **[简体中文](README.zh-CN.md)** · **[便携版直接下载 (V49.5)](https://github.com/Yuniuy/MacDock/releases/download/v49.5/MacDock-V49.5-Windows-x64.zip)**
 
 # MacDock · macOS-Style Liquid Glass Dock for Windows 11
 
@@ -10,7 +10,7 @@ English | **[简体中文](README.zh-CN.md)** · **[便携版直接下载 (V49.4
 
 Sweep your cursor across the dock and icons rise smoothly in a wave. When it snows, sweep across again to brush accumulated snow off the glass rim.
 
-**[Download Windows 11 x64 Portable · V49.4.1](https://github.com/Yuniuy/MacDock/releases/download/v49.4.1/MacDock-V49.4.1-Windows-x64.zip)** · [Release Notes & SHA-256](https://github.com/Yuniuy/MacDock/releases/tag/v49.4.1) · [Quick Start (EN)](docs/quick-start.en.txt) · [中文说明](README.zh-CN.md) · [Issues](https://github.com/Yuniuy/MacDock/issues)
+**[Download Windows 11 x64 Portable · V49.5](https://github.com/Yuniuy/MacDock/releases/download/v49.5/MacDock-V49.5-Windows-x64.zip)** · [Release Notes & SHA-256](https://github.com/Yuniuy/MacDock/releases/tag/v49.5) · [Quick Start (EN)](docs/quick-start.en.txt) · [中文说明](README.zh-CN.md) · [Issues](https://github.com/Yuniuy/MacDock/issues)
 
 Download the ZIP above, right-click and choose **Extract All**, keep the `fonts` folder alongside the executable, and double-click **`macdock.exe`**. GitHub's green **Code** button downloads source code, not the ready-to-run build. To adjust an individual app's icon size or swap its icon image, double-click **`IconTool.exe`** in the extracted folder.
 
@@ -20,9 +20,9 @@ If MacDock makes your Windows 11 desktop nicer, consider giving it a **⭐ Star*
 
 <p align="center"><img src="docs/cover.png" alt="MacDock — Native Liquid Glass Dock for Windows 11" width="600"></p>
 
-## V49.5 source preview
+## What's new in V49.5
 
-The download above still installs V49.4.1. Building this branch adds automatic window groups, wallpaper clicks to clear and restore a workspace, and revised settings. It also fixes Windows-key search and an icon bounce that could continue after being disabled. [Changes and testing](docs/release-v49.5.md)
+Enable **Stage** in Control Center or Settings → Desktop for automatic window groups. Click empty wallpaper to hide or restore the active group. This release also fixes Windows-key search and launch bounce. [Full changes and testing](docs/release-v49.5.md)
 
 ## V49.4.1 hotfix
 
@@ -30,7 +30,6 @@ The download above still installs V49.4.1. Building this branch adds automatic w
 
 ## What's new in V49.4
 
-- **Stage (preview)** — Open Control Center → **Stage**. Move to the middle of the left edge to see live window previews. On landscape displays, scroll through the arc and click to switch. The first selection minimizes other eligible windows on that display. Turn Stage off to restore them.
 - **Music** — Right-click the left media area to select a player for this session. Hover to expand playback controls. The dock, Control Center and music widget share your choice.
 - **Fixes** — More consistent glass during focus and wallpaper changes, fewer interruptions to track details, and localized window controls. [Full release notes](docs/release-v49.4.md)
 
@@ -45,7 +44,7 @@ Key changes focused on everyday Windows 11 usability:
 - Polished multi-language UI (automatically follows Windows language for English, Simplified Chinese, and Indonesian), improved everyday app compatibility, and added tray recall for minimized WeChat windows.
 - Improved multi-monitor dock layout, icon caching, and animation rendering.
 
-**V49.4.1** is this fork's release label (the underlying Rust crate version remains `0.8.4`). This build targets **Windows 11 x64** using Rust, Win32, and Direct3D 11.
+**V49.5** is this fork's release label (the underlying Rust crate version remains `0.8.4`). This build targets **Windows 11 x64** using Rust, Win32, and Direct3D 11.
 
 Feedback, bug reports, and contributions are welcome. If you repost or feature this project in a video or article, please link back to [this fork's GitHub repository](https://github.com/Yuniuy/MacDock) so readers can find the matching build.
 

@@ -1,10 +1,14 @@
-# MacDock V49.5 · Source preview / 源码预览
+# MacDock V49.5 · Windows 11 x64 · Portable / 便携版
+
+## Upgrade
+
+Quit the previous MacDock, extract the complete ZIP to a new folder and run **macdock.exe**. Keep the fonts folder beside it. MacDock reuses your local settings. No Windows restart is needed. If you use launch at login, check that it points to the new folder.
 
 ## Window management
 
 Stage is off by default. Enable it from Control Center or Settings → Desktop. It groups eligible windows by application on each display and minimizes other groups immediately. Switching focus or choosing an app in the Dock restores its group and saved window placement. The switch persists across restarts. Groups and layouts last for the current session.
 
-Hover at the middle of the left edge for compact previews. Scroll on a landscape screen to expand the arc. The sidebar hides when the pointer leaves and stays out of full-screen apps. Click blank wallpaper to put the active group away, then click again to bring it back. Dragging and clicks on desktop icons are excluded.
+Hover at the middle of the left edge for compact previews. Scroll on a landscape screen to expand the arc. The sidebar hides when the pointer leaves and stays out of full-screen apps. Click blank wallpaper to put the active group away, then click again to bring it back. Dragging and clicks on desktop icons are excluded. Shift-click another group to combine windows. Right-click a multi-window group to split off its front window. Disable Stage to restore windows it minimized.
 
 ## Settings and fixes
 
@@ -17,11 +21,15 @@ Hover at the middle of the left edge for compact previews. Scroll on a landscape
 
 All 27 switches were toggled in the running Windows app using a separate settings copy. The automated suite passed 263 tests. Windows-key routing was checked via the hook message, without a physical keypress. No compatible wireless battery device or signed-in Claude Code account was available for live readings.
 
+## 升级方法
+
+先退出旧版 MacDock，将 ZIP 完整解压到新文件夹，保留 fonts 文件夹，双击 **macdock.exe**。已有本机设置会继续使用，无需重启 Windows。若已启用开机启动，请确认启动路径指向新版。
+
 ## 窗口管理
 
 台前调度默认关闭。可在控制中心或「设置 → 桌面」开启。开启后立即按屏幕和应用分组，收起其他可管理窗口。切换焦点或从程序坞选择应用时恢复对应窗口组和位置。开关状态会保存，窗口组和布局仅在本次运行中保留。
 
-鼠标移到屏幕左边缘中部查看紧凑预览。横屏滚轮展开弧形浏览，移开自动收起，全屏时隐藏。单击空白墙纸收起当前屏幕的前台组，再点一次恢复。拖动和点击桌面图标不触发收起。
+鼠标移到屏幕左边缘中部查看紧凑预览。横屏滚轮展开弧形浏览，移开自动收起，全屏时隐藏。单击空白墙纸收起当前屏幕的前台组，再点一次恢复。拖动和点击桌面图标不触发收起。按住 Shift 单击另一组合并窗口，右击多窗口组拆出最前面的窗口。关闭台前调度可恢复由它收起的窗口。
 
 ## 设置和修复
 

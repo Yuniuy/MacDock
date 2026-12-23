@@ -10,7 +10,7 @@
 
 把鼠标沿着程序坞扫过去，图标会依次抬起。下雪时，再扫一次就能把玻璃边缘的积雪推开。
 
-**[下载 Windows 11 x64 便携版 · V49.4.1](https://github.com/Yuniuy/MacDock/releases/download/v49.4.1/MacDock-V49.4.1-Windows-x64.zip)**　·　[版本说明与校验值](https://github.com/Yuniuy/MacDock/releases/tag/v49.4.1)　·　[中文使用说明](docs/quick-start.zh-CN.txt)　·　[问题反馈 (Issues)](https://github.com/Yuniuy/MacDock/issues)
+**[下载 Windows 11 x64 便携版 · V49.5](https://github.com/Yuniuy/MacDock/releases/download/v49.5/MacDock-V49.5-Windows-x64.zip)**　·　[版本说明与校验值](https://github.com/Yuniuy/MacDock/releases/tag/v49.5)　·　[中文使用说明](docs/quick-start.zh-CN.txt)　·　[问题反馈 (Issues)](https://github.com/Yuniuy/MacDock/issues)
 
 下载上面的 ZIP，右键选择「全部解压」，保留 `fonts` 文件夹，双击 **`macdock.exe`**。GitHub 绿色 Code 按钮下载的是源代码。想单独调某个应用的大小或换图，双击包里的 **`IconTool.exe`**。
 
@@ -20,9 +20,9 @@
 
 <p align="center"><img src="docs/cover.png" alt="MacDock · Windows 桌面，从未如此优雅" width="600"></p>
 
-## V49.5 源码预览
+## V49.5 更新
 
-上方下载链接仍为 V49.4.1。编译当前分支可体验自动窗口分组、点墙纸收起和恢复窗口组，以及重新整理的设置页。本版修复了 Windows 键误开桌面概览和关闭启动弹跳后图标仍继续跳动的问题。[改动与测试说明](docs/release-v49.5.md)
+从控制中心或「设置 → 桌面」开启**台前调度**，自动按应用分组。单击空白墙纸收起或恢复当前组。本版还修复了 Windows 键误开桌面概览和关闭启动弹跳后图标继续跳动的问题。[完整更新与测试说明](docs/release-v49.5.md)
 
 ## V49.4.1 热修复
 
@@ -30,7 +30,6 @@
 
 ## V49.4 更新
 
-- **台前调度（预览）**　打开控制中心 → 台前调度，鼠标移到屏幕左边缘中部。横屏可用滚轮浏览弧形实时预览，单击切换。首次点选会最小化该屏其他可管理窗口，关闭台前调度即可恢复。
 - **音乐**　右键左侧音乐区选择本次使用的播放器，悬停展开播放控制。程序坞、控制中心和音乐小组件共用同一个选择。
 - **修复**　减少切换焦点和更换壁纸时的玻璃闪变，改善切歌时信息短暂消失的问题，补齐关闭窗口和图标工具的界面翻译。[详细更新说明](docs/release-v49.4.md)
 
@@ -45,7 +44,7 @@
 - 完善中文界面和常用软件适配，支持从程序坞唤回已收进托盘的微信。
 - 调整多显示器下的程序坞布局，优化图标缓存与动画渲染。
 
-**V49.4.1** 是本分支的发布编号，Rust 包版本沿用上游的 0.8.4。本版面向 Windows 11 x64，使用 Rust、Win32 和 Direct3D 11。
+**V49.5** 是本分支的发布编号，Rust 包版本沿用上游的 0.8.4。本版面向 Windows 11 x64，使用 Rust、Win32 和 Direct3D 11。
 
 欢迎试用、反馈问题和参与改进。如果你转载本项目或制作介绍视频，希望你能附上[本分支的 GitHub 地址](https://github.com/Yuniuy/MacDock)，方便读者找到对应版本。
 

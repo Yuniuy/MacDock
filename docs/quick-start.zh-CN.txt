@@ -1,4 +1,4 @@
-MacDock V49.6  |  Windows 11 x64  |  Yuniuy 公开版
+MacDock V49.7  |  Windows 11 x64  |  Yuniuy 公开版
 https://github.com/Yuniuy/MacDock
 ==================================================
 
@@ -9,6 +9,10 @@ https://github.com/Yuniuy/MacDock
 3. 屏幕下方会出现 Dock，上方会出现菜单栏。运行时默认隐藏 Windows 任务栏。
    程序使用本机设置，图标和小组件可能与别人的电脑不同。
 4. 先试用一下。想开机自动运行，再点顶部最左侧系统菜单，勾选登录时打开 Dock。
+
+软件更新
+打开「设置 → 通用 → 立即检查更新」。自动检查默认关闭。开启后，MacDock 在启动约一分钟后及此后每六小时向 GitHub 查询正式版本。点击「查看更新」阅读说明，选择「下载更新」，通过 SHA-256 校验后再点击「安装并重启」。
+请保留 scripts 和 fonts 目录。更新器使用 Windows PowerShell。
 
 台前调度（默认关闭）
 • 从控制中心或「设置 → 桌面」开启台前调度。开启后立即按应用分组，收起每个屏幕上的其他可管理窗口。
@@ -81,6 +85,6 @@ https://github.com/Yuniuy/MacDock
 • 停用：如果开启了登录时自动启动，先取消勾选，再正常退出并移除解压的程序文件夹。
   本机配置、便签等保存在 %APPDATA%\MacDock-Preview-V2，请按需保留，避免误删。
 
-本版基于 GodrezJr2/MacDock 0.8.4，V49.6 为独立分支的发布编号。
+本版基于 GodrezJr2/MacDock 0.8.4，V49.7 为独立分支的发布编号。
 程序许可见 LICENSE。Inter、基于 Inter 的 Plate Display 和 Plate Text 字体、
 思源黑体的许可证均在 fonts 文件夹中。

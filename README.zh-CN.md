@@ -10,7 +10,7 @@
 
 把鼠标沿着程序坞扫过去，图标会依次抬起。下雪时，再扫一次就能把玻璃边缘的积雪推开。
 
-**[下载 Windows 11 x64 便携版 · V49.6](https://github.com/Yuniuy/MacDock/releases/download/v49.6/MacDock-V49.6-Windows-x64.zip)**　·　[版本说明与校验值](https://github.com/Yuniuy/MacDock/releases/tag/v49.6)　·　[中文使用说明](docs/quick-start.zh-CN.txt)　·　[问题反馈 (Issues)](https://github.com/Yuniuy/MacDock/issues)
+**[下载 Windows 11 x64 便携版 · V49.7](https://github.com/Yuniuy/MacDock/releases/download/v49.7/MacDock-V49.7-Windows-x64.zip)**　·　[版本说明与校验值](https://github.com/Yuniuy/MacDock/releases/tag/v49.7)　·　[中文使用说明](docs/quick-start.zh-CN.txt)　·　[问题反馈 (Issues)](https://github.com/Yuniuy/MacDock/issues)
 
 下载上面的 ZIP，右键选择「全部解压」，保留 `fonts` 文件夹，双击 **`macdock.exe`**。GitHub 绿色 Code 按钮下载的是源代码。想单独调某个应用的大小或换图，双击包里的 **`IconTool.exe`**。
 
@@ -19,6 +19,12 @@
 > 首次启动默认隐藏 Windows 任务栏。想恢复时，点左上角菜单里的「退出程序坞」。AI 用量统计默认关闭。程序会在本机缓存部分窗口画面，详见下方的[数据说明](#本机数据与联网)。
 
 <p align="center"><img src="docs/cover.png" alt="MacDock · Windows 桌面，从未如此优雅" width="600"></p>
+
+## V49.7 更新
+
+打开「设置 → 通用 → 立即检查更新」。自动检查默认关闭。开启后，MacDock 在启动约一分钟后及此后每六小时向 GitHub 查询正式版本。点击「查看更新」阅读说明，选择「下载更新」，通过 SHA-256 校验后再点击「安装并重启」。
+
+[首次升级与系统要求](docs/release-v49.7.md)
 
 ## V49.6 更新
 
@@ -50,7 +56,7 @@
 - 完善中文界面和常用软件适配，支持从程序坞唤回已收进托盘的微信。
 - 调整多显示器下的程序坞布局，优化图标缓存与动画渲染。
 
-**V49.6** 是本分支的发布编号，Rust 包版本沿用上游的 0.8.4。本版面向 Windows 11 x64，使用 Rust、Win32 和 Direct3D 11。
+**V49.7** 是本分支的发布编号，Rust 包版本沿用上游的 0.8.4。本版面向 Windows 11 x64，使用 Rust、Win32 和 Direct3D 11。
 
 欢迎试用、反馈问题和参与改进。如果你转载本项目或制作介绍视频，希望你能附上[本分支的 GitHub 地址](https://github.com/Yuniuy/MacDock)，方便读者找到对应版本。
 

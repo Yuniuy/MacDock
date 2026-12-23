@@ -26,6 +26,7 @@ These changes are not included in the V49.5 ZIP.
 
 - Open **Settings → Desktop**, turn on **Stage Manager**, then enable **Show recent apps on the left**. The sidebar stays visible when there’s room, retreats to the edge when a window overlaps it, and hides in full screen.
 - Select a preview to switch groups. Other previews slide into place with their app icons. The selected window stays minimized until its preview reaches the saved position, avoiding a second copy behind the animation.
+- To reduce flicker when switching from the sidebar, Stage Manager briefly holds the last frame of the window area in memory while the app redraws, then fades it out. This frame is never saved to disk.
 - Scroll to expand the sidebar on landscape displays. Move away to fold it back, or scroll again mid-transition to resume browsing.
 - The redesigned Settings window groups related controls and shows a live Dock preview.
 

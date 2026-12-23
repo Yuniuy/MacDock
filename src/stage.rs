@@ -413,11 +413,44 @@ fn fit(slot:RECT,bounds:RECT)->RECT{
     rect(slot.left,slot.top+(height(slot)-h)/2,(width(bounds) as f32*ratio).round() as i32,h)
 }
 const TRAVEL:f32=0.310;
+// A live DWM thumbnail also mirrors blank frames from a restoring app.
+// Retain only the composited destination pixels during this handoff.
+struct Still(HWND);
+impl Drop for Still{
+    fn drop(&mut self){unsafe{let _=DestroyWindow(self.0);}}
+}
+impl Still{
+    unsafe fn capture(host:HWND,dest:RECT)->Option<Self>{
+        use windows::Win32::Graphics::Gdi::*;
+        let mut bounds=RECT::default();
+        GetWindowRect(host,&mut bounds).ok()?;
+        let left=dest.left.max(0);
+        let top=dest.top.max(0);
+        let w=dest.right.min(width(bounds))-left;
+        let h=dest.bottom.min(height(bounds))-top;
+        if w<32 || h<32 || w as i64*h as i64>4_194_304{return None;}
+        let (x,y)=(bounds.left+left,bounds.top+top);
+        let mut sf=gfx::Surface::new(w as u32,h as u32)?;
+        let dc=GetDC(HWND::default());
+        if dc.is_invalid(){return None;}
+        let result=BitBlt(sf.dc(),0,0,w,h,dc,x,y,SRCCOPY|CAPTUREBLT);
+        ReleaseDC(HWND::default(),dc);
+        result.ok()?;
+        let _=GdiFlush();
+        for px in sf.bytes().chunks_exact_mut(4){px[3]=255;}
+        let layer=Self(CreateWindowExW(WS_EX_LAYERED|WS_EX_TOPMOST|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,
+            w!("STATIC"),w!("Stage handoff"),WS_POPUP,x,y,w,h,host,None,GetModuleHandleW(None).ok()?,None).ok()?);
+        sf.present(layer.0,x,y);
+        let _=ShowWindow(layer.0,SW_SHOWNOACTIVATE);
+        Some(layer)
+    }
+}
 struct Flight{
     host:HWND,tracks:Vec<(Thumb,Id,RECT,RECT)>,start:Instant,
     pending:Option<(Id,bool)>,landed:Option<Instant>,outgoing:Option<Id>,
+    priming:bool,restoring:Option<Instant>,still:Option<Still>,arrived:bool,
 }
-impl Drop for Flight{fn drop(&mut self){self.tracks.clear();unsafe{let _=DestroyWindow(self.host);}}}
+impl Drop for Flight{fn drop(&mut self){self.still=None;self.tracks.clear();unsafe{let _=DestroyWindow(self.host);}}}
 impl Flight{
     fn sweep(s:RECT,group:&Group,back:bool)->Option<Self>{
         if !crate::flyout::motion(){return None;}
@@ -454,7 +487,7 @@ impl Flight{
         unsafe{
             let host=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP|WS_EX_LAYERED|WS_EX_TOPMOST|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,
                 w!("STATIC"),w!("Stage motion"),WS_POPUP,s.left,s.top,width(s),height(s),None,None,GetModuleHandleW(None).ok()?,None).ok()?;
-            let f=Self{host,tracks:Vec::new(),start:Instant::now(),pending:None,landed:None,outgoing:None};
+            let f=Self{host,tracks:Vec::new(),start:Instant::now(),pending:None,landed:None,outgoing:None,priming:false,restoring:None,still:None,arrived:false};
             SetLayeredWindowAttributes(host,COLORREF(0),255,LWA_ALPHA).ok()?;
             Some(f)
         }
@@ -462,7 +495,14 @@ impl Flight{
     fn progress(&self)->f32{(self.start.elapsed().as_secs_f32()/TRAVEL).min(1.)}
     fn step(&self)->bool{
         let t=self.progress();
-        let fade=self.landed.map_or(1.,|at|(1.-at.elapsed().as_secs_f32()/0.064).clamp(0.,1.));
+        let fade=self.landed.map_or(1.,|at|{
+            let hold=if self.still.is_some(){0.056}else{0.024};
+            let t=((at.elapsed().as_secs_f32()-hold)/0.072).clamp(0.,1.);
+            1.-t*t*(3.-2.*t)
+        });
+        if let Some(ref still)=self.still{
+            gfx::set_alpha(still.0,(fade*255.).round() as u8);
+        }
         for (thumb,id,a,b) in &self.tracks{
             if !id.valid(){continue;}
             let leaving=self.outgoing==Some(*id);
@@ -1044,10 +1084,8 @@ impl Rail {
         self.peek=None;
         self.engaged=true;
         for e in self.groups[0].iter().rev(){e.restore();}
-        if focus && active.valid(){shell::activate(active.0);}
-        for g in self.groups.iter_mut().skip(1){
-            for e in g {e.remember();e.id.park();}
-        }
+        if focus && active.valid(){shell::focus_window(active.0);}
+        self.park_background();
     }
     // Keep the selected group parked until its DWM preview reaches the
     // saved bounds. No opacity/style changes to foreign windows.
@@ -1059,9 +1097,10 @@ impl Rail {
             f.start=Instant::now();
             if unsafe{SetTimer(self.host,MOTION,12,None)}!=0 {
                 self.peek=None;
-                for g in self.groups.iter_mut().skip(1){
-                    for e in g{e.remember();e.id.park();}
-                }
+                // Give the compositor a frame with both the old window and
+                // its stationary preview before minimizing the source.
+                f.priming=f.outgoing.is_some();
+                if !f.priming {self.park_background();}
                 self.hot=None;
                 self.sync_sidebar();
                 return;
@@ -1071,21 +1110,51 @@ impl Rail {
         self.apply(focus);
         self.hot=None;self.sync_sidebar();
     }
+    fn park_background(&mut self){
+        for g in self.groups.iter_mut().skip(1){
+            for e in g{e.remember();e.id.park();}
+        }
+    }
     fn motion_tick(&mut self){
         let Some(f)=self.flight.as_mut() else{return;};
-        if let Some(at)=f.landed{
+        if f.priming {
+            if f.start.elapsed().as_millis()<16 {
+                timer(self.host,MOTION,10);
+                return;
+            }
+            f.priming=false;
+            f.start=Instant::now();
+            self.park_background();
+            timer(self.host,MOTION,12);
+            return;
+        }
+        if let Some(at)=f.restoring{
             if at.elapsed().as_millis()<180 && f.tracks.iter().any(|(_,id,_,_)|
                 Some(*id)!=f.outgoing && id.valid() && unsafe{IsIconic(id.0).as_bool()}){
                 timer(self.host,MOTION,12);
                 return;
             }
+            // Restore latency must never consume the crossfade budget.
+            f.restoring=None;
+            f.landed=Some(Instant::now());
         }
         let more=f.step();
         if !more {
+            if f.pending.is_some() && f.outgoing.is_some() && !f.arrived{
+                // Allow the final geometry to reach the compositor first.
+                f.arrived=true;
+                timer(self.host,MOTION,16);
+                return;
+            }
             if let Some((id,focus))=f.pending.take(){
                 if id.valid() && self.groups.first().is_some_and(|g|g[0].id==id){
                     // Keep the last frame opaque through asynchronous restore.
-                    f.landed=Some(Instant::now());
+                    if f.arrived && id.marked() && unsafe{IsIconic(id.0).as_bool()} {
+                        if let Some((_,_,_,dest))=f.tracks.iter().find(|v|v.1==id){
+                            f.still=unsafe{Still::capture(f.host,*dest)};
+                        }
+                    }
+                    f.restoring=Some(Instant::now());
                     self.apply(focus);
                     if self.open{self.paint();}
                     self.sync_sidebar();
@@ -1588,6 +1657,41 @@ mod tests{
             reconcile(&mut r.groups,list);
             r.apply(false);pump(80);
             assert_eq!(r.available(),clients.len()-1);
+            if std::env::var_os("STAGE_FRAME_CHECK").is_some(){
+                crate::flyout::set_motion(true);
+                let next=r.groups[1][0].clone();
+                let b=next.bounds;
+                r.open=true;r.reveal.v=1.;r.paint();
+                pump(100);
+                r.choose(next.id,false,0);
+                let start=Instant::now();
+                let mut forced=0;
+                let mut darkest=255;
+                while start.elapsed().as_millis()<700{
+                    pump(3);
+                    if r.flight.is_some(){r.motion_tick();}
+                    if !IsIconic(next.id.0).as_bool() && std::env::var_os("STAGE_TEST_CLEAR").is_some(){
+                        use windows::Win32::Graphics::Gdi::*;
+                        let dc=GetDC(next.id.0);
+                        let clear=r.flight.as_ref().is_some_and(|f|f.restoring.is_some() || f.landed.is_some_and(|t|t.elapsed().as_millis()<35));
+                        if clear{forced+=1;}
+                        PatBlt(dc,140,70,150,140,if clear{BLACKNESS}else{WHITENESS}).unwrap();
+                        ReleaseDC(next.id.0,dc);
+                    }
+                    let _=DwmFlush();
+                    if start.elapsed().as_millis()<190{continue;}
+                    let image=gfx::capture_screen(b.left+180,b.top+130,32,32).unwrap();
+                    let avg=image.data().chunks_exact(4).map(|p|p[0] as u32).sum::<u32>()/1024;
+                    if !IsIconic(next.id.0).as_bool(){darkest=darkest.min(avg);}
+                }
+                if std::env::var_os("STAGE_TEST_CLEAR").is_some(){
+                    println!("forced blank frames={forced}, minimum displayed luminance={darkest}");
+                    assert!(forced>0 && darkest>240);
+                }
+                drop(r);
+                for e in &clients{let _=DestroyWindow(e.id.0);}
+                return;
+            }
             assert!(select(&mut r.groups,clients[1].id,true));
             r.apply(false);pump(80);
             r.wallpaper(false);pump(80);
@@ -1595,7 +1699,7 @@ mod tests{
             assert!(clients.iter().all(|e|e.id.marked()));
             r.wallpaper(false);pump(80);
             assert!(clients[..2].iter().all(|e|e.id.marked() && IsIconic(e.id.0).as_bool()));
-            pump(260);r.motion_tick();pump(80);r.motion_tick();
+            pump(260);r.motion_tick();pump(80);r.motion_tick();pump(115);r.motion_tick();
             assert!(clients[..2].iter().all(|e|!e.id.marked() && !IsIconic(e.id.0).as_bool()));
             assert!(split(&mut r.groups,clients[1].id));
             r.apply(false);pump(80);
@@ -1768,19 +1872,29 @@ mod tests{
                 r.flight=Flight::start(d.rect,a,b,Some(&old),&next);
                 if let Some(prev)=previous{r.flight.as_mut().unwrap().resume(&prev);}
                 r.launch(false);
+                if turn==0{assert!(!old.id.marked() && !IsIconic(old.id.0).as_bool());}
                 pump(35);
+                r.motion_tick();
+                pump(30);
+                assert!(old.id.marked());
                 assert_eq!(r.pending(),Some(next.id));
                 assert!(IsIconic(next.id.0).as_bool());
                 if turn==0 {continue;}
                 r.motion_tick();
                 pump(350);
                 r.motion_tick();
-                pump(90);
+                // Simulate a late UI tick after an asynchronous restore.
+                pump(20);
+                r.motion_tick();
+                pump(110);
+                r.motion_tick();
+                assert!(r.flight.as_ref().is_some_and(|f|f.landed.is_some() && f.step()));
+                pump(155);
                 r.motion_tick();
                 assert!(r.flight.is_none() && !next.id.marked() && !IsIconic(next.id.0).as_bool());
                 assert!(old.id.marked());
             }
-            println!("delayed live handoff and reversal OK");
+            println!("first-frame overlap, slow handoff, full fade and reversal OK");
             r.collapse();
             assert!(r.thumbs.is_empty());
             for e in &clients{e.id.release();}

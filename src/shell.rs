@@ -785,6 +785,11 @@ pub fn bring_up(h: HWND) {
 
 pub fn activate(h: HWND) {
     restore(h);
+    focus_window(h);
+}
+
+// Stage Manager already queued restoration with the saved placement.
+pub fn focus_window(h: HWND) {
     unsafe {
         if SetForegroundWindow(h).as_bool() {
             raise(h);

@@ -10,7 +10,7 @@
 
 把鼠标沿着程序坞扫过去，图标会依次抬起。下雪时，再扫一次就能把玻璃边缘的积雪推开。
 
-**[下载 Windows 11 x64 便携版 · V49.5](https://github.com/Yuniuy/MacDock/releases/download/v49.5/MacDock-V49.5-Windows-x64.zip)**　·　[版本说明与校验值](https://github.com/Yuniuy/MacDock/releases/tag/v49.5)　·　[中文使用说明](docs/quick-start.zh-CN.txt)　·　[问题反馈 (Issues)](https://github.com/Yuniuy/MacDock/issues)
+**[下载 Windows 11 x64 便携版 · V49.6](https://github.com/Yuniuy/MacDock/releases/download/v49.6/MacDock-V49.6-Windows-x64.zip)**　·　[版本说明与校验值](https://github.com/Yuniuy/MacDock/releases/tag/v49.6)　·　[中文使用说明](docs/quick-start.zh-CN.txt)　·　[问题反馈 (Issues)](https://github.com/Yuniuy/MacDock/issues)
 
 下载上面的 ZIP，右键选择「全部解压」，保留 `fonts` 文件夹，双击 **`macdock.exe`**。GitHub 绿色 Code 按钮下载的是源代码。想单独调某个应用的大小或换图，双击包里的 **`IconTool.exe`**。
 
@@ -20,9 +20,7 @@
 
 <p align="center"><img src="docs/cover.png" alt="MacDock · Windows 桌面，从未如此优雅" width="600"></p>
 
-## 台前调度预览 · 仅限源码构建
-
-以下改动尚未包含在 V49.5 下载包中。
+## V49.6 更新
 
 - 打开「设置 → 桌面」，开启「台前调度」后，打开「在左侧显示最近使用的应用」。空间足够时侧栏常驻，窗口挡住时退到屏幕边缘，全屏时隐藏。
 - 点击缩略图切换窗口组，其余缩略图和应用图标依次滑动补位。选中的窗口等预览落位后再恢复，避免动画背后提前出现第二个窗口。
@@ -30,9 +28,7 @@
 - 横屏下滚动滚轮展开浏览，移开鼠标平滑收回。收回途中再次滚动，可以接着浏览。
 - 新版设置窗口按功能分组，调整程序坞设置时可以实时预览效果。
 
-## V49.5 更新
-
-从控制中心或「设置 → 桌面」开启**台前调度**，自动按应用分组。单击空白墙纸收起或恢复当前组。本版还修复了 Windows 键误开桌面概览和关闭启动弹跳后图标继续跳动的问题。[完整更新与测试说明](docs/release-v49.5.md)
+[完整更新与测试说明](docs/release-v49.6.md)
 
 ## V49.4.1 热修复
 
@@ -54,7 +50,7 @@
 - 完善中文界面和常用软件适配，支持从程序坞唤回已收进托盘的微信。
 - 调整多显示器下的程序坞布局，优化图标缓存与动画渲染。
 
-**V49.5** 是本分支的发布编号，Rust 包版本沿用上游的 0.8.4。本版面向 Windows 11 x64，使用 Rust、Win32 和 Direct3D 11。
+**V49.6** 是本分支的发布编号，Rust 包版本沿用上游的 0.8.4。本版面向 Windows 11 x64，使用 Rust、Win32 和 Direct3D 11。
 
 欢迎试用、反馈问题和参与改进。如果你转载本项目或制作介绍视频，希望你能附上[本分支的 GitHub 地址](https://github.com/Yuniuy/MacDock)，方便读者找到对应版本。
 

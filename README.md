@@ -1,4 +1,4 @@
-English | **[简体中文](README.zh-CN.md)** · **[便携版直接下载 (V49.5)](https://github.com/Yuniuy/MacDock/releases/download/v49.5/MacDock-V49.5-Windows-x64.zip)**
+English | **[简体中文](README.zh-CN.md)** · **[便携版直接下载 (V49.6)](https://github.com/Yuniuy/MacDock/releases/download/v49.6/MacDock-V49.6-Windows-x64.zip)**
 
 # MacDock · macOS-Style Liquid Glass Dock for Windows 11
 
@@ -10,7 +10,7 @@ English | **[简体中文](README.zh-CN.md)** · **[便携版直接下载 (V49.5
 
 Sweep your cursor across the dock and icons rise smoothly in a wave. When it snows, sweep across again to brush accumulated snow off the glass rim.
 
-**[Download Windows 11 x64 Portable · V49.5](https://github.com/Yuniuy/MacDock/releases/download/v49.5/MacDock-V49.5-Windows-x64.zip)** · [Release Notes & SHA-256](https://github.com/Yuniuy/MacDock/releases/tag/v49.5) · [Quick Start (EN)](docs/quick-start.en.txt) · [中文说明](README.zh-CN.md) · [Issues](https://github.com/Yuniuy/MacDock/issues)
+**[Download Windows 11 x64 Portable · V49.6](https://github.com/Yuniuy/MacDock/releases/download/v49.6/MacDock-V49.6-Windows-x64.zip)** · [Release Notes & SHA-256](https://github.com/Yuniuy/MacDock/releases/tag/v49.6) · [Quick Start (EN)](docs/quick-start.en.txt) · [中文说明](README.zh-CN.md) · [Issues](https://github.com/Yuniuy/MacDock/issues)
 
 Download the ZIP above, right-click and choose **Extract All**, keep the `fonts` folder alongside the executable, and double-click **`macdock.exe`**. GitHub's green **Code** button downloads source code, not the ready-to-run build. To adjust an individual app's icon size or swap its icon image, double-click **`IconTool.exe`** in the extracted folder.
 
@@ -20,9 +20,7 @@ If MacDock makes your Windows 11 desktop nicer, consider giving it a **⭐ Star*
 
 <p align="center"><img src="docs/cover.png" alt="MacDock — Native Liquid Glass Dock for Windows 11" width="600"></p>
 
-## Stage Manager preview · source builds only
-
-These changes are not included in the V49.5 ZIP.
+## What's new in V49.6
 
 - Open **Settings → Desktop**, turn on **Stage Manager**, then enable **Show recent apps on the left**. The sidebar stays visible when there’s room, retreats to the edge when a window overlaps it, and hides in full screen.
 - Select a preview to switch groups. Other previews slide into place with their app icons. The selected window stays minimized until its preview reaches the saved position, avoiding a second copy behind the animation.
@@ -30,9 +28,7 @@ These changes are not included in the V49.5 ZIP.
 - Scroll to expand the sidebar on landscape displays. Move away to fold it back, or scroll again mid-transition to resume browsing.
 - The redesigned Settings window groups related controls and shows a live Dock preview.
 
-## What's new in V49.5
-
-Enable **Stage** in Control Center or Settings → Desktop for automatic window groups. Click empty wallpaper to hide or restore the active group. This release also fixes Windows-key search and launch bounce. [Full changes and testing](docs/release-v49.5.md)
+[Full changes and testing](docs/release-v49.6.md)
 
 ## V49.4.1 hotfix
 
@@ -54,7 +50,7 @@ Key changes focused on everyday Windows 11 usability:
 - Polished multi-language UI (automatically follows Windows language for English, Simplified Chinese, and Indonesian), improved everyday app compatibility, and added tray recall for minimized WeChat windows.
 - Improved multi-monitor dock layout, icon caching, and animation rendering.
 
-**V49.5** is this fork's release label (the underlying Rust crate version remains `0.8.4`). This build targets **Windows 11 x64** using Rust, Win32, and Direct3D 11.
+**V49.6** is this fork's release label (the underlying Rust crate version remains `0.8.4`). This build targets **Windows 11 x64** using Rust, Win32, and Direct3D 11.
 
 Feedback, bug reports, and contributions are welcome. If you repost or feature this project in a video or article, please link back to [this fork's GitHub repository](https://github.com/Yuniuy/MacDock) so readers can find the matching build.
 

@@ -153,3 +153,11 @@ Dependencies are pinned in `Cargo.lock`. Build on Windows so the Genie HLSL shad
 Code is licensed under the [MIT License](LICENSE), retaining upstream copyright notices. Bundled fonts follow their respective licenses: [Inter](fonts/Inter-OFL.txt) (along with Plate Display and Plate Text derived via [scripts/make_widget_faces.py](scripts/make_widget_faces.py)) and [Source Han Sans](fonts/SourceHanSans-OFL.txt) are distributed under the SIL Open Font License.
 
 Bug reports and suggestions are welcome in [Issues](https://github.com/Yuniuy/MacDock/issues). When reporting a bug, please include your Windows version, display scaling percentage, and reproduction steps, and redact any personal information from screenshots.
+
+## Support
+
+MacDock is free and open-source. If it makes your desktop nicer and you'd like to buy the author a coffee, feel free to scan below — thank you!
+
+| WeChat Pay | Alipay |
+| :---: | :---: |
+| <img src="docs/sponsor-wechat.png" alt="WeChat Pay" width="220"> | <img src="docs/sponsor-alipay.jpg" alt="Alipay" width="220"> |

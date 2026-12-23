@@ -153,3 +153,11 @@ Copy-Item -LiteralPath .\fonts -Destination .\target\x86_64-pc-windows-gnu\relea
 代码沿用 [MIT 许可证](LICENSE)，保留上游版权声明。字体按各自许可证分发。[Inter](fonts/Inter-OFL.txt) 及由它生成的 Plate Display 和 Plate Text、[思源黑体](fonts/SourceHanSans-OFL.txt) 均附有 SIL Open Font License。Plate 字体的生成脚本在 [scripts/make_widget_faces.py](scripts/make_widget_faces.py)。
 
 欢迎在 [Issues](https://github.com/Yuniuy/MacDock/issues) 反馈问题或提交建议。反馈 Bug 时，请提供 Windows 版本、显示器缩放比例及复现步骤，先去掉截图里可识别个人的信息。
+
+## 赞赏支持
+
+MacDock 免费开源。如果用着顺手，欢迎请作者喝杯咖啡，感谢支持！
+
+| 微信支付 | 支付宝 |
+| :---: | :---: |
+| <img src="docs/sponsor-wechat.png" alt="微信赞赏码" width="220"> | <img src="docs/sponsor-alipay.jpg" alt="支付宝赞赏码" width="220"> |

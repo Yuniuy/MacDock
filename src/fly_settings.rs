@@ -1060,6 +1060,7 @@ impl Content for Settings {
         let captions=["Dock behavior, apps and motion","Status items and system controls","Window groups, widgets and weather","Language, search and shortcuts","One material across your desktop"];
         ui.text_mid(x+5.,19.,t(PANES[self.pane]),23.,700,white(250),pw);
         ui.text_mid(x+6.,47.,t(captions[self.pane]),12.5,400,(203,215,237,195),pw);
+        if self.pane==0 {action(ui,9102,x+pw-237.,6.,237.,'\u{E8B5}',"Import Windows taskbar pins",false);}
         let mut y=76.;
         for (title, mut rows) in pane_groups(self.pane, &self.cfg) {
             if rows.iter().any(|row|matches!(row,Row::Switch(Key::ClaudeOAuth,_))) && self.cfg.claude_usage_oauth && !self.claude_login{
@@ -1080,7 +1081,6 @@ impl Content for Settings {
         }
         let bw=(pw-12.)/2.;
         match self.pane{
-            0=>{action(ui,120,x,y,pw,'\u{E8B5}',"Import Windows taskbar pins",false);y+=48.;}
             2=>{
                 ui.text(x+6.,y,t("Quick actions"),12.5,600,(207,220,242,211),pw);
                 y+=22.;
@@ -1196,7 +1196,7 @@ impl Content for Settings {
             117=>self.advanced=!self.advanced,
             118=>self.set(Key::GlassStyle,0.,true),
             119=>crate::support::open(),
-            120=>push(Ev::Settings(Change::ImportPins)),
+            9102=>push(Ev::Settings(Change::ImportPins)),
             ID_RESET_ALL if !confirming => self.confirm_reset = true,
             ID_RESET_ALL => {
                 for (k, v) in defaults_differing(&self.cfg) {
@@ -1497,6 +1497,7 @@ mod tests {
                     }
                 }
             }
+            if page==0{hit(9102);}
             if page==2{
                 for id in [9100,9101,ID_WIDGETS,ID_OVERVIEW,ID_NOTICES,ID_CHOICE,ID_CHOICE+1,ID_CHOICE+2,ID_CHOICE+3]{hit(id);}
             }

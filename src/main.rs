@@ -76,6 +76,7 @@ use config::Config;
 use dock::{Act, Dock, DockEv};
 
 pub enum Ev {
+    WinApps,
     Quick(HWND,u32,usize),
     Dock(HWND, DockEv),
     Genie(genie::GenieEv),
@@ -112,7 +113,7 @@ fn ev_kind(e: &Ev) -> u32 {
         Ev::MoveSizeEnd(_) => 7,
         Ev::Settings(_) => 8,
         Ev::Quick(..) => 14,
-        Ev::Spotlight => 9,
+        Ev::Spotlight | Ev::WinApps => 9,
         Ev::Notices=>11,
         Ev::DesktopMenu(..)=>12,
         Ev::OverviewPick(..) => 10,
@@ -550,7 +551,7 @@ impl App {
                         self.update_fullscreen();
                     }
                     Key::UpdateCheck => update::enable(c.update_check),
-                    Key::WinSpotlight => winkey::set(c.win_spotlight),
+                    Key::WinSpotlight => winkey::set(c.win_spotlight||c.win_launchpad),
                     Key::SpotlightHotkey => {
                         if old.spotlight_hotkey!=c.spotlight_hotkey && !set_spotlight_hotkey(c.spotlight_hotkey){
                             self.dock.update_config(|cfg|cfg.spotlight_hotkey=old.spotlight_hotkey);
@@ -903,6 +904,7 @@ impl App {
                 }
             }
             Ev::Spotlight => self.open_spotlight(),
+            Ev::WinApps => self.open_launchpad(),
             Ev::Notices=>{
                 let right=unsafe{GetSystemMetrics(SM_CXSCREEN)}-10;
                 if self.bar.is_some(){self.toggle_flyout(menubar::Extra::Notifications,right);}
@@ -1223,7 +1225,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     // Hover previews belong to Dock, independently of Alt+Tab.
     fan::start();
     picker::start();
-    winkey::set(app.dock.config().win_spotlight);
+    winkey::set(app.dock.cfg.win_spotlight||app.dock.cfg.win_launchpad);
     snow::sync(app.dock.config());
 
     hang::watch(hwnd);
@@ -1285,7 +1287,11 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                     break;
                 }
                 if msg.message == WM_HOTKEY {
-                    if msg.wParam.0==1 || (msg.wParam.0==winkey::SPOTLIGHT_TAP && app.dock.cfg.win_spotlight) {push(Ev::Spotlight);}
+                    if msg.wParam.0==1 {push(Ev::Spotlight);}
+                    else if msg.wParam.0==winkey::SPOTLIGHT_TAP {
+                        if app.dock.cfg.win_launchpad {push(Ev::WinApps)}
+                        else if app.dock.cfg.win_spotlight {push(Ev::Spotlight)}
+                    }
                     else if overview_key && msg.wParam.0==2 {overview::open();}
                     else if notices_key && msg.wParam.0==3 {push(Ev::Notices);}
                 }
@@ -1304,7 +1310,11 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                     break 'run;
                 }
                 if msg.message == WM_HOTKEY {
-                    if msg.wParam.0==1 || (msg.wParam.0==winkey::SPOTLIGHT_TAP && app.dock.cfg.win_spotlight) {push(Ev::Spotlight);}
+                    if msg.wParam.0==1 {push(Ev::Spotlight);}
+                    else if msg.wParam.0==winkey::SPOTLIGHT_TAP {
+                        if app.dock.cfg.win_launchpad {push(Ev::WinApps)}
+                        else if app.dock.cfg.win_spotlight {push(Ev::Spotlight)}
+                    }
                     else if overview_key && msg.wParam.0==2 {overview::open();}
                     else if notices_key && msg.wParam.0==3 {push(Ev::Notices);}
                 }

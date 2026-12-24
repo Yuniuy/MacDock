@@ -110,7 +110,7 @@ const POS_NAMES: [&str; 3] = ["Left", "Bottom", "Right"];
 /// the choice rows, in the order their option ids are numbered (ID_CHOICE + 10 * row + option)
 const MATERIALS:[[u8;5];5]=[[50;5],[78,27,65,48,45],[26,86,25,35,30],[68,34,78,82,70],[46,45,10,12,8]];
 const OPTICS:[Key;5]=[Key::Transmission,Key::Blur,Key::Refraction,Key::Highlight,Key::Glow];
-const CHOICES: [Key; 7] = [Key::Snow, Key::GlassStyle, Key::LaunchpadStyle, Key::Seasonal, Key::DockTint, Key::DockTintColor, Key::WindowPreview];
+const CHOICES: [Key; 8] = [Key::WinSpotlight,Key::Snow, Key::GlassStyle, Key::LaunchpadStyle, Key::Seasonal, Key::DockTint, Key::DockTintColor, Key::WindowPreview];
 const TINT_NAMES: [&str; 5] = ["None", "Auto", "Dark", "Light", "Colour"];
 const TINT_COLOR_NAMES: [&str; 6] = ["Blue", "Purple", "Pink", "Orange", "Green", "Custom…"];
 /// Tint colour option that opens the Windows colour picker (any colour)
@@ -250,7 +250,11 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::PerWindow => Some(&mut c.switcher_per_window),
         Key::AltBacktick => Some(&mut c.alt_backtick),
         Key::UpdateCheck => Some(&mut c.update_check),
-        Key::WinSpotlight => Some(&mut c.win_spotlight),
+        Key::WinSpotlight => {
+            let old=(c.win_launchpad,c.win_spotlight);
+            (c.win_launchpad,c.win_spotlight)=(v==1.,v==2.);
+            return old!=(c.win_launchpad,c.win_spotlight)
+        }
         Key::SpotlightHotkey => Some(&mut c.spotlight_hotkey),
         Key::BatteryPct => Some(&mut c.battery_percent),
         Key::SecondaryDocks => Some(&mut c.secondary_docks),
@@ -272,6 +276,12 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         }
         None => before != (c.icon_size, c.magnify, c.genie_ms, c.magnify_speed, c.hide_delay_ms, c.hide_speed, c.dock_gap),
     }
+}
+
+#[test]
+fn win_choice_roundtrip(){
+    let mut c=Config::default();
+    for i in [1.,2.,0.]{assert!(apply(&mut c,Key::WinSpotlight,i));assert_eq!(value_of(&c,Key::WinSpotlight),i);}
 }
 
 pub fn reset_animations(c: &mut Config) {
@@ -431,7 +441,7 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
         }
         _ => {
             v.push(("",vec![Row::Dropdown(Language), S(UpdateCheck,"Automatically check GitHub for updates")]));
-            v.push(("Search",vec![S(WinSpotlight,"Windows key opens Spotlight"),S(SpotlightHotkey,"Alt+Space opens Spotlight")]));
+            v.push(("Search",vec![Row::Choice(WinSpotlight,"Windows key",&["Start menu","Launchpad","Spotlight"]),S(SpotlightHotkey,"Alt+Space opens Spotlight")]));
             let mut tab=vec![S(Switcher,"Mac-style Alt+Tab")];
             if c.app_switcher {
                 tab.push(S(ThisScreen,"Alt+Tab: windows on this screen only"));
@@ -764,7 +774,7 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::PerWindow => b(c.switcher_per_window),
         Key::AltBacktick => b(c.alt_backtick),
         Key::UpdateCheck => b(c.update_check),
-        Key::WinSpotlight => b(c.win_spotlight),
+        Key::WinSpotlight => if c.win_spotlight {2.}else{b(c.win_launchpad)},
         Key::SpotlightHotkey => b(c.spotlight_hotkey),
         Key::BatteryPct => b(c.battery_percent),
         Key::SecondaryDocks => b(c.secondary_docks),

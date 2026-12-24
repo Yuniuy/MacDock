@@ -45,6 +45,7 @@ pub struct Config {
     pub window_fan: bool,
     /// A tap of the Windows key opens Spotlight instead of Start.
     pub win_spotlight: bool,
+    pub win_launchpad: bool,
     /// Alt+Space opens Spotlight. On by default as it always was; off leaves the key to launchers such as Flow Launcher.
     pub spotlight_hotkey: bool,
     /// Christmas touches (snow, festive dock dots, calendar countdown): "auto" (December only), "on", "off"
@@ -339,6 +340,7 @@ impl Default for Config {
             update_check: false,
             window_fan: true,
             win_spotlight: false,
+            win_launchpad:false,
             spotlight_hotkey: true, // as it has always been; Flow Launcher and the like can ask for the key off
             seasonal: "auto".into(),
             snow: true,
@@ -433,6 +435,8 @@ impl Config {
         b("YunineUpdateCheck", &mut c.update_check); // Never inherit opt-in for a different repository.
         b("WindowFan", &mut c.window_fan);
         b("WinKeySpotlight", &mut c.win_spotlight);
+        b("WinKeyLaunchpad", &mut c.win_launchpad);
+        c.win_launchpad &= !c.win_spotlight;
         b("SpotlightHotkey", &mut c.spotlight_hotkey);
         b("Snow", &mut c.snow);
         b("DownloadsStack", &mut c.downloads_stack);
@@ -574,6 +578,7 @@ impl Config {
             "YunineUpdateCheck": self.update_check,
             "WindowFan": self.window_fan,
             "WinKeySpotlight": self.win_spotlight,
+            "WinKeyLaunchpad":self.win_launchpad,
             "SpotlightHotkey": self.spotlight_hotkey,
             "Seasonal": self.seasonal,
             "Snow": self.snow,

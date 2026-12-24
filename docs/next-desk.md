@@ -1,0 +1,1 @@
+- Choose Start, Launchpad or Spotlight for a lone Win tap — 保留原开关及系统组合键。待真实键盘验收。 test result: ok. 27 passed; 0 failed; 6 ignored; 0 measured; 345 filtered out; finished in 1.21s

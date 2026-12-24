@@ -802,6 +802,8 @@ fn zh(s: &str) -> Option<&'static str> {
         "Reset Widgets Layout" => "重置组件布局",
         "Recycle Bin" => "回收站",
         "Downloads" => "下载",
+        "Windows key" => "Windows 键",
+        "Start menu" => "开始菜单",
         "Launchpad" => "启动台",
         "Icons and images" => "图标和图片",
         "All files" => "所有文件",

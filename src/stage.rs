@@ -447,6 +447,7 @@ impl Still{
 }
 struct Flight{
     host:HWND,tracks:Vec<(Thumb,Id,RECT,RECT)>,start:Instant,
+    displayed:std::cell::Cell<f32>,
     pending:Option<(Id,bool)>,landed:Option<Instant>,outgoing:Option<Id>,
     priming:bool,restoring:Option<Instant>,still:Option<Still>,arrived:bool,
 }
@@ -468,7 +469,7 @@ impl Flight{
         unsafe{let _=ShowWindow(f.host,SW_SHOWNOACTIVATE);}
         Some(f)
     }
-    fn start(s:RECT,from:RECT,to:RECT,out:Option<&Entry>,incoming:&Entry)->Option<Self>{
+    fn start(s:RECT,from:RECT,to:RECT,out:Option<&Entry>,incoming:&Entry,previous:Option<&Self>)->Option<Self>{
         if !crate::flyout::motion() {return None;}
         unsafe{
             let mut f=Self::host(s)?;
@@ -478,6 +479,10 @@ impl Flight{
             }
             let t=Thumb::new(host,incoming)?;
             f.tracks.push((t,incoming.id,fit(from,incoming.bounds),local(incoming.bounds,s)));
+            // Rebase both tracks before the host becomes visible. The previous
+            // timer may not have drawn its next frame yet.
+            if let Some(prev)=previous {f.resume(prev);}
+            f.start=Instant::now();
             f.step();
             let _=ShowWindow(host,SW_SHOWNOACTIVATE);
             Some(f)
@@ -487,14 +492,15 @@ impl Flight{
         unsafe{
             let host=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP|WS_EX_LAYERED|WS_EX_TOPMOST|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,
                 w!("STATIC"),w!("Stage motion"),WS_POPUP,s.left,s.top,width(s),height(s),None,None,GetModuleHandleW(None).ok()?,None).ok()?;
-            let f=Self{host,tracks:Vec::new(),start:Instant::now(),pending:None,landed:None,outgoing:None,priming:false,restoring:None,still:None,arrived:false};
+            let f=Self{host,tracks:Vec::new(),start:Instant::now(),displayed:Default::default(),pending:None,landed:None,outgoing:None,priming:false,restoring:None,still:None,arrived:false};
             SetLayeredWindowAttributes(host,COLORREF(0),255,LWA_ALPHA).ok()?;
             Some(f)
         }
     }
     fn progress(&self)->f32{(self.start.elapsed().as_secs_f32()/TRAVEL).min(1.)}
     fn step(&self)->bool{
-        let t=self.progress();
+        let t=if self.priming{0.}else{self.progress()};
+        self.displayed.set(t);
         let fade=self.landed.map_or(1.,|at|{
             let hold=if self.still.is_some(){0.056}else{0.024};
             let t=((at.elapsed().as_secs_f32()-hold)/0.072).clamp(0.,1.);
@@ -512,13 +518,12 @@ impl Flight{
         t<1. || (self.landed.is_some() && fade>0.)
     }
     fn resume(&mut self,prev:&Self){
-        let t=prev.progress();
+        let t=prev.displayed.get();
         for (_,id,start,_) in &mut self.tracks{
             if let Some((_,_,a,b))=prev.tracks.iter().find(|v|v.1==*id){
                 *start=tween(*a,*b,t);
             }
         }
-        self.step();
     }
 }
 
@@ -739,29 +744,29 @@ impl Rail {
     fn index_before_expand(&self,p:POINT)->usize{
         self.hot.unwrap_or_else(||((p.y-self.area.top).max(0)/self.pitch()) as usize)
     }
+    fn visibility(&self,i:usize,id:Id)->f32{
+        let mut alpha=(self.reveal.v*(1.+0.07*i as f32)-0.07*i as f32).clamp(0.,1.)*self.rows.opacity[i];
+        if self.arc(){
+            let start=if i+self.page<self.compact_count(){1.}else{0.};
+            let end=((2.5-self.distance(i).abs())*2.).clamp(0.,1.);
+            alpha*=start+(end-start)*self.spread.v;
+        }
+        if let Some(f)=self.flight.as_ref().filter(|f|f.outgoing==Some(id)){
+            alpha*=((f.displayed.get()-0.68)/0.26).clamp(0.,1.);
+        }
+        alpha
+    }
     fn index(&self,p:POINT)->Option<usize>{
         if !contains(self.area,p){return None;}
-        if self.wide(){
-            if !self.arc(){
-                if self.rows.start.is_some(){
-                    let y=p.y-self.area.top;
-                    return (0..self.visible).filter_map(|i|{
-                        let r=self.slot(i);
-                        let delta=(y-(r.top+r.bottom)/2).abs();
-                        (self.rows.opacity[i]>0.15 && delta<=self.pitch()/2).then_some((delta,i))
-                    }).min().map(|(_,i)|i);
-                }
-                let i=((p.y-self.area.top)/self.pitch()) as usize;
-                return (i<self.visible).then_some(i);
-            }
-            return (0..self.visible).find(|&i|{
-                let r=self.slot(i);
-                self.distance(i).abs()<=2.35 && p.y>=self.area.top+r.top && p.y<self.area.top+r.bottom &&
-                p.x>=self.area.left+r.left-self.px(16.) && p.x<=self.area.left+r.right
-            });
-        }
-        let i=(p.y-self.area.top)/self.pitch();
-        (i>=0 && (i as usize)<self.visible).then_some(i as usize)
+        let x=p.x-self.area.left;
+        let y=p.y-self.area.top;
+        (0..self.visible).filter_map(|i|{
+            let id=self.rows.ids[i]?;
+            let r=self.slot(i);
+            if self.visibility(i,id)<0.15 || x<r.left-self.px(20.) || x>r.right+self.px(5.) ||
+                y<r.top-self.px(4.) || y>r.bottom+self.px(18.) {return None;}
+            Some(((y-(r.top+r.bottom)/2).abs(),i))
+        }).min().map(|(_,i)|i)
     }
     fn slot(&self,i:usize)->RECT {
         let z=self.lift[i].v;
@@ -831,6 +836,10 @@ impl Rail {
             return;
         }
         self.paint();
+        if !self.closing && self.drag.is_none() && (self.arc()||self.rows.start.is_some()){
+            let next=self.index(cursor());
+            if self.hot!=next {self.hot=next;more=true;}
+        }
         if more || self.rows.start.is_some(){timer(self.host,REVEAL,15);}else{cancel(self.host,REVEAL);self.scratch=None;}
     }
     fn paint(&mut self){
@@ -950,17 +959,7 @@ impl Rail {
             let dist=if self.arc(){compact_d+(self.distance(i)-compact_d)*self.spread.v}else{compact_d};
             let tilt=if projected{-dist.clamp(-1.6,1.6)*(4.5+4.*self.spread.v)*self.arc_scale()*lean}else{0.};
             let depth=if projected{(0.115+0.045*dist.abs().min(2.))*lean}else{0.};
-            let reveal=(self.reveal.v*(1.+0.07*i as f32)-0.07*i as f32).clamp(0.,1.);
-            let reveal=if self.arc(){
-                let start=if i+self.page<self.compact_count(){1.}else{0.};
-                let end=((2.5-self.distance(i).abs())*2.).clamp(0.,1.);
-                reveal*(start+(end-start)*self.spread.v)
-            }else{reveal};
-            let reveal=reveal*self.rows.opacity[i];
-            // The moving thumbnail owns these pixels until it reaches its slot.
-            let reveal=if let Some(f)=self.flight.as_ref().filter(|f|f.outgoing==Some(e.id)){
-                reveal*((f.progress()-0.68)/0.26).clamp(0.,1.)
-            }else{reveal};
+            let reveal=self.visibility(i,e.id);
             let a=|alpha:f32|(alpha*reveal) as u8;
             let scale=(width(r) as f32/width(e.bounds) as f32).min(height(r) as f32/height(e.bounds) as f32);
             let tw=((width(e.bounds) as f32*scale) as i32).max(if wide{44}else{BANDS as i32});
@@ -1168,7 +1167,7 @@ impl Rail {
             }
             self.flight=None;
         }else{
-            if f.outgoing.is_some() && f.pending.is_some() && f.progress()>0.68 && self.open && !self.closing {
+            if f.outgoing.is_some() && f.pending.is_some() && f.displayed.get()>0.68 && self.open && !self.closing {
                 self.paint();
             }
             timer(self.host,MOTION,12);
@@ -1197,8 +1196,7 @@ impl Rail {
         let last=self.flight.take();
         cancel(self.host,MOTION);
         if changed {
-            self.flight=Flight::start(self.screen,offset(from),to,if join{None}else{old.as_ref()},&self.groups[0][0]);
-            if let (Some(f),Some(prev))=(self.flight.as_mut(),last.as_ref()){f.resume(prev);}
+            self.flight=Flight::start(self.screen,offset(from),to,if join{None}else{old.as_ref()},&self.groups[0][0],last.as_ref());
         }
         self.launch(true);
     }
@@ -1271,7 +1269,7 @@ impl Rail {
                 if !self.wide() && p.y>=self.area.bottom-self.px(9.) && self.page+self.visible<self.available(){self.page+=1;self.paint();return;}
                 if let Some(i)=self.index(p){
                     if self.wide(){self.scroll.goal=self.scroll.at;self.scroll.velocity=0.;}
-                    let Some(id)=self.groups.get(self.first+self.page+i).map(|g|g[0].id) else{return;};
+                    let Some(id)=self.rows.ids[i] else{return;};
                     self.drag=Some((id,p));unsafe{SetCapture(self.host);}
                 }
             }
@@ -1291,7 +1289,7 @@ impl Rail {
             WM_CAPTURECHANGED=>{self.drag=None;if self.open && !contains(self.area,p){timer(self.host,CLOSE,320);}}
             WM_RBUTTONUP if self.open && self.pending().is_none()=>{
                 if let Some(i)=self.index(p) {
-                    let Some(id)=self.groups.get(self.first+self.page+i).map(|g|g[0].id) else{return;};
+                    let Some(id)=self.rows.ids[i] else{return;};
                     if split(&mut self.groups,id){self.apply(true);self.paint();}
                 }
             }
@@ -1416,8 +1414,7 @@ pub fn activate_parked(h:HWND)->bool{
                 .unwrap_or(side);
             if !select(&mut rail.groups,id,false){return false;}
             let last=rail.flight.take();
-            rail.flight=Flight::start(rail.screen,from,side,previous.as_ref(),&rail.groups[0][0]);
-            if let (Some(f),Some(prev))=(rail.flight.as_mut(),last.as_ref()){f.resume(prev);}
+            rail.flight=Flight::start(rail.screen,from,side,previous.as_ref(),&rail.groups[0][0],last.as_ref());
             rail.launch(true);
             return true;
         }
@@ -1860,7 +1857,7 @@ mod tests{
             let a=r.slot(0);
             let b=r.slot(1);
             crate::flyout::set_motion(true);
-            let f=Flight::start(d.rect,a,b,Some(&clients[0]),&clients[1]).unwrap();
+            let f=Flight::start(d.rect,a,b,Some(&clients[0]),&clients[1],None).unwrap();
             while f.step(){pump(15);}
             drop(f);
             sample("after animation");
@@ -1869,8 +1866,15 @@ mod tests{
                 let next=r.groups[1][0].clone();
                 assert!(select(&mut r.groups,next.id,false));
                 let previous=r.flight.take();
-                r.flight=Flight::start(d.rect,a,b,Some(&old),&next);
-                if let Some(prev)=previous{r.flight.as_mut().unwrap().resume(&prev);}
+                r.flight=Flight::start(d.rect,a,b,Some(&old),&next,previous.as_ref());
+                if let Some(prev)=previous{
+                    let cur=r.flight.as_ref().unwrap();
+                    for (_,id,from,_) in &cur.tracks{
+                        if let Some((_,_,start,end))=prev.tracks.iter().find(|v|v.1==*id){
+                            assert_eq!(*from,tween(*start,*end,prev.displayed.get()));
+                        }
+                    }
+                }
                 r.launch(false);
                 if turn==0{assert!(!old.id.marked() && !IsIconic(old.id.0).as_bool());}
                 pump(35);

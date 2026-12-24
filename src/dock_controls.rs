@@ -40,7 +40,7 @@ impl Button {
 
 #[derive(Clone,Copy)]
 pub(super) struct Layout {
-    left:f64, right:f64, cy:f64, pitch:f64, height:f64, free:f64, room:f64, extra:f64, wing:f64, rise:f64, compact:bool,
+    left:f64, right:f64, cy:f64, pitch:f64, height:f64, free:f64, room:f64, extra:f64, wing:f64, rise:f64, compact:bool, weights:[f32;4],
 }
 
 impl Layout {
@@ -50,7 +50,7 @@ impl Layout {
         let inset=((free-3.*pitch-12.)*0.32).clamp(12.,22.);
         if free<inset+3.*pitch+26. {return None;}
         let anchor=free-8.;
-        Some(Self {left:anchor-3.*pitch-12.,right:width-anchor,cy,pitch,height,free,room:free-3.*pitch-36.,extra:0.,wing:0.,rise:0.,compact:false})
+        Some(Self {left:anchor-3.*pitch-12.,right:width-anchor,cy,pitch,height,free,room:free-3.*pitch-36.,extra:0.,wing:0.,rise:0.,compact:false,weights:[1.;4]})
     }
 
     pub fn wave_visible(self)->bool {self.extra>=118. && self.height>=43.}
@@ -69,8 +69,16 @@ impl Layout {
         self
     }
 
+    pub(super) fn actions(mut self,weights:[f32;4])->Self {self.weights=weights;self}
+    fn spaces(self)->[f32;4]{
+        let mut n=0;
+        self.weights.map(|v|{
+            if v>0. {n+=1;}
+            if n<=2 {v}else{v*(self.wing as f32*2.-(n-3) as f32).clamp(0.,1.)}
+        })
+    }
     pub fn extend(mut self,t:f32)->Self {
-        if self.free>=4.*self.pitch+36. {self.wing=t.clamp(0.,1.025) as f64;}
+        if self.free>=self.weights.iter().filter(|&&x|x>0.).count() as f64*self.pitch+36. {self.wing=t.clamp(0.,1.025) as f64;}
         self
     }
 
@@ -98,7 +106,8 @@ impl Layout {
     }
 
     fn width(self,idx:usize)->f64 {
-        12.+if idx==0 {(if self.extra>0. {self.pitch}else{self.spacing(0)})*3.+self.extra}else{self.pitch*(2.+2.*self.wing)}
+        if idx==0 {12.+(if self.extra>0. {self.pitch}else{self.spacing(0)})*3.+self.extra}
+        else{let n=self.spaces().iter().sum::<f32>() as f64;12.*n.min(1.)+self.pitch*n}
     }
 
     pub fn over_heart(self,x:f64,y:f64)->bool {
@@ -130,7 +139,7 @@ impl Layout {
     }
 
     fn groups(self)->[(f64,&'static [Button]);2] {
-        [(self.left+self.transport(),&[Previous,PlayPause,Next]),(self.right,if self.wing>0. {&[Desktop,Overview,Snip,Lock]}else{&[Desktop,Overview]})]
+        [(self.left+self.transport(),&[Previous,PlayPause,Next]),(self.right,if self.wing>0. || self.weights!=[1.;4] {&[Desktop,Overview,Snip,Lock]}else{&[Desktop,Overview]})]
     }
 
     pub(super) fn hit(self,x:f64,y:f64)->Option<Button> {
@@ -138,8 +147,15 @@ impl Layout {
         for (idx,(start,buttons)) in self.groups().into_iter().enumerate() {
             let dx=x-start-6.;
             if dx>=0. {
+                if idx==1 {
+                    let mut end=0.;
+                    for (i,space) in self.spaces().into_iter().enumerate(){
+                        end+=space as f64*self.pitch;
+                        if dx<end{return buttons.get(i).copied().filter(|_|space>=0.99 && (i<2 || self.wing>=0.99 || self.weights[..i].iter().filter(|&&x|x>0.).count()<2))}
+                    }
+                    continue;
+                }
                 let i=(dx/self.spacing(idx)) as usize;
-                if idx==1 && i>=2 && self.wing<0.99 {return None;}
                 if let Some(&b)=buttons.get(i) {return Some(b);}
             }
         }
@@ -162,6 +178,7 @@ pub(super) struct Panels {
     outgoing:Option<Pixmap>,
     detail:Option<(usize,Pixmap)>,
     pub inside:bool,
+    pub widths:Option<[f32;4]>,
     pointer:Option<(usize,f32,f32)>,
     lights:[(f32,f32,f32);2],
     edge:[f32;2],target_edge:[f32;2],
@@ -329,6 +346,13 @@ impl Panels {
             self.pending_skip=Some((std::time::Instant::now(),if b==Previous {-1.}else{1.}));
         }
     }
+    pub fn resize(&mut self,target:[bool;4],dt:f32,reduce:bool)->bool{
+        let Some(widths)=self.widths.as_mut()else{return false};
+        let mut changed=false;
+        for (x,on) in widths.iter_mut().zip(target){changed|=approach(x,on,if reduce{0.}else{(-dt*23.).exp()});}
+        if changed{self.revision=self.revision.wrapping_add(1)}else{self.widths=None}
+        changed
+    }
     pub fn wing(&self)->f32 {self.motion.wing}
     pub fn point(&mut self,p:Option<(usize,f32,f32)>) {
         if self.pointer!=p {self.pointer=p;self.revision=self.revision.wrapping_add(1);}
@@ -480,6 +504,7 @@ impl Panels {
             let h=h+rise;
             base.map_point(&mut at);
             let w=layout.width(idx) as f32;
+            if w<1. {self.layers[idx]=None;continue;}
             let key=Key{x:at.x.round() as i32,y:at.y.round() as i32,w:(w*dpi).round() as u32,
                 h:(h*dpi).round() as u32,dpi:dpi.to_bits(),extra:extra.to_bits(),scene:generation,
                 track:if idx==0 {self.track}else{0},tint};
@@ -782,8 +807,8 @@ impl Panels {
             let show=if extra>0. {((m.controls-0.26)/0.74).max(0.)}else{1.};
             if show==0. {continue;}
             for (j,&b) in buttons.iter().enumerate() {
-                let show=if idx==1 && j>=2 {
-                    (layout.wing as f32*2.-(j-2) as f32).clamp(0.,1.)
+                let show=if idx==1 {
+                    layout.spaces()[j]
                 }else if extra>0. {
                     let lag=j as f32*0.1;
                     ((show-lag)/(1.-lag)).max(0.)
@@ -794,7 +819,7 @@ impl Panels {
                 let down=m.press[b as usize];
                 let cx=offset+6.+(j as f32+0.5)*pitch;
                 let cy=rise+if extra>0. && h>=43. {h*(0.60-0.10*open)}else{h*0.5};
-                let cx=if idx==1 && j>=2 {cx-pitch*0.5*(1.-show)}else{cx};
+                let cx=if idx==1 {6.+pitch*(layout.spaces()[..j].iter().sum::<f32>()+show*0.5)}else{cx};
                 let local=tf.pre_translate(cx,cy-1.7*hot+2.*down+4.*(1.-show));
                 let v=if colors[j]{23}else{255};
                 if b==Lock && m.hold>0. {
@@ -1238,6 +1263,18 @@ fn extra_actions_follow_visible_glass() {
     let q=p.expanded(false);
     assert!(q.width(0)<p.width(0));
     assert_eq!(q.hit(q.left+q.width(0)/2.,80.),Some(PlayPause));
+}
+
+#[test]
+fn all_right_masks_pack_and_hit(){
+    for mask in 0..16{
+        let p=Layout::new(1600.,80.,61.,360.).unwrap().actions(std::array::from_fn(|i|((mask>>i)&1) as f32)).extend(1.);
+        let mut n=0;
+        for (i,b) in [Desktop,Overview,Snip,Lock].into_iter().enumerate(){
+            if mask&(1<<i)!=0{assert_eq!(p.hit(p.right+6.+(n as f64+0.5)*p.pitch,80.),Some(b));n+=1;}
+        }
+        assert_eq!(p.width(1),if n==0{0.}else{12.+p.pitch*n as f64});
+    }
 }
 
 #[test]

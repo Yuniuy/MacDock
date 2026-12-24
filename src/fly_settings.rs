@@ -37,6 +37,7 @@ pub enum Key {
     PerWindow,
     UpdateCheck,
     WindowsLogo, GlassStyle, Transmission, Blur, Refraction, Highlight, Glow,
+    RightDesktop,RightOverview,RightSnip,RightLock,
     WinSpotlight,
     /// Alt+Space opens Spotlight (main.rs registers the hotkey)
     SpotlightHotkey,
@@ -251,6 +252,10 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::PerWindow => Some(&mut c.switcher_per_window),
         Key::AltBacktick => Some(&mut c.alt_backtick),
         Key::UpdateCheck => Some(&mut c.update_check),
+        Key::RightDesktop=>Some(&mut c.right_actions[0]),
+        Key::RightOverview=>Some(&mut c.right_actions[1]),
+        Key::RightSnip=>Some(&mut c.right_actions[2]),
+        Key::RightLock=>Some(&mut c.right_actions[3]),
         Key::WinSpotlight => {
             let old=(c.win_launchpad,c.win_spotlight);
             (c.win_launchpad,c.win_spotlight)=(v==1.,v==2.);
@@ -371,7 +376,7 @@ const INSET: f32 = 16.0;
 const TITLE_H: f32 = 22.0;
 
 /// Navigation order and localized titles.
-const PANES: [&str;5]=["Dock","Menu Bar","Desktop","General","Liquid Glass"];
+const PANES: [&str;6]=["Dock","Menu Bar","Desktop","General","Liquid Glass","Dock shortcuts"];
 const ID_PANE: u32 = 120; // 120 + page
 const SIDE_W: f32 = 170.0;
 /// Reserve enough space for all twelve Dock switches at the same window height.
@@ -436,6 +441,10 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
             v.push(("Widgets",vec![S(Widgets,"Desktop widgets")]));
             v.push(("Weather effects",vec![Row::Choice(Snow,"Mode",&EFFECT_NAMES)]));
         }
+        5=>v.push(("Quick actions",vec![
+            S(RightDesktop,"Show desktop"),S(RightOverview,"Mission Control"),
+            S(RightSnip,"Take screenshot"),S(RightLock,"Lock computer"),
+        ])),
         4=>{
             v.push(("Appearance",vec![Row::Choice(GlassStyle,"Style",&["Native","Clarity","Frosted","Crystal","Minimal"])]));
             v.push(("",OPTICS.into_iter().zip(["Transparency","Background blur","Refraction","Edge highlights","Pointer light"]).map(|(k,label)|Row::Slider(k,label,0.,100.)).collect()));
@@ -775,6 +784,10 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::PerWindow => b(c.switcher_per_window),
         Key::AltBacktick => b(c.alt_backtick),
         Key::UpdateCheck => b(c.update_check),
+        Key::RightDesktop=>b(c.right_actions[0]),
+        Key::RightOverview=>b(c.right_actions[1]),
+        Key::RightSnip=>b(c.right_actions[2]),
+        Key::RightLock=>b(c.right_actions[3]),
         Key::WinSpotlight => if c.win_spotlight {2.}else{b(c.win_launchpad)},
         Key::SpotlightHotkey => b(c.spotlight_hotkey),
         Key::BatteryPct => b(c.battery_percent),
@@ -796,7 +809,8 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 58] = [
+const ALL: [Key; 62] = [
+    Key::RightDesktop,Key::RightOverview,Key::RightSnip,Key::RightLock,
     Key::WindowsLogo,Key::GlassStyle,Key::Transmission,Key::Blur,Key::Refraction,Key::Highlight,Key::Glow,
     Key::StageSidebar,
     Key::Stage,
@@ -1057,7 +1071,7 @@ impl Content for Settings {
             ed.draw(ui,x,pw);
             return bottom;
         }
-        let captions=["Dock behavior, apps and motion","Status items and system controls","Window groups, widgets and weather","Language, search and shortcuts","One material across your desktop"];
+        let captions=["Dock behavior, apps and motion","Status items and system controls","Window groups, widgets and weather","Language, search and shortcuts","One material across your desktop","Choose what appears on the right"];
         ui.text_mid(x+5.,19.,t(PANES[self.pane]),23.,700,white(250),pw);
         ui.text_mid(x+6.,47.,t(captions[self.pane]),12.5,400,(203,215,237,195),pw);
         if self.pane==0 {action(ui,9102,x+pw-237.,6.,237.,'\u{E8B5}',"Import Windows taskbar pins",false);}
@@ -1351,7 +1365,7 @@ mod tests {
         let mut c=Config::default();
         c.stage_manager=true; c.menu_bar=true; c.ai_usage=true; c.app_switcher=true;
         let mut seen=Vec::new();
-        for (page,count) in [12,8,3,6,0].into_iter().enumerate(){
+        for (page,count) in [12,8,3,6,0,4].into_iter().enumerate(){
             let before=seen.len();
             for (_,rows) in pane_groups(page,&c){
                 for row in rows{
@@ -1369,11 +1383,11 @@ mod tests {
             }
             assert_eq!(seen.len()-before,count);
         }
-        assert_eq!(seen.len(),29); // Win is now a segmented choice.
+        assert_eq!(seen.len(),33); // Win is now a segmented choice.
         for key in [Key::Stage,Key::MenuBar,Key::AiUsage,Key::Switcher]{
             apply(&mut c,key,0.);
         }
-        for page in 0..5{
+        for page in 0..6{
             for (_,rows) in pane_groups(page,&c){
                 assert!(!rows.iter().any(|r|matches!(r,Row::Switch(Key::StageSidebar|Key::BatteryPct|Key::AiUsage|Key::ClaudeOAuth|Key::TrayIcons|Key::MenuBarFullscreen|Key::AltBacktick|Key::PerWindow|Key::ThisScreen,_))));
             }
@@ -1473,7 +1487,7 @@ mod tests {
         c.stage_manager=true; c.menu_bar=true; c.ai_usage=true; c.app_switcher=true; c.desktop_widgets=true;
         let mut s=Settings::new(&c);
         s.advanced=true;
-        for page in 0..5{
+        for page in 0..6{
             s.click(ID_PANE+page,0.);
             assert_eq!(s.pane,page as usize);
             let (_,spots)=crate::flyout::pointer_preview(&mut s,1.25,None,None);

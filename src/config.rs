@@ -46,6 +46,7 @@ pub struct Config {
     /// A tap of the Windows key opens Spotlight instead of Start.
     pub win_spotlight: bool,
     pub win_launchpad: bool,
+    pub right_actions:[bool;4],
     /// Alt+Space opens Spotlight. On by default as it always was; off leaves the key to launchers such as Flow Launcher.
     pub spotlight_hotkey: bool,
     /// Christmas touches (snow, festive dock dots, calendar countdown): "auto" (December only), "on", "off"
@@ -341,6 +342,7 @@ impl Default for Config {
             window_fan: true,
             win_spotlight: false,
             win_launchpad:false,
+            right_actions:[true;4],
             spotlight_hotkey: true, // as it has always been; Flow Launcher and the like can ask for the key off
             seasonal: "auto".into(),
             snow: true,
@@ -435,6 +437,7 @@ impl Config {
         b("YunineUpdateCheck", &mut c.update_check); // Never inherit opt-in for a different repository.
         b("WindowFan", &mut c.window_fan);
         b("WinKeySpotlight", &mut c.win_spotlight);
+        for (i,name) in ["RightDesktop","RightOverview","RightSnip","RightLock"].iter().enumerate(){b(name,&mut c.right_actions[i]);}
         b("WinKeyLaunchpad", &mut c.win_launchpad);
         c.win_launchpad &= !c.win_spotlight;
         b("SpotlightHotkey", &mut c.spotlight_hotkey);
@@ -579,6 +582,10 @@ impl Config {
             "WindowFan": self.window_fan,
             "WinKeySpotlight": self.win_spotlight,
             "WinKeyLaunchpad":self.win_launchpad,
+            "RightDesktop":self.right_actions[0],
+            "RightOverview":self.right_actions[1],
+            "RightSnip":self.right_actions[2],
+            "RightLock":self.right_actions[3],
             "SpotlightHotkey": self.spotlight_hotkey,
             "Seasonal": self.seasonal,
             "Snow": self.snow,

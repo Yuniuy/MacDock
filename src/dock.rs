@@ -1422,6 +1422,10 @@ impl Dock {
             }
             self.wake();
         }
+        if old.right_actions!=self.cfg.right_actions{
+            self.panels.widths.get_or_insert(old.right_actions.map(|v|v as u8 as f32));
+            self.control_press=None; self.drawn.clear();self.wake();
+        }
         if old.glass!=self.cfg.glass {self.behind=None; self.glass_layer=None; self.backdrop_gen=self.backdrop_gen.wrapping_add(1);}
         if old.live_glass != self.cfg.live_glass {
             // off: stop every capture and fall back to the wallpaper glass; on: the next frame starts them again
@@ -2289,7 +2293,7 @@ impl Dock {
         let free=(rest-reserve).min(self.plate_left)
             .min(self.win_w-self.plate_left-self.plate_w);
         let cy=self.win_h-self.bottom_gap()-self.plate_h()*0.5;
-        controls::Layout::new(self.win_w,cy,self.plate_h(),free).map(|l|l.expanded(self.panels.media.is_some()).extend(self.panels.wing()).lift(self.panels.lift()))
+        controls::Layout::new(self.win_w,cy,self.plate_h(),free).map(|l|l.actions(self.panels.widths.unwrap_or(self.cfg.right_actions.map(|on|on as u8 as f32))).expanded(self.panels.media.is_some()).extend(self.panels.wing()).lift(self.panels.lift()))
     }
 
     fn music_clock(&mut self, active:bool) {
@@ -3236,6 +3240,7 @@ impl Dock {
         self.music_clock(animate_music);
         let beat=if animate_music {(t*16.) as u64}else{0};
         self.panels.beat=beat;
+        settled &= !self.panels.resize(self.cfg.right_actions,dt as f32,self.cfg.reduce_motion);
         settled &= !self.panels.advance(dt as f32,self.control_hover,self.control_press,self.cfg.reduce_motion);
 
         // place icons left to right

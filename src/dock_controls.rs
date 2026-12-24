@@ -3,12 +3,13 @@ use crate::gfx;
 use tiny_skia::{Color,FillRule,FilterQuality,Paint,PathBuilder,Pattern,Pixmap,PixmapMut,PixmapPaint,Point,SpreadMode,Stroke,Transform};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(super) enum Button { Previous, PlayPause, Next, Desktop, Overview, Heart, Snip, Lock }
+pub(super) enum Button { Previous, PlayPause, Next, Desktop, Overview, Heart, Snip, Lock, System }
 use Button::*;
 
 impl Button {
     pub(super) fn run(self,media:Option<&crate::widget_data::Media>) {
         match self {
+            System=>{},
             Previous => crate::widget_data::music_cmd(0,media),
             PlayPause => crate::widget_data::music_cmd(1,media),
             Next => crate::widget_data::music_cmd(2,media),
@@ -40,7 +41,7 @@ impl Button {
 
 #[derive(Clone,Copy)]
 pub(super) struct Layout {
-    left:f64, right:f64, cy:f64, pitch:f64, height:f64, free:f64, room:f64, extra:f64, wing:f64, rise:f64, compact:bool, weights:[f32;4],
+    left:f64, right:f64, cy:f64, pitch:f64, height:f64, free:f64, room:f64, extra:f64, wing:f64, rise:f64, compact:bool, weights:[f32;4], status:f64,solo:bool,
 }
 
 impl Layout {
@@ -50,14 +51,33 @@ impl Layout {
         let inset=((free-3.*pitch-12.)*0.32).clamp(12.,22.);
         if free<inset+3.*pitch+26. {return None;}
         let anchor=free-8.;
-        Some(Self {left:anchor-3.*pitch-12.,right:width-anchor,cy,pitch,height,free,room:free-3.*pitch-36.,extra:0.,wing:0.,rise:0.,compact:false,weights:[1.;4]})
+        Some(Self {left:anchor-3.*pitch-12.,right:width-anchor,cy,pitch,height,free,room:free-3.*pitch-36.,extra:0.,wing:0.,rise:0.,compact:false,weights:[1.;4],status:0.,solo:false})
     }
 
+    pub(super) fn for_dock(width:f64,cy:f64,h:f64,free:f64,weights:[f32;4],status:bool)->Option<Self>{
+        if !status{return Self::new(width,cy,h,free).map(|l|l.actions(weights))}
+        if free<88.{return None}
+        let mut l=Self::new(width,cy,h,free.max(220.))?;
+        l.solo=Self::new(width,cy,h,free).is_none();
+        l.free=free;
+        l.right=width-free+8.;
+        l.weights=weights;
+        let buttons=weights.iter().filter(|&&v|v>0.).count().min(2) as f64*l.pitch;
+        l.status=if free>=242.+buttons{212.}else{58.};
+        if free<l.status+buttons+30.{l.weights=[0.;4];}
+        Some(l)
+    }
+    pub(super) fn compact_status(self)->bool{self.status<100.}
+    pub(super) fn segment(self,x:f64)->usize{
+        if self.compact_status(){return 0}
+        (((x-self.right-64.)/30.).floor() as i32+1).clamp(0,5) as usize
+    }
     pub fn wave_visible(self)->bool {self.extra>=118. && self.height>=43.}
 
     pub(super) fn can_expand(self)->bool {self.room>=48.}
 
     pub(super) fn expanded(mut self,available:bool)->Self {
+        if self.solo{return self}
         if !available {
             self.compact=true;
             self.left+=self.pitch*0.54;
@@ -78,7 +98,7 @@ impl Layout {
         })
     }
     pub fn extend(mut self,t:f32)->Self {
-        if self.free>=self.weights.iter().filter(|&&x|x>0.).count() as f64*self.pitch+36. {self.wing=t.clamp(0.,1.025) as f64;}
+        if self.free>=self.status+self.weights.iter().filter(|&&x|x>0.).count() as f64*self.pitch+36. {self.wing=t.clamp(0.,1.025) as f64;}
         self
     }
 
@@ -107,7 +127,7 @@ impl Layout {
 
     fn width(self,idx:usize)->f64 {
         if idx==0 {12.+(if self.extra>0. {self.pitch}else{self.spacing(0)})*3.+self.extra}
-        else{let n=self.spaces().iter().sum::<f32>() as f64;12.*n.min(1.)+self.pitch*n}
+        else{let n=self.spaces().iter().sum::<f32>() as f64;if self.status>0.{self.status+12.+self.pitch*n}else{12.*n.min(1.)+self.pitch*n}}
     }
 
     pub fn over_heart(self,x:f64,y:f64)->bool {
@@ -125,6 +145,7 @@ impl Layout {
         }
         if (y-self.cy).abs()>self.height*0.5 {return None}
         for (idx,(start,_)) in self.groups().into_iter().enumerate(){
+            if idx==0 && self.solo{continue}
             let left=if idx==0 {self.left}else{start};
             let width=self.width(idx);
             if (left..=left+width).contains(&x) {
@@ -145,7 +166,9 @@ impl Layout {
     pub(super) fn hit(self,x:f64,y:f64)->Option<Button> {
         if (y-self.cy).abs()>self.height*0.5-2. {return None;}
         for (idx,(start,buttons)) in self.groups().into_iter().enumerate() {
-            let dx=x-start-6.;
+            if idx==0 && self.solo{continue}
+            if idx==1 && self.status>0. && x>=start && x<start+self.status+6.{return Some(System)}
+            let dx=x-start-6.-if idx==1{self.status}else{0.};
             if dx>=0. {
                 if idx==1 {
                     let mut end=0.;
@@ -178,6 +201,7 @@ pub(super) struct Panels {
     outgoing:Option<Pixmap>,
     detail:Option<(usize,Pixmap)>,
     pub inside:bool,
+    status:Option<(u16,u16,u16,u16,Option<(u8,bool,bool)>,Option<crate::menubar::Net>)>,
     pub widths:Option<[f32;4]>,
     pointer:Option<(usize,f32,f32)>,
     lights:[(f32,f32,f32);2],
@@ -346,6 +370,13 @@ impl Panels {
             self.pending_skip=Some((std::time::Instant::now(),if b==Previous {-1.}else{1.}));
         }
     }
+    pub fn update_status(&mut self)->bool {
+        let t=unsafe{windows::Win32::System::SystemInformation::GetLocalTime()};
+        let now=(t.wMonth,t.wDay,t.wHour,t.wMinute,crate::menubar::power(),crate::menubar::dock_net());
+        if self.status==Some(now){return false}
+        self.status=Some(now);self.layers[1]=None;self.revision=self.revision.wrapping_add(1);true
+    }
+
     pub fn resize(&mut self,target:[bool;4],dt:f32,reduce:bool)->bool{
         let Some(widths)=self.widths.as_mut()else{return false};
         let mut changed=false;
@@ -496,6 +527,7 @@ impl Panels {
     fn prepare(&mut self,layout:Layout,base:Transform,dpi:f32,scene:Option<(&Pixmap,f32,f32)>,generation:u64,tint:Tint) {
         let h=layout.height as f32;
         for (idx,(start,_)) in layout.groups().into_iter().enumerate() {
+            if idx==0 && layout.solo {continue;}
             let pitch=layout.spacing(idx) as f32;
             let extra=if idx==0 {layout.extra as f32}else{0.};
             let offset=if idx==0 {layout.transport() as f32}else{0.};
@@ -540,6 +572,11 @@ impl Panels {
                     (pos*dpi) as i32,(h*0.5*dpi) as i32,(8.*dpi) as i32,false).unwrap_or(false);
                 let label_dark=dark(w*0.5);
                 let colors:[bool;4]=std::array::from_fn(|i|dark(offset+6.+(i as f32+0.5)*pitch));
+                if idx==1 && layout.status>0. {
+                    if let Some((month,day,hour,min,bat,net))=self.status {
+                        draw_status(&mut p,dpi,h,label_dark,layout.compact_status(),(month,day,hour,min),bat,net);
+                    }
+                }
                 if idx==0 {
                     let h=layout.height as f32;
                     let tag=(key.track,key.w,key.dpi,h.to_bits(),label_dark);
@@ -598,6 +635,7 @@ impl Panels {
     fn composite(&mut self,layout:Layout,pm:&mut PixmapMut,dpi:f32,count:usize){
         let h=layout.height as f32;
         for (idx,(_,buttons)) in layout.groups().into_iter().take(count).enumerate() {
+            if idx==0 && layout.solo {continue;}
             let pitch=layout.spacing(idx) as f32;
             let extra=if idx==0 {layout.extra as f32}else{0.};
             let offset=if idx==0 {layout.transport() as f32}else{0.};
@@ -819,7 +857,7 @@ impl Panels {
                 let down=m.press[b as usize];
                 let cx=offset+6.+(j as f32+0.5)*pitch;
                 let cy=rise+if extra>0. && h>=43. {h*(0.60-0.10*open)}else{h*0.5};
-                let cx=if idx==1 {6.+pitch*(layout.spaces()[..j].iter().sum::<f32>()+show*0.5)}else{cx};
+                let cx=if idx==1 {layout.status as f32+6.+pitch*(layout.spaces()[..j].iter().sum::<f32>()+show*0.5)}else{cx};
                 let local=tf.pre_translate(cx,cy-1.7*hot+2.*down+4.*(1.-show));
                 let v=if colors[j]{23}else{255};
                 if b==Lock && m.hold>0. {
@@ -878,6 +916,61 @@ impl Panels {
 }
 
 // Leave the capsule's curved end clear, including both crossfade frames.
+fn draw_status(p:&mut Pixmap,d:f32,h:f32,dark:bool,compact:bool,time:(u16,u16,u16,u16),bat:Option<(u8,bool,bool)>,net:Option<crate::menubar::Net>){
+    use crate::menubar::{self,Net};
+    let (mo,day,hr,min)=time;
+    let mid=h*0.5*d;
+    label(p,&format!("{hr:02}:{min:02}"),8.*d,52.*d,mid-6.*d,12.5*d,600,dark,true);
+    label(p,&format!("{mo:02}/{day:02}"),8.*d,52.*d,mid+7.*d,10.*d,430,dark,true);
+    if compact{return}
+    let Some(mut layer)=Pixmap::new((214.*d).ceil() as u32,p.height())else{return};
+    let tf=Transform::from_scale(d,d);
+    let cy=h*0.5;
+    let mut paint=Paint::default();paint.set_color_rgba8(255,255,255,240);
+    let mut b=PathBuilder::new();
+    b.move_to(73.,cy+4.);b.line_to(85.,cy+4.);b.quad_to(84.,cy+2.,84.,cy-1.);
+    b.cubic_to(84.,cy-9.,74.,cy-9.,74.,cy-1.);b.quad_to(74.,cy+2.,73.,cy+4.);
+    b.move_to(77.,cy+6.);b.quad_to(79.,cy+8.,81.,cy+6.);
+    b.move_to(103.,cy+3.);b.line_to(109.,cy-3.);b.line_to(115.,cy+3.);
+    if let Some(path)=b.finish(){layer.stroke_path(&path,&paint,&Stroke{width:1.65,line_cap:tiny_skia::LineCap::Round,line_join:tiny_skia::LineJoin::Round,..Default::default()},tf,None);}
+    match net{
+        Some(Net::Wifi(b))=>menubar::draw_wifi(&mut layer,130.*d,mid-6.*d,18.*d,13.*d,b,false),
+        Some(Net::Wired)=>menubar::draw_wired(&mut layer,130.*d,mid,d),
+        Some(Net::WifiLimited|Net::WiredLimited)=>menubar::draw_bang(&mut layer,136.*d,mid-6.*d,13.*d),
+        _=>menubar::draw_wifi_slashed(&mut layer,130.*d,mid-6.*d,18.*d,13.*d),
+    }
+    if let Some((pct,ac,ch))=bat{menubar::draw_battery(&mut layer,157.*d,mid-6.*d,24.*d,12.*d,pct,ac,ch);}
+    else{label(&mut layer,"AC",157.*d,24.*d,mid,11.*d,600,false,true);}
+    menubar::draw_cc(&mut layer,190.*d,mid,d);
+    if dark{for px in layer.data_mut().chunks_exact_mut(4){let a=px[3]/10;px[..3].fill(a);}}
+    gfx::blit_over(&mut p.as_mut(),&layer,0,0);
+}
+
+#[test]
+fn system_strip_layout(){
+    for (free,compact) in [(96.,true),(240.,true),(360.,false)]{
+        let l=Layout::for_dock(1920.,64.,53.,free,[1.;4],true).unwrap().extend(1.);
+        assert_eq!(l.compact_status(),compact);
+        assert!(l.right+l.width(1)<=1920.);
+        assert_eq!(l.hit(l.right+24.,64.),Some(System));
+        if !compact {for i in 1..=5{assert_eq!(l.segment(l.right+79.+30.*(i-1) as f64),i);}}
+    }
+}
+#[test]
+#[ignore]
+fn system_strip_preview(){
+    let mut image=Pixmap::new(900,300).unwrap();
+    image.fill(Color::from_rgba8(78,53,39,255));
+    let mut panels=Panels::default();
+    panels.update_status();
+    for (n,free) in [410.,220.,96.].into_iter().enumerate(){
+        let mut l=Layout::for_dock(750.,34.+66.*n as f64,52.,free,[1.;4],true).unwrap();
+        l.right=22.;l.solo=true;
+        panels.draw(l,&mut image.as_mut(),Transform::from_scale(1.5,1.5),1.5,None,0,None);
+    }
+    assert!(gfx::save_png("target/status-preview.png",900,300,image.data()));
+}
+
 fn art_box(h:f32,playing:f32,hover:f32)->(f32,f32) {
     (h*0.64,h*(0.68+0.02*playing+0.012*hover))
 }
@@ -969,6 +1062,7 @@ fn glyph(pm:&mut PixmapMut,tf:Transform,b:Button,ink:&Paint,t:f32) {
         }
     };
     match b {
+        System=>{},
         Desktop=>{
             rect(pm,-9.,-7.,18.,12.,2.6,true);
             for sign in [-1.,1.] {

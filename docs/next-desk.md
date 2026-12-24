@@ -3,3 +3,4 @@
 - Preview and insert dragged applications without intercepting documents or Trash — 投递分区及设置回归通过。真实资源管理器拖放待验收。 test result: ok. 51 passed; 0 failed; 7 ignored; 0 measured; 323 filtered out; finished in 8.41s
 - Keep taskbar import in the Dock header with its own command ID — 校验按钮与标签页互不重叠。 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 380 filtered out; finished in 3.79s
 - Animate and hit-test independently configurable Dock shortcuts — 四项 16 种组合及设置点击分派测试。 test result: ok. 18 passed; 0 failed; 4 ignored; 0 measured; 360 filtered out; finished in 8.63s
+- Add opt-in adaptive status controls and monitor-aware bottom flyouts — 三档状态区与中英文设置已渲染，原轮盘配置往返测试通过。 test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 382 filtered out; finished in 0.00s

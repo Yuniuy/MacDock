@@ -38,6 +38,7 @@ pub enum Key {
     UpdateCheck,
     WindowsLogo, GlassStyle, Transmission, Blur, Refraction, Highlight, Glow,
     RightDesktop,RightOverview,RightSnip,RightLock,
+    DockStatus,
     WinSpotlight,
     /// Alt+Space opens Spotlight (main.rs registers the hotkey)
     SpotlightHotkey,
@@ -245,6 +246,7 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::Tiles => Some(&mut c.icon_tiles),
         Key::Badges => Some(&mut c.badges),
         Key::HideTaskbar => Some(&mut c.hide_taskbar),
+        Key::DockStatus=>Some(&mut c.dock_status),
         Key::MenuBar => Some(&mut c.menu_bar),
         Key::Widgets => Some(&mut c.desktop_widgets),
         Key::Switcher => Some(&mut c.app_switcher),
@@ -419,6 +421,7 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
                 bar.push(S(BatteryPct,"Battery percentage"));
                 bar.push(S(TrayIcons,"Background apps button"));
             }
+            bar.push(S(DockStatus,"Show Dock status when the menu bar is off"));
             v.push(("Status area",bar));
             if c.menu_bar {
                 let mut ai=vec![S(AiUsage,"AI usage in the menu bar")];
@@ -777,6 +780,7 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::Tiles => b(c.icon_tiles),
         Key::Badges => b(c.badges),
         Key::HideTaskbar => b(c.hide_taskbar),
+        Key::DockStatus=>b(c.dock_status),
         Key::MenuBar => b(c.menu_bar),
         Key::Widgets => b(c.desktop_widgets),
         Key::Switcher => b(c.app_switcher),
@@ -809,7 +813,7 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 62] = [
+const ALL: [Key; 63] = [Key::DockStatus,
     Key::RightDesktop,Key::RightOverview,Key::RightSnip,Key::RightLock,
     Key::WindowsLogo,Key::GlassStyle,Key::Transmission,Key::Blur,Key::Refraction,Key::Highlight,Key::Glow,
     Key::StageSidebar,
@@ -1365,7 +1369,7 @@ mod tests {
         let mut c=Config::default();
         c.stage_manager=true; c.menu_bar=true; c.ai_usage=true; c.app_switcher=true;
         let mut seen=Vec::new();
-        for (page,count) in [12,8,3,6,0,4].into_iter().enumerate(){
+        for (page,count) in [12,9,3,6,0,4].into_iter().enumerate(){
             let before=seen.len();
             for (_,rows) in pane_groups(page,&c){
                 for row in rows{
@@ -1383,7 +1387,7 @@ mod tests {
             }
             assert_eq!(seen.len()-before,count);
         }
-        assert_eq!(seen.len(),33); // Win is now a segmented choice.
+        assert_eq!(seen.len(),34); // Win is now a segmented choice.
         for key in [Key::Stage,Key::MenuBar,Key::AiUsage,Key::Switcher]{
             apply(&mut c,key,0.);
         }

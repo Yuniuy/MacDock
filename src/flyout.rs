@@ -927,6 +927,7 @@ pub struct Flyout {
     right_px: i32, // the anchor's right edge
     top_px: i32,
     screen_w_px: i32,
+    from_dock:bool,
     notice_area:Option<windows::Win32::Foundation::RECT>,
     pos: (i32, i32),
     mouse: Option<(f32, f32)>, // content coordinates
@@ -986,7 +987,14 @@ impl Flyout {
     }
     /// Open under the menu bar item whose right edge is `right_px`; `top_px` is the bar's bottom.
     pub fn open(kind: crate::menubar::Extra, content: Box<dyn Content>, right_px: i32, top_px: i32, dpi: f64) -> Flyout {
-        let notice=(kind==crate::menubar::Extra::Notifications).then(crate::display::cursor_work_area);
+        Self::open_at(kind,content,right_px,top_px,dpi,None)
+    }
+    pub fn above_dock(kind:crate::menubar::Extra,content:Box<dyn Content>,bottom:i32)->Self{
+        Self::open_at(kind,content,0,0,1.,Some(bottom))
+    }
+    fn open_at(kind:crate::menubar::Extra,content:Box<dyn Content>,right_px:i32,top_px:i32,dpi:f64,bottom:Option<i32>)->Self{
+        let mut notice=(bottom.is_some()||kind==crate::menubar::Extra::Notifications).then(crate::display::cursor_work_area);
+        if let (Some((area,_)),Some(edge))=(&mut notice,bottom){area.bottom=area.bottom.min(edge);}
         let notice_area=notice.map(|v|v.0);
         let dpi=notice.map_or_else(||content.centered_work_area().map_or(dpi,|(_,scale)|scale),|v|v.1);
         let top_px=notice_area.map_or(top_px,|r|r.top+(10.*dpi) as i32);
@@ -997,7 +1005,7 @@ impl Flyout {
         let hwnd = create_window(window);
         let screen_w_px = unsafe { GetSystemMetrics(SM_CXSCREEN) };
         let mut f = Flyout {
-            hwnd, kind, content, notice_area, origin, dpi: dpi as f32, right_px, top_px, screen_w_px, pos: (0, 0), mouse: None, hot: None,
+            hwnd, kind, content, from_dock:bottom.is_some(),notice_area, origin, dpi: dpi as f32, right_px, top_px, screen_w_px, pos: (0, 0), mouse: None, hot: None,
             press: None, spots: Vec::new(), surface: None, stage_pm: None, opening_layer: None, glass: None, under: None, feed: Default::default(), glass_h: 0.0, tracking: false, stay_open: window, tray_menu: None, window, moved: None,
             full: false, view: (dpi as f32, 0.0, 0.0), stage: false, resume_ms, born: std::time::Instant::now(), anim_timer: false, last_anim: std::time::Instant::now(),
             scroll: 0.0, overflow: 0.0,
@@ -1489,7 +1497,7 @@ impl Flyout {
         };
         let x = x.min(self.screen_w_px - win_w - (4.0 * s) as i32).max((8.0 * s) as i32);
         let x=self.notice_area.map_or(x,|r|(r.right-win_w-(4.*s) as i32).max(r.left));
-        let y = self.top_px - (7.0 * s) as i32;
+        let y = if self.from_dock {let r=self.notice_area.unwrap();(r.bottom-total_h as i32).max(r.top)}else{self.top_px - (7.0 * s) as i32};
         let (x, y) = self.moved.unwrap_or((x, y));
         // Capture once before showing the panel. Reuse this strip on subpages
         // so resizing never feeds a copy of the visible panel into its own lens.
@@ -1502,7 +1510,7 @@ impl Flyout {
             };
             // Store the raw pre-open image. Both opening and live frames
             // must pass through exactly one blur of the same size.
-            self.under=Self::raw_under(x,y,pw,seed_h);
+            self.under=Self::raw_under(x,y,pw,if self.from_dock{total_h}else{seed_h});
         }
         if control && (self.glass.is_none() || self.glass_h != panel_h) {
             self.glass=None;

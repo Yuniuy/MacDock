@@ -140,7 +140,7 @@ struct Slot {
 
 // ------------------------------------------------------------------ status sources
 
-fn power() -> Option<(u8, bool, bool)> {
+pub(crate) fn power() -> Option<(u8, bool, bool)> {
     let mut ps = SYSTEM_POWER_STATUS::default();
     unsafe { GetSystemPowerStatus(&mut ps).ok()? };
     if ps.BatteryFlag == 128 || ps.BatteryLifePercent > 100 {
@@ -231,6 +231,22 @@ fn read_net() -> Net {
 /// thread (measured 27 Nov 2026), which held up a dock frame every 5 s; here they hold up nothing.
 static NET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
 
+// Bottom-only mode subscribes once; it never starts a second polling loop.
+pub(crate) fn dock_net()->Option<Net>{
+    use windows::Networking::Connectivity::{NetworkInformation,NetworkStatusChangedEventHandler};
+    static INIT:std::sync::Once=std::sync::Once::new();
+    fn sample(){
+        let code=match read_net(){Net::Wifi(n)=>n.min(3),Net::Wired=>4,Net::Off=>5,Net::WifiLimited=>6,Net::WiredLimited=>7};
+        NET.store(code,std::sync::atomic::Ordering::Relaxed);
+    }
+    INIT.call_once(||{
+        let handler=NetworkStatusChangedEventHandler::new(|_|{sample();Ok(())});
+        let _=NetworkInformation::NetworkStatusChanged(&handler);
+        sample();
+    });
+    net_now()
+}
+
 fn watch_net() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -254,7 +270,7 @@ fn watch_net() {
 }
 
 /// The last state the watcher read, or None before its first read.
-fn net_now() -> Option<Net> {
+pub(crate) fn net_now() -> Option<Net> {
     match NET.load(std::sync::atomic::Ordering::Relaxed) {
         b @ 0..=3 => Some(Net::Wifi(b)),
         4 => Some(Net::Wired),
@@ -1971,7 +1987,7 @@ fn draw_logo(pm: &mut Pixmap, x: f32, mid: f32, dpi: f32) {
 }
 
 /// Two switch pills, knob left in the top one and right in the bottom one.
-fn draw_cc(pm: &mut Pixmap, x: f32, mid: f32, dpi: f32) {
+pub(crate) fn draw_cc(pm: &mut Pixmap, x: f32, mid: f32, dpi: f32) {
     let (w, h, gap) = (19.0 * dpi, 6.9 * dpi, 2.2 * dpi);
     let top = mid - (h * 2.0 + gap) / 2.0;
     for i in 0..2 {
@@ -2068,7 +2084,7 @@ fn draw_activity(pm:&mut Pixmap,x:f32,mid:f32,dpi:f32,pct:Option<f64>,live:bool)
     }
 }
 
-fn draw_wired(pm:&mut Pixmap,x:f32,mid:f32,dpi:f32) {
+pub(crate) fn draw_wired(pm:&mut Pixmap,x:f32,mid:f32,dpi:f32) {
     let mut p=PathBuilder::new();
     for (base,dir) in [(1.,1.),(16.,-1.)] {
         let x=x+base*dpi;

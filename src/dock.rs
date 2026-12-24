@@ -140,6 +140,7 @@ pub enum Act {
     Restore { front: HWND, minimized: Vec<HWND> },
     OpenSettings,
     OpenLaunchpad,
+    DockPanel(crate::menubar::Extra,i32),
     RecallWeChat(crate::wechat::Session),
 }
 
@@ -1260,6 +1261,7 @@ impl Dock {
 
     pub fn start(&mut self) {
         self.load_frost();
+        if self.show_status(){self.panels.update_status();}
         if self.cfg.badges {
             self.seen = Some(badges::Seen::load());
         }
@@ -1421,6 +1423,10 @@ impl Dock {
                 if !item.attention_bounce {item.bounce_t=0.;}
             }
             self.wake();
+        }
+        if (old.dock_status,old.menu_bar)!=(self.cfg.dock_status,self.cfg.menu_bar){
+            if self.show_status(){self.panels.update_status();}
+            self.fit_icons();self.fit_window();self.panels.clear();self.drawn.clear();self.wake();
         }
         if old.right_actions!=self.cfg.right_actions{
             self.panels.widths.get_or_insert(old.right_actions.map(|v|v as u8 as f32));
@@ -2139,7 +2145,8 @@ impl Dock {
             return;
         }
         let slots=self.items.iter().filter(|i|!i.leaving).count() as f64;
-        let b = ((self.along_limit() - 32. - self.along_pad()*2. - 1.) /
+        let status_space=if self.show_status(){216.}else{0.};
+        let b = ((self.along_limit() - status_space - 32. - self.along_pad()*2. - 1.) /
             (n+slots*slot_gap(self.edge()))).max(1.);
         let next = if b >= self.profile.size.unwrap_or(self.cfg.icon_size) { f64::MAX } else { b.floor() };
         if next != self.fit_b {
@@ -2158,7 +2165,7 @@ impl Dock {
         let (b, gap) = (self.b(), self.gap());
         let side = self.edge().vertical();
         let along = self.along_limit().min(
-            self.items.iter().map(|i| i.wide).sum::<f64>() * (b * self.profile.zoom.unwrap_or(self.cfg.magnify) + gap) + self.along_pad() * 2.0 + 2.0 * gap + if side { 0.0 } else { 320.0 },
+            self.items.iter().map(|i| i.wide).sum::<f64>() * (b * self.profile.zoom.unwrap_or(self.cfg.magnify) + gap) + self.along_pad() * 2.0 + 2.0 * gap + if side { 0.0 }else if self.show_status(){800.} else { 320.0 },
         );
         let across = self.bottom_gap() + self.plate_h() + b * (self.profile.zoom.unwrap_or(self.cfg.magnify) - 1.0) + if side { 180.0 } else { 64.0 };
         // Snap extents before subtracting them from an edge. Independently rounding
@@ -2284,6 +2291,7 @@ impl Dock {
         self.items.iter().position(|i| i.key == key)
     }
 
+    fn show_status(&self)->bool{self.cfg.dock_status&&!self.cfg.menu_bar&&!self.edge().vertical()}
     fn controls(&self) -> Option<controls::Layout> {
         if self.edge().vertical() || self.fullscreen {return None;}
         let rest=(self.win_w-self.width(|_|1.))*0.5-self.along_pad();
@@ -2293,7 +2301,9 @@ impl Dock {
         let free=(rest-reserve).min(self.plate_left)
             .min(self.win_w-self.plate_left-self.plate_w);
         let cy=self.win_h-self.bottom_gap()-self.plate_h()*0.5;
-        controls::Layout::new(self.win_w,cy,self.plate_h(),free).map(|l|l.actions(self.panels.widths.unwrap_or(self.cfg.right_actions.map(|on|on as u8 as f32))).expanded(self.panels.media.is_some()).extend(self.panels.wing()).lift(self.panels.lift()))
+        let weights=self.panels.widths.unwrap_or(self.cfg.right_actions.map(|on|on as u8 as f32));
+        controls::Layout::for_dock(self.win_w,cy,self.plate_h(),free,weights,self.show_status())
+            .map(|l|l.expanded(self.panels.media.is_some()).extend(self.panels.wing()).lift(self.panels.lift()))
     }
 
     fn music_clock(&mut self, active:bool) {
@@ -2401,6 +2411,19 @@ impl Dock {
         if let Some(button)=self.control_press.take() {
             let p=self.cursor();
             if self.control_at(p)==Some(button) && (p.0-self.press_pt.0).hypot(p.1-self.press_pt.1)<8. {
+                if button==controls::Button::System {
+                    use crate::menubar::Extra::*;
+                    let layout=self.controls()?;
+                    let top=((self.win_y()+self.win_h-self.bottom_gap()-self.plate_h())*self.dpi).round() as i32;
+                    let choices=[Calendar,Notifications,Tray,Wifi,Battery,ControlCenter];
+                    let i=layout.segment(p.0);
+                    if i!=layout.segment(self.press_pt.0){return None}
+                    let index=if layout.compact_status(){
+                        let entries=["Calendar","Notification Center","Background apps","Network status","Battery","System controls"].map(Entry::item);
+                        self.popup(&entries,Anchor::Above(((self.win_x()+p.0)*self.dpi) as i32,top),self.dpi)?
+                    }else{i};
+                    self.wake();return Some(Act::DockPanel(choices[index],top));
+                }
                 self.panels.skip(button);
                 button.run(self.panels.media.as_ref());
             }
@@ -4096,6 +4119,7 @@ impl Dock {
             DockEv::Up => return self.on_up(),
             DockEv::RightUp => return self.context_menu(),
             DockEv::Refresh => {
+                if self.show_status()&&!self.hidden&&self.panels.update_status(){self.wake();}
                 // Keep event-driven updates immediate, stagger periodic scans when idle.
                 if !self.hidden {
                     use windows::Win32::UI::Input::KeyboardAndMouse::{LASTINPUTINFO,GetLastInputInfo};

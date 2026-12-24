@@ -295,6 +295,7 @@ impl App {
                     self.fly = Some(flyout::Flyout::open(menubar::Extra::Tray, content, right, top, self.dock.dpi));
                 }
             }
+            Act::DockPanel(kind,bottom)=>self.panel_at(kind,0,Some(bottom)),
             Act::OpenSettings => self.open_settings(),
             Act::OpenLaunchpad => self.open_launchpad(),
             Act::Fullscreen => self.update_fullscreen(),
@@ -377,6 +378,9 @@ impl App {
 
     /// Open a menu bar extra under the item ending at `right_px`, or close it if it is the one open.
     fn toggle_flyout(&mut self, kind: menubar::Extra, right_px: i32) {
+        self.panel_at(kind,right_px,None);
+    }
+    fn panel_at(&mut self,kind:menubar::Extra,right_px:i32,bottom:Option<i32>){
         let same = self.fly.as_ref().is_some_and(|f| f.kind == kind);
         if same {
             if let Some(f)=&self.fly {f.restore_focus();}
@@ -400,6 +404,10 @@ impl App {
             menubar::Extra::Launchpad => self.all_apps(),
             menubar::Extra::Spotlight => Box::new(spotlight::Spotlight::new(!self.dock.config().reduce_motion)),
         };
+        if let Some(y)=bottom {
+            let mut f=flyout::Flyout::above_dock(kind,content,y);
+            f.inherit_origin(origin);self.fly=Some(f);return;
+        }
         let Some(b) = self.bar.as_mut() else { return };
         b.set_open_extra(Some(kind));
         let top = b.bottom_px() + if kind.centred() { (40.0 * b.dpi()) as i32 } else { 0 };
@@ -875,6 +883,9 @@ impl App {
                         flyout::Cmd::OpenWifi => {
                             if let Some((_, r)) = self.bar.as_ref().and_then(|b| b.extra_span(menubar::Extra::Wifi)) {
                                 self.toggle_flyout(menubar::Extra::Wifi, r);
+                            }else if self.dock.cfg.dock_status{
+                                let (r,_)=display::cursor_work_area();
+                                self.panel_at(menubar::Extra::Wifi,0,Some(r.bottom));
                             }
                         }
                         _ => {}

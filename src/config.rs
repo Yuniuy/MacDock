@@ -46,6 +46,7 @@ pub struct Config {
     /// A tap of the Windows key opens Spotlight instead of Start.
     pub win_spotlight: bool,
     pub win_launchpad: bool,
+    pub dock_status:bool,
     pub right_actions:[bool;4],
     /// Alt+Space opens Spotlight. On by default as it always was; off leaves the key to launchers such as Flow Launcher.
     pub spotlight_hotkey: bool,
@@ -342,6 +343,7 @@ impl Default for Config {
             window_fan: true,
             win_spotlight: false,
             win_launchpad:false,
+            dock_status:false,
             right_actions:[true;4],
             spotlight_hotkey: true, // as it has always been; Flow Launcher and the like can ask for the key off
             seasonal: "auto".into(),
@@ -424,6 +426,7 @@ impl Config {
             }
         };
         b("HideTaskbar", &mut c.hide_taskbar);
+        b("DockStatus",&mut c.dock_status);
         b("MenuBar", &mut c.menu_bar);
         b("Genie", &mut c.genie);
         b("IconTiles", &mut c.icon_tiles);
@@ -581,6 +584,7 @@ impl Config {
             "YunineUpdateCheck": self.update_check,
             "WindowFan": self.window_fan,
             "WinKeySpotlight": self.win_spotlight,
+            "DockStatus":self.dock_status,
             "WinKeyLaunchpad":self.win_launchpad,
             "RightDesktop":self.right_actions[0],
             "RightOverview":self.right_actions[1],
@@ -719,6 +723,20 @@ mod tests {
         assert!(!off.spotlight_hotkey && !off.alt_backtick);
         let again = Config::from_value(Some(off.to_value())).unwrap();
         assert!(!again.spotlight_hotkey && !again.alt_backtick);
+    }
+
+    #[test]
+    fn feedback_settings_preserve_existing_wheel(){
+        let mut c=Config::from_value(Some(json!({"AppsInDock":true,"MenuBar":false,"WinKeySpotlight":true,
+            "QuickSwitcher":{"trigger":2,"apps":["","C:/apps/one.exe"]}}))).unwrap();
+        assert!(c.win_spotlight&&!c.win_launchpad&&!c.dock_status);
+        assert_eq!(c.right_actions,[true;4]);
+        c.dock_status=true;c.right_actions=[false,true,true,false];
+        let read=Config::from_value(Some(c.to_value())).unwrap();
+        assert!(read.dock_status&&!read.menu_bar&&read.win_spotlight);
+        assert_eq!(read.right_actions,c.right_actions);
+        assert_eq!(read.quick.trigger,2);
+        assert_eq!(read.to_value()["QuickSwitcher"]["apps"][1],"C:/apps/one.exe");
     }
 
     #[test]

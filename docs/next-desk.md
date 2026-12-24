@@ -6,3 +6,4 @@
 - Add opt-in adaptive status controls and monitor-aware bottom flyouts — 三档状态区与中英文设置已渲染，原轮盘配置往返测试通过。 test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 382 filtered out; finished in 0.00s
 - Rebase interrupted stage transitions before presentation and follow visible cards — Live Windows harness with 80 switches and 25 reopen cycles. test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 376 filtered out; finished in 16.32s
 - Verify native insertion and cancellation with an isolated Dock — Native frame captures with test applications. test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 385 filtered out; finished in 2.84s
+- Keep music redraws local when right controls are hidden — Release hidden glass layers, check wide to compact transitions. test result: ok. 297 passed; 0 failed; 90 ignored; 0 measured; 0 filtered out; finished in 15.79s

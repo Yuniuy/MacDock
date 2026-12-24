@@ -527,7 +527,7 @@ impl Panels {
     fn prepare(&mut self,layout:Layout,base:Transform,dpi:f32,scene:Option<(&Pixmap,f32,f32)>,generation:u64,tint:Tint) {
         let h=layout.height as f32;
         for (idx,(start,_)) in layout.groups().into_iter().enumerate() {
-            if idx==0 && layout.solo {continue;}
+            if idx==0 && layout.solo {self.layers[0]=None;continue;}
             let pitch=layout.spacing(idx) as f32;
             let extra=if idx==0 {layout.extra as f32}else{0.};
             let offset=if idx==0 {layout.transport() as f32}else{0.};
@@ -602,8 +602,7 @@ impl Panels {
         if self.layers[0].as_ref().is_none_or(|v|v.0.h!=((layout.height+layout.rise) as f32*dpi).round() as u32) {return false;}
         let mut dirty=[RECT::default();2];
         // Resize just the right glass. Clear the union so retracting never leaves a tail.
-        let Some((old,_,_,_))=&self.layers[1] else{return false;};
-        let old_width=old.w;
+        let old_width=self.layers[1].as_ref().map_or(0,|layer|layer.0.w);
         let new_width=(layout.width(1) as f32*dpi).round() as u32;
         if old_width!=new_width {
             if scene.is_none() {return false;}
@@ -613,7 +612,7 @@ impl Panels {
         let stride=surface.w as usize*4;
         // Only the left group breathes. Pointer, press and reveal changes still
         // invalidate both groups, even when they fall on the same tick as a beat.
-        let count=if old_width==new_width && self.last_composite==Some(self.revision) {1}else{2};
+        let count=if new_width==0 || (old_width==new_width && self.last_composite==Some(self.revision)) {1}else{2};
         for (idx,slot) in self.layers.iter().take(count).enumerate(){
             let Some((k,_,_,_))=slot else{return false};
             let width=if idx==1 {old_width.max(k.w)}else{k.w};
@@ -1165,6 +1164,19 @@ fn expanded_track_keeps_hit_boxes_aligned() {
     assert_eq!(Layout::new(1280.,80.,61.,200.).unwrap().expanded(true).extra,0.);
 }
 
+#[test]
+fn hidden_groups_release_layers() {
+    let mut panels=Panels::default();
+    for (free,status,weights,expected) in [
+        (300.,false,[1.;4],[true,true]),
+        (300.,false,[0.;4],[true,false]),
+        (95.,true,[1.;4],[false,true])
+    ] {
+        let layout=Layout::for_dock(960.,40.,58.,free,weights,status).unwrap();
+        panels.prepare(layout,Transform::identity(),1.,None,0,None);
+        assert_eq!(panels.layers.each_ref().map(Option::is_some),expected);
+    }
+}
 #[test]
 fn beat_only_matches_full_controls() {
     let mut panels=Panels::default();

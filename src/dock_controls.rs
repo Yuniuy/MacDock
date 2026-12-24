@@ -197,6 +197,7 @@ struct Key {
 #[derive(Default)]
 pub(super) struct Panels {
     layers:[Option<(Key,Pixmap,[bool;4],bool)>;2],
+    status_ink:Option<((u32,u32,bool,bool),Pixmap)>,
     caption:Option<Pixmap>,
     outgoing:Option<Pixmap>,
     detail:Option<(usize,Pixmap)>,
@@ -374,7 +375,7 @@ impl Panels {
         let t=unsafe{windows::Win32::System::SystemInformation::GetLocalTime()};
         let now=(t.wMonth,t.wDay,t.wHour,t.wMinute,crate::menubar::power(),crate::menubar::dock_net());
         if self.status==Some(now){return false}
-        self.status=Some(now);self.layers[1]=None;self.revision=self.revision.wrapping_add(1);true
+        self.status=Some(now);self.status_ink=None;self.revision=self.revision.wrapping_add(1);true
     }
 
     pub fn resize(&mut self,target:[bool;4],dt:f32,reduce:bool)->bool{
@@ -515,7 +516,7 @@ impl Panels {
 
     pub fn ready(&self)->bool { self.motion.controls>0.48 }
 
-    pub fn clear(&mut self) {self.caption_key=None;self.mini=None;self.layers=[None,None];self.caption=None;self.outgoing=None;self.previous=None;self.detail=None;}
+    pub fn clear(&mut self) {self.caption_key=None;self.mini=None;self.layers=[None,None];self.status_ink=None;self.caption=None;self.outgoing=None;self.previous=None;self.detail=None;}
 
     pub fn draw(&mut self, layout:Layout, pm:&mut PixmapMut, base:Transform, dpi:f32,
                 scene:Option<(&Pixmap,f32,f32)>, generation:u64,tint:Tint) {
@@ -572,11 +573,6 @@ impl Panels {
                     (pos*dpi) as i32,(h*0.5*dpi) as i32,(8.*dpi) as i32,false).unwrap_or(false);
                 let label_dark=dark(w*0.5);
                 let colors:[bool;4]=std::array::from_fn(|i|dark(offset+6.+(i as f32+0.5)*pitch));
-                if idx==1 && layout.status>0. {
-                    if let Some((month,day,hour,min,bat,net))=self.status {
-                        draw_status(&mut p,dpi,h,label_dark,layout.compact_status(),(month,day,hour,min),bat,net);
-                    }
-                }
                 if idx==0 {
                     let h=layout.height as f32;
                     let tag=(key.track,key.w,key.dpi,h.to_bits(),label_dark);
@@ -655,7 +651,7 @@ impl Panels {
             if intensity>0. {
                 let (ox,oy)=(k.x as f32,k.y as f32);
                 gfx::moving_lens(pm,p,(k.x,k.y),(ox+x*dpi,oy+y*dpi),
-                    (ox,oy,k.w as f32,k.h as f32),dpi,intensity);
+                    (ox,oy,k.w as f32,k.h as f32),dpi,intensity*0.45);
                 gfx::glass_light(pm,tf,rect,radius,(x,y),88.,(213,235,255,(24.*intensity) as u8),(118.*intensity) as u8);
             }
             if pull>0. {
@@ -674,6 +670,19 @@ impl Panels {
                     h*3.75,(r,g,b,(a*0.72) as u8),amount);
             }
             shoulder(pm,(k.x,k.y,k.w as i32,k.h as i32),idx==0,pull,radius*dpi+0.8*dpi);
+            // Keep clock and symbols out of the texture sampled by the moving lens.
+            if idx==1 && layout.status>0. {
+                let compact=layout.compact_status();
+                let tag=(k.dpi,k.h,compact,*label_dark);
+                if self.status_ink.as_ref().is_none_or(|v|v.0!=tag) {
+                    self.status_ink=self.status.and_then(|(month,day,hour,min,bat,net)|{
+                        let mut ink=Pixmap::new(((if compact{64.}else{214.})*dpi).ceil() as u32,k.h)?;
+                        draw_status(&mut ink,dpi,h,*label_dark,compact,(month,day,hour,min),bat,net);
+                        Some((tag,ink))
+                    });
+                }
+                if let Some((_,ink))=&self.status_ink {gfx::blit_over(pm,ink,k.x,k.y);}
+            }
             if extra>0. {
                 if let Some(song)=&self.media {
                     let glow=m.controls;
@@ -946,6 +955,28 @@ fn draw_status(p:&mut Pixmap,d:f32,h:f32,dark:bool,compact:bool,time:(u16,u16,u1
 }
 
 #[test]
+fn status_is_not_refracted(){
+    let mut panels=Panels::default();
+    panels.update_status();
+    for dpi in [1.0f32,1.25,1.5,2.] {
+        for free in [360.,100.] {
+            let l=Layout::for_dock(960.,40.,58.,free,[1.;4],true).unwrap();
+            let mut frame=Pixmap::new((960.*dpi) as u32,(80.*dpi) as u32).unwrap();
+            panels.draw(l,&mut frame.as_mut(),Transform::from_scale(dpi,dpi),dpi,None,0,None);
+            let ink=panels.status_ink.as_ref().unwrap().1.clone();
+            let glass=panels.layers[1].as_ref().unwrap().1.clone();
+            let mut plain=Panels::default();
+            plain.prepare(l,Transform::from_scale(dpi,dpi),dpi,None,0,None);
+            assert_eq!(glass.data(),plain.layers[1].as_ref().unwrap().1.data());
+            assert!(ink.data().iter().any(|v|*v!=0));
+            panels.lights[1]=(74.,26.,1.);
+            frame.fill(Color::TRANSPARENT);
+            panels.composite(l,&mut frame.as_mut(),dpi,2);
+            assert_eq!(ink.data(),panels.status_ink.as_ref().unwrap().1.data());
+        }
+    }
+}
+#[test]
 fn system_strip_layout(){
     for (free,compact) in [(96.,true),(240.,true),(360.,false)]{
         let l=Layout::for_dock(1920.,64.,53.,free,[1.;4],true).unwrap().extend(1.);
@@ -968,6 +999,14 @@ fn system_strip_preview(){
         panels.draw(l,&mut image.as_mut(),Transform::from_scale(1.5,1.5),1.5,None,0,None);
     }
     assert!(gfx::save_png("target/status-preview.png",900,300,image.data()));
+    image.fill(Color::from_rgba8(78,53,39,255));
+    for (n,x) in [None,Some(72.),Some(111.)].into_iter().enumerate(){
+        let mut l=Layout::for_dock(750.,34.+66.*n as f64,52.,410.,[1.;4],true).unwrap();
+        l.right=22.;l.solo=true;
+        panels.lights[1]=(x.unwrap_or(0.),26.,if x.is_some(){1.}else{0.});
+        panels.draw(l,&mut image.as_mut(),Transform::from_scale(1.5,1.5),1.5,None,0,None);
+    }
+    assert!(gfx::save_png("target/status-hover.png",900,300,image.data()));
 }
 
 fn art_box(h:f32,playing:f32,hover:f32)->(f32,f32) {

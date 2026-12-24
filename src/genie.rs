@@ -344,7 +344,12 @@ pub fn restore_all(front: HWND, minimized: &[HWND]) {
             let _ = SetWindowPos(w, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
-    shell::activate(front);
+    // The first restore may still be queued when we reach the foreground window.
+    if minimized.contains(&front) {
+        shell::focus_window(front);
+    } else {
+        shell::activate(front);
+    }
 }
 
 /// What happens when the overlay is up (`Then` on start) or the motion is over (on done).
@@ -3605,5 +3610,71 @@ mod bench {
             }
         }
         assert_eq!(&buf[(19 * w + 40) * 4..(19 * w + 40) * 4 + 4], &[0, 0, 0, 0]);
+    }
+}
+
+#[cfg(test)]
+mod restore_guard {
+    use super::*;
+
+    #[test]
+    #[ignore = "interactive Windows desktop"]
+    fn mixed_placement() {
+        fn flush() {
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                    let _ = DispatchMessageW(&msg);
+                }
+            }
+        }
+        unsafe {
+            let [a, b] = [80, 470].map(|x| {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW,
+                    w!("STATIC"),
+                    w!("Placement test"),
+                    WS_OVERLAPPEDWINDOW,
+                    x,
+                    120,
+                    340,
+                    240,
+                    HWND::default(),
+                    HMENU::default(),
+                    GetModuleHandleW(None).unwrap(),
+                    None,
+                )
+                .unwrap()
+            });
+            let _ = ShowWindow(a, SW_MAXIMIZE);
+            let _ = ShowWindow(b, SW_SHOW);
+            let _ = ShowWindow(b, SW_MINIMIZE);
+            let _ = ShowWindow(a, SW_MINIMIZE);
+            assert!(IsIconic(a).as_bool() && IsIconic(b).as_bool());
+            shell::take_restore_counts();
+            restore_all(a, &[a, b]);
+            flush();
+            let counts = shell::take_restore_counts();
+            assert!(IsZoomed(a).as_bool(), "calls, commands: {counts:?}");
+            assert!(!IsIconic(b).as_bool() && !IsZoomed(b).as_bool());
+            let _ = ShowWindow(a, SW_RESTORE);
+            let mut before = RECT::default();
+            GetWindowRect(a, &mut before).unwrap();
+            let _ = ShowWindow(b, SW_MINIMIZE);
+            restore_all(a, &[b]);
+            flush();
+            assert_eq!(shell::take_restore_counts(), (2, 1));
+            assert!(!IsIconic(b).as_bool());
+            let _ = ShowWindow(a, SW_MINIMIZE);
+            restore_all(a, &[a]);
+            flush();
+            let mut after = RECT::default();
+            GetWindowRect(a, &mut after).unwrap();
+            assert_eq!(before, after);
+            for h in [a, b] {
+                let _ = DestroyWindow(h);
+            }
+            assert_eq!(counts, (2, 2));
+        }
     }
 }

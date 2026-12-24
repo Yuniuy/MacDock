@@ -535,15 +535,28 @@ pub fn minimize(h: HWND) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static RESTORE_COUNTS: std::cell::Cell<(usize,usize)> = const { std::cell::Cell::new((0,0)) };
+}
+#[cfg(test)]
+pub(crate) fn take_restore_counts() -> (usize,usize) {
+    RESTORE_COUNTS.take()
+}
+
 /// Un-minimizes a window. ShowWindowAsync, because a plain ShowWindow on another app's window waits until that app
 /// handles it, so an app that is busy or hung would freeze the dock or Alt+Tab with it. It is refused
 /// (ERROR_ACCESS_DENIED) for an elevated window, e.g. an Administrator PowerShell, because UIPI blocks a
 /// medium-integrity dock from it, but WM_SYSCOMMAND passes through, so that is the fallback.
 pub fn restore(h: HWND) {
+    #[cfg(test)]
+    RESTORE_COUNTS.update(|(calls, commands)| (calls + 1, commands));
     unsafe {
         if !IsIconic(h).as_bool() {
             return;
         }
+        #[cfg(test)]
+        RESTORE_COUNTS.update(|(calls, commands)| (calls, commands + 1));
         if !ShowWindowAsync(h, SW_RESTORE).as_bool() {
             let _ = PostMessageW(h, WM_SYSCOMMAND, windows::Win32::Foundation::WPARAM(SC_RESTORE as usize), LPARAM(0));
         }

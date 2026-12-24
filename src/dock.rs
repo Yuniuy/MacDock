@@ -1059,6 +1059,38 @@ impl Profile {
     }
 }
 #[test]
+#[ignore="render an isolated native Dock without registering an app bar"]
+fn feedback_preview(){
+    unsafe{let _=windows::Win32::System::Ole::OleInitialize(None);}
+    let mut cfg=Config::default();
+    cfg.menu_bar=false;cfg.dock_status=true;cfg.live_glass=false;cfg.window_fan=false;cfg.auto_hide=false;cfg.precipitation="off".into();
+    let h=create_window();
+    let mut d=Dock::new(h,cfg,Display::primary());
+    d.screen_w=1440.;d.dpi=1.25;
+    for name in ["explorer","notepad","mspaint","cmd","regedit","taskmgr"]{
+        let p=format!("{}\\System32\\{name}.exe",std::env::var("WINDIR").unwrap());
+        let path=if name=="explorer"{format!("{}\\explorer.exe",std::env::var("WINDIR").unwrap())}else{p};
+        if !std::path::Path::new(&path).exists(){continue}
+        let item=d.pinned_item(&path);d.items.push(item);
+    }
+    assert!(d.items.len()>=4);
+    d.fit_window();d.panels.update_status();
+    let p=(d.win_w/2.,d.win_h-25.);
+    let mut original=0.;
+    for (n,on) in [false,true,false].into_iter().enumerate(){
+        d.handle(DockEv::DragFiles(on,on));
+        for _ in 0..32{d.last_t=d.clock.elapsed().as_secs_f64()-0.016;d.frame_at(p);}
+        if n==0 {original=d.plate_w;}
+        if n==1 {assert!(d.plate_w>original+10. && !d.seps.is_empty());}
+        if n==2 {assert!((d.plate_w-original).abs()<1.0);}
+        let sf=d.surface.as_mut().unwrap();
+        assert!(gfx::save_png(&format!("target/drag-{n}.png"),sf.w,sf.h,sf.bytes()));
+    }
+    d.panels.sync(h,false);
+    unsafe{let _=DestroyWindow(h);}
+}
+
+#[test]
 #[ignore]
 fn profile_pair_live(){
     let a=Display::primary();let b=crate::display::secondary()[0];
@@ -3093,7 +3125,9 @@ impl Dock {
 
     // -------------------------------------------------------------- frame
 
-    pub fn frame(&mut self) {
+    pub fn frame(&mut self) {self.frame_at(self.cursor())}
+
+    fn frame_at(&mut self,(mx,my):(f64,f64)) {
         if self.hidden {
             self.awake = false;
             return;
@@ -3107,7 +3141,6 @@ impl Dock {
         let now = Instant::now();
 
         let (b, gap, plate_h, mag) = (self.b(), self.gap(), self.plate_h(), self.profile.zoom.unwrap_or(self.cfg.magnify));
-        let (mx, my) = self.cursor();
         let edge = self.edge();
         let side = edge.vertical();
         let span = if side { self.win_h } else { self.win_w };
@@ -3407,7 +3440,7 @@ impl Dock {
                 }
             }
         }
-        let want = if self.hovered.is_some() && self.label_hold==0. && !self.menu_up && !previews_open() { 1.0 } else { 0.0 };
+        let want = if !self.pin_drag && self.hovered.is_some() && self.label_hold==0. && !self.menu_up && !previews_open() { 1.0 } else { 0.0 };
         self.label_alpha = approach(self.label_alpha, want, 1.0 - (-dt * 22.0).exp());
         if self.label_alpha != want {
             settled = false;

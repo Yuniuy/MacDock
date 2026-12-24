@@ -111,7 +111,7 @@ const POS_NAMES: [&str; 3] = ["Left", "Bottom", "Right"];
 /// the choice rows, in the order their option ids are numbered (ID_CHOICE + 10 * row + option)
 const MATERIALS:[[u8;5];5]=[[50;5],[78,27,65,48,45],[26,86,25,35,30],[68,34,78,82,70],[46,45,10,12,8]];
 const OPTICS:[Key;5]=[Key::Transmission,Key::Blur,Key::Refraction,Key::Highlight,Key::Glow];
-const CHOICES: [Key; 8] = [Key::WinSpotlight,Key::Snow, Key::GlassStyle, Key::LaunchpadStyle, Key::Seasonal, Key::DockTint, Key::DockTintColor, Key::WindowPreview];
+const CHOICES: [Key; 8] = [Key::Snow, Key::GlassStyle, Key::LaunchpadStyle, Key::Seasonal, Key::DockTint, Key::DockTintColor, Key::WindowPreview,Key::WinSpotlight];
 const TINT_NAMES: [&str; 5] = ["None", "Auto", "Dark", "Light", "Colour"];
 const TINT_COLOR_NAMES: [&str; 6] = ["Blue", "Purple", "Pink", "Orange", "Green", "Custom…"];
 /// Tint colour option that opens the Windows colour picker (any colour)
@@ -1351,7 +1351,7 @@ mod tests {
         let mut c=Config::default();
         c.stage_manager=true; c.menu_bar=true; c.ai_usage=true; c.app_switcher=true;
         let mut seen=Vec::new();
-        for (page,count) in [12,8,3,7,0].into_iter().enumerate(){
+        for (page,count) in [12,8,3,6,0].into_iter().enumerate(){
             let before=seen.len();
             for (_,rows) in pane_groups(page,&c){
                 for row in rows{
@@ -1369,7 +1369,7 @@ mod tests {
             }
             assert_eq!(seen.len()-before,count);
         }
-        assert_eq!(seen.len(),30);
+        assert_eq!(seen.len(),29); // Win is now a segmented choice.
         for key in [Key::Stage,Key::MenuBar,Key::AiUsage,Key::Switcher]{
             apply(&mut c,key,0.);
         }

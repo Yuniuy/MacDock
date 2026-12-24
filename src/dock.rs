@@ -121,7 +121,8 @@ pub enum DockEv {
     /// look again shortly after windows changed: a window opening is still cloaked during its animation
     BackdropRecheck,
     /// files are being dragged over the dock (true) or left / were dropped (false)
-    DragFiles(bool),
+    DragFiles(bool,bool),
+    PinFiles(Vec<String>,i32,i32),
     /// files dropped at screen px (x, y)
     DropFiles(Vec<String>, i32, i32),
     /// a card of the window fan was clicked: bring this window up
@@ -936,6 +937,9 @@ pub struct Dock {
     label: Option<(String, Pixmap)>,
     label_alpha: f64,
     menu_up: bool, // a dock menu is open: no hover label over it
+    pin_drag:bool,
+    pin_space:f64,
+    pin_velocity:f64,
     drag_files: bool, // files are dragged over the dock: publish drop zones
     label_at: (f64, f64, f64, f64),
     hovered: Option<usize>,
@@ -1243,7 +1247,7 @@ impl Dock {
         Dock {
             hwnd, cfg, display, profile:Profile::load(display), library_launch:None, config_dirty: false, shell: Shell::default(), dpi, screen_w, screen_h, fit_b: f64::MAX,
             win_w: 1.0, win_h: 1.0, items: Vec::new(), icons: HashMap::new(), surface: None, drawn: Vec::new(), frost: None, glass: None, glass_map: (1.,1.,0.,0.), system_dark: crate::sysctl::system_dark(), wall_settle: 0, wall_sig: (0, 0), backdrop: crate::backdrop::Backdrop::new(hwnd, display.primary), backdrop_gen: 0, bd_due: (false, false), bd_last: 0.0, bd_timer: false, behind: None, glass_layer: None, over: None, wall_strip: None,
-            label: None, label_alpha: 0.0, menu_up: false, drag_files: false, label_at: (0.0, 0.0, 0.0, 0.0), hovered: None, plate_left: 0.0, focus_shift: 0.0, focus_velocity: 0., sweep_from: None, tracking_time:0., label_hold:0., glint: None, glint_velocity:0., glint_power:0., corner: None,
+            label: None, label_alpha: 0.0, menu_up: false, pin_drag:false,pin_space:0.,pin_velocity:0.,drag_files: false, label_at: (0.0, 0.0, 0.0, 0.0), hovered: None, plate_left: 0.0, focus_shift: 0.0, focus_velocity: 0., sweep_from: None, tracking_time:0., label_hold:0., glint: None, glint_velocity:0., glint_power:0., corner: None,
             plate_w: 0.0, seps: Vec::new(), groups: Default::default(), running_now: HashMap::new(), clock: now, last_t: 0.0, last_paint: now, awake: false, hidden: false,
             fullscreen: false,
             sig: String::new(), refreshes: 0, appbar: false, reserved: None,
@@ -2936,6 +2940,10 @@ impl Dock {
     }
 
     /// Files dropped on an icon: open them with that app, or put them in the Recycle Bin on the Trash.
+    fn pin_slot(&self,x:f64)->usize{
+        self.items.iter().filter(|it|it.pinned()&&!it.leaving&&x>=it.slot_x+it.size*0.5).count()
+    }
+
     fn drop_files(&mut self, files: &[String], x: i32, y: i32) {
         self.wake();
         let (mx, my) = (x as f64 / self.dpi - self.win_x(), y as f64 / self.dpi - self.win_y());
@@ -3206,7 +3214,13 @@ impl Dock {
         self.items.retain(|i| !(i.leaving && i.presence < 0.02));
 
         let content_w = self.width(|i| i.scale);
-        self.plate_w = content_w + self.along_pad() * 2.0;
+        let base_width=content_w+self.along_pad()*2.;
+        let insert=self.pin_drag&&hovering&&!self.item_at(pointer).is_some_and(|i|self.items[i].trash);
+        let slot=if insert {self.pin_slot(pointer)}else{0};
+        let wanted=if insert {(b+gap).min((span-base_width-6.).max(0.))}else{0.};
+        self.pin_space=if self.cfg.reduce_motion {wanted}else{glide(self.pin_space,wanted,&mut self.pin_velocity,presence_step).max(0.)};
+        settled &= self.pin_space==wanted;
+        self.plate_w = base_width+self.pin_space;
         let margin = (span - self.plate_w) / 2.0;
         let room = margin.max(0.0).min(b * 0.65);
         let goal = shift.clamp(-room, room);
@@ -3228,7 +3242,9 @@ impl Dock {
         let dots_on = self.cfg.window_dots;
         self.hovered = None;
         self.seps.clear();
-        let mut x = self.plate_left + self.along_pad();
+        let mut x = self.plate_left + self.along_pad()+self.pin_space*0.5;
+        let mut passed=0;
+        let mut marker=false;
         for (idx, it) in self.items.iter_mut().enumerate() {
             if it.sep_before {
                 self.seps.push(x + 0.5);
@@ -3236,10 +3252,16 @@ impl Dock {
             }
             let size = b * it.scale * it.presence;
             it.slot_x = x;
+            let after=passed>=slot;
+            if insert && after && !marker {self.seps.push(x-gap*0.5);marker=true;}
+            if it.pinned()&&!it.leaving {passed+=1;}
+            let delta=if insert {if after {self.pin_space*0.5}else{-self.pin_space*0.5}}else{0.};
+            let target_x=x+delta;
+            if insert {it.displaced=true;}
             if it.displaced {
-                it.x = if self.cfg.reduce_motion { it.shift_velocity = 0.; x }
-                       else { spring_slot(it.x, x, &mut it.shift_velocity, dt) };
-                it.displaced = it.x != x || it.shift_velocity.abs() >= 1.;
+                it.x = if self.cfg.reduce_motion { it.shift_velocity = 0.; target_x }
+                       else { spring_slot(it.x, target_x, &mut it.shift_velocity, dt) };
+                it.displaced = it.x != target_x || it.shift_velocity.abs() >= 1.;
                 settled &= !it.displaced;
             } else { it.x = x; }
             it.size = size;
@@ -3290,7 +3312,7 @@ impl Dock {
                 DockEdge::Right => px + pw,
             };
             let win_h = self.win_h;
-            let zones = self.items.iter()
+            let mut zones:Vec<_> = self.items.iter()
                 .filter(|it| !it.leaving && !it.stack && !it.folder && (it.trash || it.launch.is_some() || it.exe.is_some() || it.aumid.is_some()))
                 .map(|it| {
                     let g = gap / 2.0;
@@ -3313,6 +3335,11 @@ impl Dock {
                     )
                 })
                 .collect();
+            if self.pin_drag {
+                zones.push((((wx+px+ox)*d).round() as i32,((wy+py+oy)*d).round() as i32,
+                    ((wx+px+pw+ox)*d).round() as i32,((wy+py+ph+oy)*d).round() as i32,Zone::Pin));
+                for z in &mut zones {if z.4==Zone::Open {z.4=Zone::Pin;}}
+            }
             crate::dropfiles::set_zones(self.hwnd, zones);
         }
 
@@ -3320,7 +3347,7 @@ impl Dock {
             self.peek(ATTENTION_CYCLE); // an auto-hidden dock stays up while an app waits, not bouncing out of sight
         }
         if self.drag_files {
-            self.spring_tick(); // no fan while files are held: they could not be dropped on it
+            if !self.pin_drag {self.spring_tick();} // no fan while files are held: they could not be dropped on it
         } else {
             self.spring = None;
             self.fan_tick(plate_bottom);
@@ -4115,7 +4142,13 @@ impl Dock {
                 }
             }
             DockEv::Toasts => self.poll_toasts(),
-            DockEv::DragFiles(on) => {
+            DockEv::PinFiles(files,x,y)=>{
+                let (ox,oy)=self.slide_offset();
+                let pos=self.along(x as f64/self.dpi-self.win_x()-ox,y as f64/self.dpi-self.win_y()-oy);
+                self.insert_pins(self.pin_slot(pos),files);
+            }
+            DockEv::DragFiles(on,pin) => {
+                self.pin_drag=pin;
                 if on && !self.drag_files {
                     previews_hide(); // a fan or picker left open is no place to drop files
                 }

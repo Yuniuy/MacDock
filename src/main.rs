@@ -59,6 +59,7 @@ mod wechat;
 mod fly_widgets;
 mod hang;
 mod winkey;
+mod pins;
 mod wireless;
 
 use std::cell::RefCell;
@@ -497,6 +498,11 @@ impl App {
             }
             Change::Restart => {
                 return !restart();
+            }
+            Change::ImportPins => {
+                let count=self.dock.insert_pins(self.dock.cfg.pinned.len(),pins::taskbar());
+                let msg=shell::wide(&format!("{} {count}",i18n::t("New pins added:")));
+                unsafe{MessageBoxW(self.win.as_ref().map(|w|w.hwnd).unwrap_or_default(),windows::core::PCWSTR(msg.as_ptr()),w!("MacDock"),MB_OK);}
             }
             Change::OpenConfig => {
                 shell::launch(&config::path());

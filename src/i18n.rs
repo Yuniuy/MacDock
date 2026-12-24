@@ -802,6 +802,8 @@ fn zh(s: &str) -> Option<&'static str> {
         "Reset Widgets Layout" => "重置组件布局",
         "Recycle Bin" => "回收站",
         "Downloads" => "下载",
+        "Import Windows taskbar pins" => "导入 Windows 任务栏固定应用",
+        "New pins added:" => "新增固定应用数",
         "Windows key" => "Windows 键",
         "Start menu" => "开始菜单",
         "Launchpad" => "启动台",

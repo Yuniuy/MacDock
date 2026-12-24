@@ -93,6 +93,7 @@ pub enum Change {
     ResetAll,
     Restart,
     OpenConfig,
+    ImportPins,
     Open,
     /// the Edit Widgets window, with this tile picked (usize::MAX: none)
     EditWidgets(usize),
@@ -1079,6 +1080,7 @@ impl Content for Settings {
         }
         let bw=(pw-12.)/2.;
         match self.pane{
+            0=>{action(ui,120,x,y,pw,'\u{E8B5}',"Import Windows taskbar pins",false);y+=48.;}
             2=>{
                 ui.text(x+6.,y,t("Quick actions"),12.5,600,(207,220,242,211),pw);
                 y+=22.;
@@ -1194,6 +1196,7 @@ impl Content for Settings {
             117=>self.advanced=!self.advanced,
             118=>self.set(Key::GlassStyle,0.,true),
             119=>crate::support::open(),
+            120=>push(Ev::Settings(Change::ImportPins)),
             ID_RESET_ALL if !confirming => self.confirm_reset = true,
             ID_RESET_ALL => {
                 for (k, v) in defaults_differing(&self.cfg) {

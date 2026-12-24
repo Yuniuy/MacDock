@@ -1,1 +1,2 @@
 - Choose Start, Launchpad or Spotlight for a lone Win tap — 保留原开关及系统组合键。待真实键盘验收。 test result: ok. 27 passed; 0 failed; 6 ignored; 0 measured; 345 filtered out; finished in 1.21s
+- Append Windows taskbar pins in Explorer order without changing the taskbar — 本机只读 3 项重复导入为零。未识别的 Explorer 格式跳过。 test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 377 filtered out; finished in 0.07s

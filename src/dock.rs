@@ -2592,6 +2592,12 @@ impl Dock {
     }
 
     /// Keep an app (shell:AppsFolder\… or a path) in the dock, at the end of the pinned ones.
+    pub fn insert_pins(&mut self,at:usize,items:Vec<String>)->usize{
+        let n=crate::pins::insert(&mut self.cfg.pinned,at,items);
+        if n>0 {self.persist();self.refresh(false);self.wake();}
+        n
+    }
+
     pub fn pin(&mut self, spec: &str) {
         if self.cfg.pinned.iter().any(|p| eq_ic(p, spec)) {
             return;

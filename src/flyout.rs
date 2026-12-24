@@ -185,6 +185,7 @@ pub fn white(a: u8) -> (u8, u8, u8, u8) {
 }
 
 pub enum FlyEv {
+    AppDrop(i32,i32,String),
     Glass,
     Move(i32, i32),
     Leave,
@@ -287,6 +288,7 @@ pub struct Spot {
 }
 
 impl Ui<'_> {
+    pub fn flow_offset(&mut self,dx:f32){ self.ox+=dx; }
     // One pointer in content coordinates lights adjacent surfaces, including across gaps.
     pub fn light(&mut self, rect:(f32,f32,f32,f32), r:f32, center:(f32,f32),
                  radius:f32, color:(u8,u8,u8,u8), rim:u8) {
@@ -401,6 +403,8 @@ impl Ui<'_> {
         let tf = Transform::from_row(zoom, 0.0, 0.0, zoom, dx0 + cx - cx * zoom, dy0 + cy - cy * zoom);
         self.pm.draw_pixmap(0, 0, pm.as_ref(), &paint, tf, None);
     }
+
+    pub fn pointer(&self)->Option<(f32,f32)>{self.mouse}
 
     /// Name a clickable spot; returns whether the mouse is over it.
     pub fn hit(&mut self, id: u32, x: f32, y: f32, w: f32, h: f32) -> bool {
@@ -683,6 +687,9 @@ pub trait Content {
     /// A fixed-height panel can skip the full scratch surface and measure pass.
     fn fixed_height(&self)->Option<f32>{None}
     fn panel_fill(&self)->(u8,u8,u8,u8){PANEL_FILL}
+    fn quick_editor(&mut self,_:crate::dock::quick::editor::Editor){}
+    fn app_drop(&mut self,_:u32,_:String){}
+    fn editing_apps(&self)->bool{false}
     fn sync_settings(&mut self,_:&crate::config::Config){}
     /// Window width in DIPs, the 13 px shadow margin on both sides included (as Flyout.cs).
     fn width(&self) -> f32;
@@ -775,6 +782,24 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     match msg {
         WM_MOUSEMOVE => push(Ev::Fly(h.0 as isize, FlyEv::Move(x, y))),
         WM_MOUSELEAVE => push(Ev::Fly(h.0 as isize, FlyEv::Leave)),
+        WM_DROPFILES => {
+            use windows::Win32::UI::Shell::{HDROP,DragFinish,DragQueryFileW,DragQueryPoint};
+            let drop=HDROP(wp.0 as _);
+            let mut pt=windows::Win32::Foundation::POINT::default();
+            if DragQueryPoint(drop,&mut pt).as_bool() && DragQueryFileW(drop,u32::MAX,None)==1 {
+                let n=DragQueryFileW(drop,0,None);
+                if (1..32768).contains(&n) {
+                    let mut buf=vec![0u16;n as usize+1];
+                    if DragQueryFileW(drop,0,Some(&mut buf))==n {
+                        if let Ok(path)=String::from_utf16(&buf[..n as usize]){
+                            push(Ev::Fly(h.0 as isize,FlyEv::AppDrop(pt.x,pt.y,path)));
+                        }
+                    }
+                }
+            }
+            DragFinish(drop);
+            return LRESULT(0);
+        }
         WM_LBUTTONDOWN => {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(h);
             push(Ev::Fly(h.0 as isize, FlyEv::Down(x, y)));
@@ -1022,6 +1047,11 @@ impl Flyout {
     }
 
     /// Bring a minimized window panel back and to the front.
+    pub fn quick_editor(&mut self,editor:crate::dock::quick::editor::Editor){
+        self.content.quick_editor(editor);
+        unsafe {windows::Win32::UI::Shell::DragAcceptFiles(self.hwnd,true);}
+        self.render();
+    }
     pub fn sync_settings(&mut self,c:&crate::config::Config){self.content.sync_settings(c);self.render();}
     pub fn raise(&mut self) {
         unsafe {
@@ -1065,8 +1095,12 @@ impl Flyout {
 
     /// Returns true when the flyout should close (and the Cmd to run after).
     pub fn handle(&mut self, e: FlyEv) -> Option<Cmd> {
+        let editing=self.content.editing_apps();
         let mut cmd = Cmd::None;
         match e {
+            FlyEv::AppDrop(x,y,path) => {
+                if let Some(s)=self.spot_at(self.to_content(x,y)){self.content.app_drop(s.id,path);}
+            }
             FlyEv::Move(x, y) => {
                 if !self.tracking {
                     let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
@@ -1137,6 +1171,7 @@ impl Flyout {
                 }
             }
             FlyEv::RightUp(x, y) => {
+                if self.content.editing_apps() && self.press.is_some(){self.press=None;self.render();return None;}
                 if let Some(s) = self.spot_at(self.to_content(x, y)) {
                     cmd = self.content.right_click(s.id);
                 }
@@ -1160,6 +1195,7 @@ impl Flyout {
             }
             FlyEv::Key(vk) => cmd = self.content.key(vk),
             FlyEv::Deactivated => {
+                if self.content.editing_apps(){self.press=None;}
                 if !self.stay_open && self.tray_menu.is_none() {
                     cmd = Cmd::Close;
                 }
@@ -1173,11 +1209,14 @@ impl Flyout {
                 let sf = self.surface.as_ref()?;
                 let mut pm = self.feed.frame(self.hwnd,self.pos,sf.w,sf.h,self.under.as_ref())?;
                 // Keep the last complete glass until its replacement succeeds.
-                gfx::blur(&mut pm,17.*self.dpi);
+                gfx::blur(&mut pm,gfx::frost(17.)*self.dpi);
                 self.glass = Some(Self::glass_body(&pm,sf.w,sf.h,self.content.width()-2.*MARGIN,self.glass_h,self.dpi)?);
             }
             FlyEv::Tick => self.content.tick(),
             FlyEv::Data => self.content.data(),
+        }
+        if editing && !self.content.editing_apps(){
+            unsafe {windows::Win32::UI::Shell::DragAcceptFiles(self.hwnd,false);}
         }
         match cmd {
             Cmd::None => {}
@@ -1303,7 +1342,7 @@ impl Flyout {
     /// What is on screen where the window will be, blurred.
     fn glass_under(x: i32, y: i32, pw: u32, ph: u32, s: f32) -> Option<Pixmap> {
         let mut under=Self::raw_under(x,y,pw,ph)?;
-        gfx::blur(&mut under,17.*s);
+        gfx::blur(&mut under,gfx::frost(17.)*s);
         Some(under)
     }
 
@@ -1471,7 +1510,7 @@ impl Flyout {
                 let mut pm=Pixmap::new(pw,total_h)?;
                 pm.fill(Color::from_rgba8(48,48,52,255));
                 gfx::blit_over(&mut pm.as_mut(),bg,0,0);
-                gfx::blur(&mut pm,17.*s);
+                gfx::blur(&mut pm,gfx::frost(17.)*s);
                 Self::glass_body(&pm,pw,total_h,w,panel_h,s)
             });
             if self.kind==Extra::Calendar && !crate::backdrop::PANEL_LIVE.load(std::sync::atomic::Ordering::Relaxed) && self.glass.is_some() {self.under=None;}

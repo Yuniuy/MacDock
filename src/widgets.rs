@@ -410,7 +410,8 @@ impl Light {
         let rows=plate.height() as usize;
         if dst.len()!=src.len() {return;}
         dst.copy_from_slice(src);
-        if self.power>0. {
+        let strength=gfx::material()[4] as f32/50.;
+        if self.power>0. && strength>0. {
             let radius=104.*u;
             let inv=1./(radius*radius);
             let r=RADIUS*u;
@@ -431,7 +432,7 @@ impl Light {
                     let offset=(j*stride+i)*4;
                     let depth=(r-len)/u;
                     let bevel=(1.-depth/13.).max(0.);
-                    let t=fall*fall*self.power;
+                    let t=(fall*fall*self.power*strength).min(1.);
                     let (nx,ny)=(qx/len.max(1.),qy/len.max(1.));
                     // Light entering the curved edge bends further than light
                     // through the flat centre. Fade the displacement at the lip.
@@ -1064,7 +1065,7 @@ impl Widgets {
         // Tint the transmitted light before refraction. Applying the veil
         // after the lens also darkens the specular reflection.
         let frost = style == "frosted";
-        gfx::blur(&mut under, match style { "clear"=>4., "frosted"=>8., _=>17. } * u);
+        gfx::blur(&mut under, gfx::frost(match style { "clear"=>4., "frosted"=>8., _=>17. } * u));
         if frost || style == "clear" {
             for p in under.data_mut().chunks_exact_mut(4) {
                 let rgb = transmitted([p[0],p[1],p[2]],frost);

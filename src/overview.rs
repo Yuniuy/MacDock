@@ -312,7 +312,7 @@ impl View {
         let room=2*mid.min(width(self.screen)-mid)/u;
         let n=self.ids.len();
         if n==0 {
-            for (i,k) in [Action::Keys(&[0x5b,0x11,0x25]),Action::Cancel,Action::Keys(&[0x5b,0x11,0x27]),Action::New].into_iter().enumerate(){
+            for (i,k) in [Action::Keys(&[0x5b,0x11,0x25]),Action::Keys(&[0x5b,0x09]),Action::Keys(&[0x5b,0x11,0x27]),Action::New].into_iter().enumerate(){
                 self.controls.push((rect(mid+(i as i32*76-144)*u,29*u,66*u,44*u),k));
             }
             return;
@@ -490,9 +490,9 @@ impl View {
                 }
                 label(&mut pm,&title,center,94*u,12*u,126*u);
             } else {
-                let text=match action { Action::New=>"+",Action::Cancel=>"桌面",Action::Scroll(-1)|Action::Page(-1)|Action::Keys([_,_,0x25])=>"‹",_=>"›" };
+                let text=match action { Action::New=>"+",Action::Keys([0x5b,0x09])=>crate::i18n::t("Task View"),Action::Scroll(-1)|Action::Page(-1)|Action::Keys([_,_,0x25])=>"‹",_=>"›" };
                 panel(&mut pm,*r,15.*u as f32,if hot {[80,175,230,190]} else {[255,255,255,39]});
-                label(&mut pm,text,center,(r.top+r.bottom)/2,if text=="桌面"{14*u}else{23*u},56*u);
+                label(&mut pm,text,center,(r.top+r.bottom)/2,if matches!(action,Action::Keys([0x5b,0x09])){12*u}else{23*u},56*u);
             }
         }
         let base=self.page*self.cap;

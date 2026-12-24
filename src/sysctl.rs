@@ -14,10 +14,37 @@ use windows::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, HWND_BROADCAS
 
 // ---- volume (Core Audio)
 
-fn endpoint() -> Option<IAudioEndpointVolume> {
+pub fn wheel_volume(delta:i16) {
+    thread_local!{static REST:std::cell::Cell<i32>=const{std::cell::Cell::new(0)};}
+    let ticks=REST.with(|r|{let n=r.get()+delta as i32;r.set(n%120);n/120});
+    if ticks==0{return;}
+    // Let the shell show its normal volume overlay.
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let h=GetShellWindow();
+        if h.0.is_null(){return;}
+        let cmd=if ticks>0{10}else{9};
+        for _ in 0..ticks.unsigned_abs().min(10){
+            let _=PostMessageW(h,WM_APPCOMMAND,windows::Win32::Foundation::WPARAM(h.0 as usize),windows::Win32::Foundation::LPARAM(cmd<<16));
+        }
+    }
+}
+
+fn endpoint() -> Option<IAudioEndpointVolume> { level_endpoint(eRender) }
+pub fn microphone()->Option<f32>{
+    let ep=level_endpoint(windows::Win32::Media::Audio::eCapture)?;
+    unsafe{ep.GetMasterVolumeLevelScalar().ok()}
+}
+pub fn set_microphone(v:f32){
+    if let Some(ep)=level_endpoint(windows::Win32::Media::Audio::eCapture){
+        // Preserve the user's hardware/software privacy mute.
+        unsafe{let _=ep.SetMasterVolumeLevelScalar(v.clamp(0.,1.),std::ptr::null());}
+    }
+}
+fn level_endpoint(flow:windows::Win32::Media::Audio::EDataFlow) -> Option<IAudioEndpointVolume> {
     unsafe {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-        let dev = en.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;
+        let dev = en.GetDefaultAudioEndpoint(flow, eMultimedia).ok()?;
         dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()
     }
 }

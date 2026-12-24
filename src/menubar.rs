@@ -47,6 +47,7 @@ const VK_LWIN: u8 = 0x5B;
 const VK_F11: u8 = 0x7A;
 
 pub enum BarEv {
+    Wheel(i32,i16),
 
     Move(i32,i32),
     Down(i32),
@@ -499,6 +500,7 @@ pub fn heal_login() {
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let x = (l.0 & 0xFFFF) as i16 as i32;
     match msg {
+        WM_MOUSEWHEEL => { let mut pt=POINT{x,y:0};unsafe{let _=windows::Win32::Graphics::Gdi::ScreenToClient(h,&mut pt);}push(Ev::Bar(BarEv::Wheel(pt.x,(w.0>>16) as i16))); },
         WM_MOUSEMOVE => push(Ev::Bar(BarEv::Move(x,(l.0>>16) as i16 as i32))),
         WM_LBUTTONDOWN => push(Ev::Bar(BarEv::Down(x))),
         WM_MOUSELEAVE => push(Ev::Bar(BarEv::Leave)),
@@ -681,6 +683,7 @@ pub struct MenuBar {
     tracking: bool,
     dirty: bool,
     pub auto_hide_dock: bool,
+    pub dock_hidden:bool,
     pub effect: usize,
     solid_opt: bool,      // Settings: go solid while a maximized window is under the bar
     covered: bool,        // such a window is under the bar now
@@ -700,7 +703,7 @@ impl MenuBar {
             ai, ai_gen: u64::MAX, ai_pct: None, ai_available: false, ai_active: false,
             surface: None, dark_text: false, slots: Vec::new(), light:BarLight::default(), hover: None, open: None, target: HWND::default(),
             profile: AppMenu::Generic, target_pid:0, app_name: "File Explorer".into(), names: HashMap::new(), clock: clock_text(), battery: b, net: n,
-            tracking: false, dirty: true, auto_hide_dock: false, effect: 0,
+            tracking: false, dirty: true, auto_hide_dock: false,dock_hidden:false, effect: 0,
             solid_opt: false, covered: false, solid_mix: 0.0, solid_dark: false, reduce_motion: false,
         }
     }
@@ -962,9 +965,11 @@ impl MenuBar {
                 let i = self.slot_at(x)?;
                 return self.click(i);
             }
+            BarEv::Wheel(x,d)=>{if matches!(self.slots[self.slot_at(x)?].item,Item::Cc){crate::sysctl::wheel_volume(d);}},
             BarEv::RightUp(x) => {
                 let i = self.slot_at(x)?;
                 match self.slots[i].item {
+                    Item::Cc => shell::launch("ms-settings:sound"),
                     Item::Battery => shell::launch("ms-settings:batterysaver"),
                     Item::Net => shell::launch("ms-settings:network-wifi"),
                     _ => {}
@@ -1312,7 +1317,7 @@ impl MenuBar {
             (Entry::item("Show AI Usage").checked(self.ai), Do::Opt(BarOpt::AiUsage)),
             (Entry::item("Background apps button").checked(self.tray), Do::Opt(BarOpt::TrayIcons)),
             (Entry::Sep, Do::None),
-            (Entry::item("Automatically Hide Dock").checked(self.auto_hide_dock), Do::AutoHide),
+            (Entry::item("Automatically Hide Dock").checked(self.auto_hide_dock).enabled(!self.dock_hidden), Do::AutoHide),
             (Entry::item("Open Dock at Login").checked(at_login()), Do::Login),
             (Entry::item("Dock Settings…"), Do::Settings),
             (Entry::item("Quit Dock"), Do::Quit),
@@ -1580,7 +1585,9 @@ impl MenuBar {
             // (it takes the place of the solid bar: poll_covered leaves that off there)
             pm.fill(Color::from_rgba8(0x1E, 0x1C, 0x1C, 0xEB));
         } else {
-            pm.fill(Color::from_rgba8(0, 0, 0, 1));
+            let veil=50u8.saturating_sub(gfx::material()[0]);
+            let tone=if self.dark_text{255}else{0};
+            pm.fill(Color::from_rgba8(tone,tone,tone,1+veil*2));
             if self.solid_mix > 0.0 {
                 // a maximized window under the bar: a solid bar fades in over it, dark or light by the system theme
                 let v = if self.solid_dark { 30 } else { 246 };
@@ -1926,8 +1933,23 @@ unsafe fn covers(h: HWND, m: RECT, bar_px: i32, primary: windows::Win32::Graphic
     cloaked == 0
 }
 
+pub static WINDOWS_LOGO:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
 fn draw_logo(pm: &mut Pixmap, x: f32, mid: f32, dpi: f32) {
     let mut p = PathBuilder::new();
+    if WINDOWS_LOGO.load(std::sync::atomic::Ordering::Relaxed){
+        let mut ink=tiny_skia::Paint::default();
+        ink.set_color_rgba8(255,255,255,250);
+        let gap=dpi.max(1.).round();
+        let side=(7.*dpi).round();
+        for col in [x.round()-side-gap/2., x.round()+gap/2.] {
+            for row in [mid.round()-side-gap/2.,mid.round()+gap/2.] {
+                if let Some(r)=tiny_skia::Rect::from_xywh(col.round(),row.round(),side,side){
+                    pm.fill_rect(r,&ink,tiny_skia::Transform::identity(),None);
+                }
+            }
+        }
+        return;
+    }
     p.move_to(7.4,4.8);
     p.cubic_to(9.5,4.3,11.6,2.6,14.3,5.6);
     p.cubic_to(11.4,7.3,11.7,11.1,14.8,12.3);

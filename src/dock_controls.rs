@@ -82,6 +82,15 @@ impl Layout {
         self
     }
 
+    // Reserve the bottom row for controls, including their hover and hit areas.
+    fn player_header(self)->(f32,Option<(f32,f32)>) {
+        let room=(self.cy-self.height*0.5-4.).clamp(58.,94.) as f32;
+        let scale=((room-13.)/78.).min(1.);
+        let y=self.rise as f32-9.;
+        let alpha=((y-76.*scale)/2.).clamp(0.,1.);
+        (scale,(alpha>0.).then_some((y,alpha)))
+    }
+
     fn spacing(self,idx:usize)->f64 {
         if idx==0 && self.compact {self.pitch*0.82}
         else if idx==0 && self.extra>0. {self.pitch.min(((self.pitch*3.+self.extra-2.*self.height)/3.).max(24.))}
@@ -160,7 +169,7 @@ pub(super) struct Panels {
     old_accent:[u8;3],
     pending_skip:Option<(std::time::Instant,f32)>,
     caption_key:Option<(u64,u32,u32,u32,bool)>,
-    mini:Option<((u64,u32,u32,bool,u64,u64),Pixmap)>,
+    mini:Option<((u64,u32,u32,bool,u64,u64,u32),Pixmap)>,
     motion:Motion,
     pub revision:u64,
     last_composite:Option<u64>,
@@ -646,24 +655,26 @@ impl Panels {
                         }
                     }
                     let (x,size)=art_box(h,m.play,glow);
-                    let side=size+(58.+3.*m.play-size)*open;
+                    let (header,timeline)=layout.player_header();
+                    let side=size+((58.+3.*m.play)*header-size)*open;
                     let art_x=x+(46.-x)*open-2.*glow*(1.-open);
-                    let center=h*0.5+(44.-h*0.5)*open;
+                    let center=h*0.5+(44.*header-h*0.5)*open;
                     let r=m.reveal;
                     let mix=r*r*(3.-2.*r);
                     if rise>0. {
                         let (pos,end)=crate::widget_data::dock_times(song).unwrap_or_default();
-                        let key=(self.track,k.w,k.dpi,*label_dark,pos/1000,end/1000);
+                        let key=(self.track,k.w,k.dpi,*label_dark,pos/1000,end/1000,header.to_bits());
                         if self.mini.as_ref().is_none_or(|v|v.0!=key) {
                             if let Some(mut text)=Pixmap::new(k.w,(84.*dpi).ceil() as u32) {
                                 let x=if song.art.is_some(){89.}else{h+6.};
                                 let width=w-x-16.;
                                 let dark=*label_dark;
-                                label(&mut text,&song.title,x*dpi,width*dpi,30.*dpi,15.*dpi,650,dark,false);
-                                label(&mut text,&song.artist,x*dpi,width*dpi,51.*dpi,12.*dpi,400,dark,false);
+                                let dy=dpi*header;
+                                label(&mut text,&song.title,x*dpi,width*dpi,30.*dy,15.*dy,650,dark,false);
+                                label(&mut text,&song.artist,x*dpi,width*dpi,51.*dy,12.*dy,400,dark,false);
                                 if end>0 {
                                     let time=|t:u64|format!("{}:{:02}",t/60000,t/1000%60);
-                                    label(&mut text,&format!("{}   /   {}",time(pos),time(end)),x*dpi,width*dpi,69.*dpi,10.*dpi,500,dark,false);
+                                    label(&mut text,&format!("{}   /   {}",time(pos),time(end)),x*dpi,width*dpi,69.*dy,10.*dy,500,dark,false);
                                 }
                                 self.mini=Some((key,text));
                             }
@@ -688,11 +699,11 @@ impl Panels {
                                 }
                             }
                         }
-                        if end>0 && rise+h>114. {
+                        if let Some((bar_y,opacity))=timeline.filter(|_|end>0) {
                             let c=if *label_dark {20}else{255};
                             for (n,a) in [(1.,60.),(pos as f32/end as f32,224.)] {
-                                if let Some(bar)=gfx::rrect(19.,rise+h-46.,((w-38.)*n).max(2.),3.,1.5) {
-                                    ink.set_color(Color::from_rgba8(c,c,c,(a*open) as u8));
+                                if let Some(bar)=gfx::rrect(19.,bar_y,((w-38.)*n).max(2.),3.,1.5) {
+                                    ink.set_color(Color::from_rgba8(c,c,c,(a*opacity) as u8));
                                     pm.fill_path(&bar,&ink,FillRule::Winding,tf,None);
                                 }
                             }
@@ -1305,6 +1316,30 @@ fn dwell_reverses_and_rests() {
     p.media=None;
     p.advance(0.016,None,None,true);
     assert_eq!(p.lift(),0.);
+}
+
+#[test]
+fn player_progress_clears_hover_and_hit_area() {
+    for height in 43..=64 {
+        for room in 58..=94 {
+            let h=height as f64;
+            let base=Layout::new(1200.,room as f64+4.+h*0.5,h,330.).unwrap().expanded(true);
+            for i in 0..=40 {
+                let l=base.lift(i as f32/40.);
+                let (scale,bar)=l.player_header();
+                if i==40 {assert!(bar.is_some());}
+                if let Some((y,_))=bar {
+                    assert!(y>=76.*scale);
+                    let bottom=l.cy-h*0.5-l.rise+y as f64+3.;
+                    assert_eq!(l.hit(l.left+l.width(0)*0.5,bottom),None);
+                    let radius=if h>=46. {h*0.262+0.35} else {(l.spacing(0)-6.)*0.56};
+                    for dpi in [1.0_f64,1.25,1.5,1.75,2.,2.5,3.] {
+                        assert!(((l.cy-1.7-radius)*dpi).floor()-(bottom*dpi).ceil()>=4.);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

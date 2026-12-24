@@ -9,6 +9,7 @@
 mod update;
 mod backdrop;
 mod badges;
+mod compat;
 mod config;
 mod display;
 mod dock;
@@ -45,6 +46,7 @@ mod overview;
 mod desktop_slide;
 mod stage;
 mod spaces;
+mod support;
 mod sysctl;
 mod taskbar;
 mod tile;
@@ -74,6 +76,7 @@ use config::Config;
 use dock::{Act, Dock, DockEv};
 
 pub enum Ev {
+    Quick(HWND,u32,usize),
     Dock(HWND, DockEv),
     Genie(genie::GenieEv),
     Bar(menubar::BarEv),
@@ -108,6 +111,7 @@ fn ev_kind(e: &Ev) -> u32 {
         Ev::MinimizeStart(_) => 6,
         Ev::MoveSizeEnd(_) => 7,
         Ev::Settings(_) => 8,
+        Ev::Quick(..) => 14,
         Ev::Spotlight => 9,
         Ev::Notices=>11,
         Ev::DesktopMenu(..)=>12,
@@ -500,7 +504,18 @@ impl App {
             Change::ResetAnimations => {
                 self.dock.update_config(fly_settings::reset_animations);
             }
+            Change::Quick(row,owner,anchor) => {
+                let editing = !matches!(row,dock::quick::editor::Edit::Trigger);
+                dock::quick::edit(&mut self.dock,row,owner,anchor);
+                if editing {
+                    if let Some(w)=self.win.as_mut().filter(|w|!self.win_widgets && (owner.0.is_null() || w.hwnd==owner)){
+                        w.quick_editor(dock::quick::editor_slots(&mut self.dock));
+                    }
+                }
+                self.update_fullscreen();
+            }
             Change::ResetAll => {
+                dock::quick::disable(&mut self.dock);
                 // one change at a time, so each gets the same follow-up as when it is set by hand
                 for (k, v) in fly_settings::defaults_differing(self.dock.config()) {
                     self.on_settings(Change::Set(k, v, true));
@@ -508,9 +523,21 @@ impl App {
                 return true;
             }
             Change::Set(k, v, d) => {
+                if k==Key::Stage && v>=0.5 && self.dock.cfg.quick.trigger!=0 {
+                    dock::quick::stage_blocked(self.dock.hwnd);
+                    if let Some(win)=self.win.as_mut(){win.sync_settings(&self.dock.cfg);}
+                    return true;
+                }
                 done = d;
-                let mut changed = false;
-                self.dock.update_config(|c| changed = fly_settings::apply(c, k, v));
+                let changed=fly_settings::apply(&mut self.dock.cfg,k,v);
+                self.dock.config_dirty=true;
+                if done { self.dock.cfg.save(); }
+                if old.glass!=self.dock.cfg.glass || old.windows_logo!=self.dock.cfg.windows_logo {
+                    gfx::set_material(self.dock.cfg.glass);
+                    menubar::WINDOWS_LOGO.store(self.dock.cfg.windows_logo,std::sync::atomic::Ordering::Relaxed);
+                    if let Some(b)=self.bar.as_mut(){b.redraw();}
+                }
+                if done && matches!(k,Key::GlassStyle|Key::Transmission|Key::Blur|Key::Refraction|Key::Highlight|Key::Glow) && self.dock.cfg.desktop_widgets {widgets::reload();}
                 if !changed && !done {
                     return true;
                 }
@@ -598,8 +625,7 @@ impl App {
             self.reconcile_displays();
         }
         self.sync_config(self.dock.hwnd, done);
-        self.apply_genie_timing();
-        snow::sync(&self.dock.cfg);
+        if done {self.apply_genie_timing();snow::sync(&self.dock.cfg);}
         true
     }
 
@@ -656,7 +682,7 @@ impl App {
     fn apply_genie_timing(&mut self) {
         let c = self.dock.config();
         flyout::set_motion(!c.reduce_motion);
-        crate::backdrop::PANEL_LIVE.store(c.live_glass, std::sync::atomic::Ordering::Relaxed);
+        crate::backdrop::PANEL_LIVE.store(c.live_glass && compat::desktop().borderless, std::sync::atomic::Ordering::Relaxed);
         let secs = (c.genie_secs(false), c.genie_secs(true));
         if let Some(g) = self.genie.as_mut() {
             g.secs = secs;
@@ -699,6 +725,7 @@ impl App {
                     for d in &mut self.secondary { d.handle(DockEv::Backdrop(true)); }
                 }
                 if primary && matches!(de, DockEv::Refresh) {
+                    support::tick();
                     if self.fly.is_none() && self.win.is_none() {flyout::release_closed_panels();}
 
                     if let Some(pid) = taskbar::explorer_pid() {
@@ -738,6 +765,7 @@ impl App {
             Ev::Stage(h,msg,wp) if stage::geometry(h,msg,wp)=>self.update_fullscreen(),
             Ev::Stage(h,msg,wp)=>stage::event(h,msg,wp),
             Ev::Foreground(h) => {
+                dock::quick::foreground(HWND(h as _));
                 stage::foreground(HWND(h as *mut _));
                 desktop_slide::foreground_changed(HWND(h as *mut _));
                 // another window came to the front: a full-screen app arrived or was left. The refresh timer
@@ -775,6 +803,7 @@ impl App {
             Ev::Bar(be) => {
                 let Some(b) = self.bar.as_mut() else { return true };
                 b.auto_hide_dock = self.dock.auto_hide();
+                b.dock_hidden=self.dock.cfg.dock_hidden;
                 b.effect = fly_settings::EFFECTS.iter().position(|&s| s == self.dock.config().precipitation).unwrap_or(0);
                 match b.handle(be) {
                     Some(menubar::BarAct::Quit) => return false,
@@ -845,6 +874,7 @@ impl App {
                     }
                 }
             }
+            Ev::Quick(h,m,w) => dock::quick::event(h,m,w),
             Ev::Settings(ch) => return self.on_settings(ch),
             Ev::OverviewPick(h,pid) => {
                 if shell::window_pid(h)==pid {
@@ -1118,11 +1148,20 @@ fn main() {
         }
     }
     if _single.is_none() {
+        // Keep settings reachable even when both the Dock and menu bar are off.
+        if std::env::args_os().any(|s|s=="--settings"){
+            unsafe{if let Ok(h)=FindWindowW(w!("MacDockRs"),w!("Dock")){
+                let _=PostMessageW(h,WM_APP+814,windows::Win32::Foundation::WPARAM(0),windows::Win32::Foundation::LPARAM(0));
+            }}
+        }
         return;
     }
     stage::recover();
     menubar::heal_login();
     let cfg = Config::load();
+
+    gfx::set_material(cfg.glass);
+    menubar::WINDOWS_LOGO.store(cfg.windows_logo,std::sync::atomic::Ordering::Relaxed);
     i18n::set(&cfg.language);
     gfx::load_fonts();
     gfx::set_interface_font(&cfg.interface_font);
@@ -1188,14 +1227,21 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     snow::sync(app.dock.config());
 
     hang::watch(hwnd);
+    support::start();
     update::start(app.dock.cfg.update_check);
     stage::set_sidebar(app.dock.cfg.stage_sidebar);
-    if app.dock.cfg.stage_manager || std::env::args_os().any(|a|a=="--stage") {
+    dock::quick::startup(&mut app.dock);
+    if app.dock.cfg.quick.trigger==0 && (app.dock.cfg.stage_manager || std::env::args_os().any(|a|a=="--stage")) {
         stage::startup();
         app.dock.cfg.stage_manager=stage::enabled();
         app.update_fullscreen();
     }
-    if std::env::args().any(|a| a == "--settings") {
+    if std::env::args_os().any(|a|a=="--quick-editor") {
+        app.open_settings();
+        if let Some(w)=app.win.as_mut().filter(|_|!app.win_widgets){
+            w.quick_editor(dock::quick::editor_slots(&mut app.dock));
+        }
+    }else if std::env::args().any(|a| a == "--settings") {
         app.open_settings();
     }
     if let Some(g) = app.genie.as_mut() {
@@ -1332,6 +1378,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
             b.shutdown();
         }
         for d in &mut app.secondary { destroy_dock(d); }
+        dock::quick::stop();
         app.dock.shutdown();
         dropfiles::unregister(hwnd);
         taskbar::restore(false);

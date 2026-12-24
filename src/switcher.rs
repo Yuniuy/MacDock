@@ -172,7 +172,7 @@ fn paint(rgb: (u8, u8, u8), a: u8) -> Paint<'static> {
 
 /// The selected app's name for a panel this wide: at most 39 characters, then cut with an ellipsis
 /// until it fits `room` px. A name wider than the panel has nowhere to go, so it is shortened instead.
-fn fit_name(name: &str, font: Font, room: f32) -> (String, Option<Pixmap>) {
+pub(crate) fn fit_name(name: &str, font: Font, room: f32) -> (String, Option<Pixmap>) {
     let mut keep: Vec<char> = name.chars().take(39).collect();
     let mut text: String =
         if name.chars().count() > 39 { keep.iter().chain(Some(&'…')).collect() } else { keep.iter().collect() };

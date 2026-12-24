@@ -6,6 +6,8 @@
 mod controls;
 #[path="dock_groups.rs"]
 mod groups;
+#[path="quick.rs"]
+pub(crate) mod quick;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -82,9 +84,7 @@ const FAN_DWELL: f64 = 0.4;
 const SPRING_DWELL: f64 = 0.8;
 /// how often the bottom edge is looked at while the dock is slid away, in ms
 const EDGE_MS: u32 = 60;
-/// seconds the pointer has to rest on the bottom edge before the dock comes up over a full-screen app: long
-/// enough that reaching for a video's seek bar or a game's bottom row does not bring it up by accident
-const FS_DWELL: f64 = 0.25;
+
 /// the most running dots an app gets (one per window up to this)
 const MAX_DOTS: usize = 3;
 /// centre to centre of two running dots, DIPs
@@ -95,6 +95,8 @@ const DOT_STEP: f64 = 6.5;
 // (UpdateLayeredWindow, ShowWindow… send messages synchronously) away from the dock's state.
 
 pub enum DockEv {
+    Settings,
+    Volume(i16),
     Wake,
     Down,
     Up,
@@ -266,29 +268,6 @@ fn previews_hide() {
     crate::fan::hide();
 }
 
-/// The pointer is the user's to point with: no button held, not hidden and not confined by the app in front.
-fn pointer_free() -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
-    unsafe {
-        if [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|k| GetAsyncKeyState(k.0 as i32) < 0) {
-            return false;
-        }
-        let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
-        if GetCursorInfo(&mut ci).is_ok() && (ci.flags.0 & CURSOR_SHOWING.0 == 0 || ci.hCursor.is_invalid()) {
-            return false;
-        }
-        let mut clip = windows::Win32::Foundation::RECT::default();
-        if GetClipCursor(&mut clip).is_ok() {
-            let (x, y) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
-            let (w, h) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
-            if clip.left > x || clip.top > y || clip.right < x + w || clip.bottom < y + h {
-                return false;
-            }
-        }
-        true
-    }
-}
-
 fn top_corner(r: windows::Win32::Foundation::RECT, p: POINT) -> Option<bool> {
     if !(r.top..r.top + 3).contains(&p.y) || !(r.left..r.right).contains(&p.x) { return None; }
     if p.x < r.left + 3 { Some(false) } else if p.x >= r.right - 3 { Some(true) } else { None }
@@ -323,6 +302,8 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             if TRACKING.get() == h.0 as isize { TRACKING.set(0); }
             ev(h, DockEv::Wake);
         }
+        m if m==WM_APP+814 => ev(h,DockEv::Settings),
+        WM_MOUSEWHEEL => ev(h,DockEv::Volume((w.0>>16) as i16)),
         WM_LBUTTONDOWN => ev(h, DockEv::Down),
         WM_LBUTTONUP => ev(h, DockEv::Up),
         WM_RBUTTONUP => ev(h, DockEv::RightUp),
@@ -978,11 +959,11 @@ pub struct Dock {
     pub awake: bool,
     /// the window is off screen and nothing is drawn: a full-screen app is in front and the dock is not peeking
     hidden: bool,
-    /// a full-screen app is in front on this screen: the dock stays away, and (FullscreenReveal) comes up over
-    /// it while the pointer rests on the bottom edge
+
+
     fullscreen: bool,
-    /// since when the pointer has been resting on the bottom edge under a full-screen app
-    fs_edge_since: Option<Instant>,
+
+
     sig: String,
     refreshes: u32,
     appbar: bool,
@@ -1264,7 +1245,7 @@ impl Dock {
             win_w: 1.0, win_h: 1.0, items: Vec::new(), icons: HashMap::new(), surface: None, drawn: Vec::new(), frost: None, glass: None, glass_map: (1.,1.,0.,0.), system_dark: crate::sysctl::system_dark(), wall_settle: 0, wall_sig: (0, 0), backdrop: crate::backdrop::Backdrop::new(hwnd, display.primary), backdrop_gen: 0, bd_due: (false, false), bd_last: 0.0, bd_timer: false, behind: None, glass_layer: None, over: None, wall_strip: None,
             label: None, label_alpha: 0.0, menu_up: false, drag_files: false, label_at: (0.0, 0.0, 0.0, 0.0), hovered: None, plate_left: 0.0, focus_shift: 0.0, focus_velocity: 0., sweep_from: None, tracking_time:0., label_hold:0., glint: None, glint_velocity:0., glint_power:0., corner: None,
             plate_w: 0.0, seps: Vec::new(), groups: Default::default(), running_now: HashMap::new(), clock: now, last_t: 0.0, last_paint: now, awake: false, hidden: false,
-            fullscreen: false, fs_edge_since: None,
+            fullscreen: false,
             sig: String::new(), refreshes: 0, appbar: false, reserved: None,
             hide: 0.0, peek_until: now, last_near: now, last_cross: None,
             control_press: None, control_hover: None, panels:Default::default(), pressed: None, press_pt: (0.0, 0.0), dragging: false, drag_out: false, drag_x: 0.0,
@@ -1290,6 +1271,7 @@ impl Dock {
             SHELLHOOK.set(m);
             let _ = RegisterShellHookWindow(self.hwnd);
         }
+        if self.cfg.dock_hidden {self.conceal();return;}
         self.wake();
         self.frame();
         unsafe {
@@ -1308,6 +1290,7 @@ impl Dock {
     }
 
     pub fn wake(&mut self) {
+        if self.hidden || self.cfg.dock_hidden { return; }
         if !self.awake {
             self.awake = true;
             self.last_t = self.clock.elapsed().as_secs_f64();
@@ -1333,6 +1316,7 @@ impl Dock {
 
     /// Reserve the strip on the dock's edge so maximized windows stop short of it.
     fn reserve(&mut self) {
+        if self.cfg.dock_hidden {return;}
         let t = ((self.plate_h() + self.bottom_gap() * 2.0) * self.dpi).round() as i32;
         let mut d = self.appbar_data();
         unsafe {
@@ -1434,6 +1418,7 @@ impl Dock {
             }
             self.wake();
         }
+        if old.glass!=self.cfg.glass {self.behind=None; self.glass_layer=None; self.backdrop_gen=self.backdrop_gen.wrapping_add(1);}
         if old.live_glass != self.cfg.live_glass {
             // off: stop every capture and fall back to the wallpaper glass; on: the next frame starts them again
             if let Some(b) = self.backdrop.as_mut() {
@@ -1452,8 +1437,18 @@ impl Dock {
             let on = self.cfg.auto_hide;
             self.apply_auto_hide(on);
         }
-        if old.fullscreen_reveal != self.cfg.fullscreen_reveal {
-            self.fs_edge_since = None;
+        if old.dock_hidden != self.cfg.dock_hidden {
+            if self.cfg.dock_hidden {
+                self.unreserve();
+                self.conceal();
+                self.wall_strip=None; self.behind=None; self.glass_layer=None;
+                self.glass=None;self.frost=None;self.over=None;self.label=None;crate::wireless::want(false);
+                unsafe {let _=KillTimer(self.hwnd,TIMER_SNOW);}
+            } else {
+                self.load_frost();
+                if !self.cfg.auto_hide {self.reserve();self.hide=0.;}
+                if !self.fullscreen { self.reveal(); }
+            }
             self.sync_edge_timer();
         }
         if old.window_preview != self.cfg.window_preview || old.window_fan != self.cfg.window_fan {
@@ -1503,6 +1498,7 @@ impl Dock {
             self.apply_display();
         } else if look {
             self.look_pending = true;
+            self.fit_icons();self.fit_window();
         }
         self.drawn.clear();
         self.wake();
@@ -1527,7 +1523,7 @@ impl Dock {
     /// The bottom edge is watched for as long as the dock can be slid away: with auto-hide, and while a
     /// full-screen app is in front that the dock comes up over.
     fn sync_edge_timer(&self) {
-        let watch = self.cfg.auto_hide || (self.fullscreen && self.cfg.fullscreen_reveal);
+        let watch = self.cfg.auto_hide && !self.cfg.dock_hidden;
         unsafe {
             if watch {
                 SetTimer(self.hwnd, TIMER_EDGE, EDGE_MS, None);
@@ -1555,7 +1551,7 @@ impl Dock {
     /// Show the dock for a moment even when hidden: a genie aiming at it, an app asking for attention.
     pub fn peek(&mut self, seconds: f64) {
         // not over a full-screen app: there only the pointer on the bottom edge brings the dock up
-        if !self.cfg.auto_hide || self.fullscreen {
+        if self.cfg.dock_hidden || !self.cfg.auto_hide || self.fullscreen {
             return;
         }
         let until = Instant::now() + Duration::from_secs_f64(seconds);
@@ -1647,6 +1643,7 @@ impl Dock {
     }
 
     fn load_frost(&mut self) {
+        if self.cfg.dock_hidden{return;}
         // 240 px wide: light enough blur that the wallpaper still reads through the glass, as on macOS
         let fh = (240.0 * self.screen_h / self.screen_w).round().max(1.0) as u32;
         let frost = gfx::wallpaper_on(Some(self.display.rect), 240, fh);
@@ -1692,16 +1689,13 @@ impl Dock {
         self.wake();
     }
 
-    /// A full-screen app (a browser in F11, a video, a game) came to the front on this screen, or left. While it
-    /// is there the dock is out of its way: window hidden, nothing drawn, a slow refresh. With FullscreenReveal the
-    /// bottom edge is still watched, and resting the pointer on it slides the dock up over the app (fs_edge_poll),
-    /// where it then behaves as an auto-hiding dock until the pointer leaves it.
+    /// A full-screen app came to the front on this screen, or left.
     pub fn set_fullscreen(&mut self, on: bool) {
         if self.fullscreen == on {
             return;
         }
         self.fullscreen = on;
-        self.fs_edge_since = None;
+
         if on {
             self.conceal();
         } else if self.hidden {
@@ -1727,6 +1721,7 @@ impl Dock {
         }
         self.dragging = false;
         self.hovered = None;
+        if let Some(layer)=self.backdrop.as_mut(){layer.clear();}
         self.music_clock(false);
         self.panels.sync(self.hwnd,false);
         self.control_hover=None;
@@ -1749,6 +1744,7 @@ impl Dock {
 
     /// Put the dock's window back on screen (slid as far as `hide` says), above everything.
     fn reveal(&mut self) {
+        if self.cfg.dock_hidden || self.fullscreen {return;}
         self.hidden = false;
         self.drawn.clear();
         unsafe {
@@ -1768,29 +1764,6 @@ impl Dock {
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
         crate::ensure_no_activate(self.hwnd);
-    }
-
-    /// The dock is away under a full-screen app: bring it up once the pointer has rested on the bottom edge of
-    /// this screen for FS_DWELL. Not while a mouse button is held (a drag that ends at the edge), not while the
-    /// app has hidden or confined the pointer (a game steering with it), and never over exclusive full screen.
-    fn fs_edge_poll(&mut self) {
-        if !(self.fullscreen && self.cfg.fullscreen_reveal) {
-            return;
-        }
-        if !(self.at_bottom_edge() && pointer_free()) {
-            self.fs_edge_since = None;
-            return;
-        }
-        let since = *self.fs_edge_since.get_or_insert_with(Instant::now);
-        if since.elapsed().as_secs_f64() < FS_DWELL {
-            return;
-        }
-        self.fs_edge_since = None;
-        if shell::exclusive_fullscreen() {
-            return;
-        }
-        self.last_near = Instant::now();
-        self.reveal();
     }
 
     // -------------------------------------------------------------- items
@@ -2053,7 +2026,7 @@ impl Dock {
         }
         self.refreshes += 1;
         // wireless batteries: a tile before Downloads while a device is there to show
-        crate::wireless::want(self.cfg.dock_batteries);
+        crate::wireless::want(self.cfg.dock_batteries && !self.cfg.dock_hidden);
         if self.cfg.dock_batteries {
             let (devs, gen) = crate::wireless::devices();
             if !devs.is_empty() {
@@ -3692,7 +3665,7 @@ impl Dock {
                     }
                 }
                 // Use one stable low-pass filter across wallpaper and window layers.
-                gfx::blur(&mut comp,(5.0*dpi as f32).clamp(4.,10.));
+                gfx::blur(&mut comp,gfx::frost((5.0*dpi as f32).clamp(4.,10.)));
                 Some(comp)
             }) };
             if let Some(c) = fresh {
@@ -4079,6 +4052,8 @@ impl Dock {
     pub fn handle(&mut self, e: DockEv) -> Option<Act> {
         match e {
             DockEv::Wake => self.wake(),
+            DockEv::Settings=>return Some(Act::OpenSettings),
+            DockEv::Volume(d) => if !self.hidden && !self.dragging && !self.menu_up {crate::sysctl::wheel_volume(d);},
             DockEv::Down => self.on_down(),
             DockEv::Up => return self.on_up(),
             DockEv::RightUp => return self.context_menu(),
@@ -4180,10 +4155,8 @@ impl Dock {
                         _ => self.corner = side.map(|s| (s, Instant::now(), false)),
                     }
                 }
-                if !self.cfg.auto_hide && !(self.fullscreen && self.cfg.fullscreen_reveal) { return None; }
-                if self.hidden {
-                    self.fs_edge_poll();
-                } else if (self.hide > 0.0 && self.at_bottom_edge()) || (self.hide < 1.0 && !self.awake) {
+                if !self.cfg.auto_hide || self.hidden { return None; }
+                if (self.hide > 0.0 && self.at_bottom_edge()) || (self.hide < 1.0 && !self.awake) {
                     self.wake();
                 }
             }
@@ -4454,8 +4427,6 @@ fn dot_dark_on(px: &[u8], w: i32, h: i32, cx: i32, cy: i32, r: i32, was_dark: bo
     let l = (n > 0).then(|| sum / n as f64)?;
     Some(if was_dark { l > 0.45 } else { l > 0.53 })
 }
-
-
 
 #[cfg(test)]
 mod glass_key_tests {

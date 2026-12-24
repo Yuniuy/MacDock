@@ -444,19 +444,8 @@ impl R {
     }
 }
 
-/// Windows 11 rounds window corners (build 22000 on); Windows 10 does not.
-fn rounded_corners() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
-        let mut buf = [0u16; 16];
-        let mut len = (buf.len() * 2) as u32;
-        let r = unsafe {
-            RegGetValueW(HKEY_LOCAL_MACHINE, w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"), w!("CurrentBuildNumber"), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut len))
-        };
-        let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
-        r.is_ok() && String::from_utf16_lossy(&buf[..n]).parse::<u32>().is_ok_and(|b| b >= 22000)
-    })
+fn frame_bounds(area: R, win: R, margin: f64) -> R {
+    area.union(&win.grow(margin))
 }
 
 /// The look of a window at `win` (screen pixels) the way DWM draws it: rounded corners on Windows 11 and a
@@ -483,7 +472,7 @@ fn look_of(win: R) -> Look {
     let (sigma, drop) = (SHADOW_SIGMA * s, SHADOW_DROP * s);
     Look {
         w: win.w as f32, h: win.h as f32, margin: (drop + 3.0 * sigma).ceil(),
-        radius: if rounded_corners() { CORNER * s } else { 0.0 }, sigma, shadow: SHADOW_ALPHA, drop,
+        radius: if crate::compat::desktop().rounded { CORNER * s } else { 0.0 }, sigma, shadow: SHADOW_ALPHA, drop,
     }
 }
 
@@ -493,6 +482,7 @@ const SHADOW_SIGMA: f32 = 10.0;
 const SHADOW_DROP: f32 = 4.0;
 const SHADOW_ALPHA: f32 = 0.32;
 /// The most any look grows a window by (at 300% scale), so the overlay always has room for the shadow.
+#[cfg(test)]
 const MARGIN_MAX: f64 = 3.0 * (SHADOW_DROP as f64 + 3.0 * SHADOW_SIGMA as f64) + 1.0;
 
 fn smooth(x: f64) -> f64 {
@@ -1886,7 +1876,7 @@ impl Genie {
 
     /// Make sure the surface covers `area` (screen pixels).
     fn ensure_surface(&mut self, area: R) {
-        let area = area.grow(MARGIN_MAX); // room for the shadows
+        let area = area.grow(2.0); // fractional placement and edge antialiasing
         if !self.gpu_tried {
             self.gpu_tried = true;
             match Gpu::new() {
@@ -2329,7 +2319,11 @@ impl Genie {
         if !prepared && !restore && matches!(started, Then::Nothing) && !is_contour(&front.img) {
             self.cover(&front.img, front.win);
         }
-        let area = items.iter().fold(icon, |a, it| a.union(&it.win));
+        // Size MSAA and both swap buffers for the actual mesh, not a 300% shadow
+        // around the entire monitor and the Dock icon. Maximized windows are flat.
+        let area = items.iter().fold(icon, |a, it| {
+            frame_bounds(a, it.win, look_of(it.win).margin as f64)
+        });
         self.ensure_surface(area);
         let p0 = if restore { 1.0 } else { 0.0 };
         let set: Vec<(&Arc<Pixmap>, R, f64)> = items.iter().map(|it| (&it.img, it.win, p0)).collect();
@@ -2900,6 +2894,26 @@ impl Genie {
 mod shape_tests {
     use super::*;
     #[test]
+    fn tight_overlay_contains_every_mesh_row() {
+        let win = R{x:-1820.,y:-34.,w:1442.,h:901.};
+        for margin in [0.,34.,51.,68.,102.,136.] {
+            for (pour,x,y) in [(Pour::Down,-900.,990.),(Pour::Left,-1920.,200.),(Pour::Right,-52.,300.)] {
+                let icon=R{x,y,w:48.,h:48.};
+                let area=frame_bounds(icon,win,margin).grow(2.);
+                for step in 0..=100 {
+                    for (l,r,t) in shape_toward(win.grow(margin),icon,step as f64/100.,pour) {
+                        if pour==Pour::Down {
+                            assert!(l>=area.x && r<=area.right() && t>=area.y && t<=area.bottom());
+                        } else {
+                            assert!(l>=area.y && r<=area.bottom() && t>=area.x && t<=area.right());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     #[ignore]
     fn hidden_peak_probe() {
         #[link(name="psapi")]
@@ -2921,10 +2935,15 @@ mod shape_tests {
         let mut g = Gpu::new().unwrap();
         sample("device");
         for _ in 0..2 {
-            g.set_area(0,0,1920,1050).unwrap();
+            let area=if std::env::var_os("MACDOCK_PROBE_OLD_BOUNDS").is_some() {
+                win.union(&icon).grow(MARGIN_MAX)
+            } else {
+                frame_bounds(icon,win,0.).grow(2.)
+            };
+            g.set_area(area.x as i32,area.y as i32,area.w as u32+2,area.h as u32+2).unwrap();
             sample("buffers");
             for i in 0..45 {
-                g.draw(&img,&shape(win,icon,i as f64/45.),(0.,0.),1.).unwrap();
+                g.draw(&img,&shape(win,icon,i as f64/45.),(area.x,area.y),1.).unwrap();
             }
             sample("draw");
             g.release_texture();

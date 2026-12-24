@@ -20,6 +20,12 @@ If MacDock makes your Windows 11 desktop nicer, consider giving it a **⭐ Star*
 
 <p align="center"><img src="docs/cover.png" alt="MacDock — Native Liquid Glass Dock for Windows 11" width="600"></p>
 
+### Windows 11 Smart App Control
+
+Public **v49.7** ships unsigned copies of `macdock.exe`, `IconTool.exe` and both PowerShell tools. Smart App Control may block launch if it cannot establish trust. A SHA-256 match checks the download, not publisher identity. Keep security protections enabled. If blocked, stop and wait for a verified signed build. Note the message, filename, version and hash. For a threat detection, record the name in Protection History without restoring the file. Redact private paths before reporting.
+
+[Code signing policy and diagnostics](docs/code-signing.md) · [Microsoft FAQ](https://support.microsoft.com/en-us/windows/security/threat-malware-protection/smart-app-control-frequently-asked-questions)
+
 ## What's new in V49.7.1
 
 This patch prevents duplicate restore requests that could leave a maximized window at its smaller size. Thanks to @permanlin for [reporting the Chrome issue](https://github.com/Yuniuy/MacDock/issues/2).

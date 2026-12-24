@@ -6,6 +6,8 @@ use serde_json::{json, Map, Value};
 pub struct Config {
     pub pinned: Vec<String>,
     pub icon_size: f64,
+    pub windows_logo: bool,
+    pub glass: [u8;5],
     pub magnify: f64,
     /// Gap between the dock and the screen edge it sits on, in DIPs (0: the plate touches the edge).
     pub dock_gap: f64,
@@ -59,6 +61,7 @@ pub struct Config {
     /// Show a dock on secondary monitors, in addition to the primary monitor.
     pub secondary_docks: bool,
     pub stage_manager: bool,
+    pub quick: crate::dock::quick::Prefs,
     pub stage_sidebar: bool,
     /// macOS-style widgets on the desktop (clock, date, battery, system).
     pub desktop_widgets: bool,
@@ -100,10 +103,7 @@ pub struct Config {
     pub interface_font: String,
     /// All apps: "apps" (the macOS 26 Apps window, the default) or "classic" (the full-screen Launchpad).
     pub launchpad_style: String,
-    /// While a full-screen app is in front (a browser in F11, a video, a borderless game), resting the pointer on
-    /// the bottom edge slides the dock up over it, as on macOS. Off (the default): the dock stays away until that
-    /// app leaves.
-    pub fullscreen_reveal: bool,
+    pub dock_hidden: bool,
     /// What hovering an app with several windows shows: "fan" (the hand of cards, the default) or "picker" (a row
     /// of live previews with titles and close buttons).
     pub window_preview: String,
@@ -318,7 +318,7 @@ impl Default for Config {
             .iter()
             .map(|s| s.to_string())
             .collect(),
-            icon_size: 38.0,
+            icon_size: 38.0, windows_logo:false, glass:[50;5],
             magnify: 1.55,
             dock_gap: 5.0,
             dock_position: "bottom".into(),
@@ -353,6 +353,7 @@ impl Default for Config {
             battery_percent: false,
             secondary_docks: true,
             stage_manager: false,
+            quick: Default::default(),
             stage_sidebar: false,
             genie_ms: 500.0,
             magnify_speed: 1.0,
@@ -369,7 +370,7 @@ impl Default for Config {
             interface_font: "auto".into(),
             launchpad_style: "apps".into(),
             // the window and full-screen options are opt in: an upgraded dock acts as it did until they are turned on
-            fullscreen_reveal: false,
+            dock_hidden: false,
             window_preview: "fan".into(),
             window_dots: false,
             click_cycles: false,
@@ -451,7 +452,8 @@ impl Config {
         b("LiveGlass", &mut c.live_glass);
         b("LaunchBounce", &mut c.launch_bounce);
         b("BounceUntilOpened", &mut c.attention_repeat);
-        b("FullscreenReveal", &mut c.fullscreen_reveal);
+        b("WindowsLogo",&mut c.windows_logo);
+        b("DockHidden", &mut c.dock_hidden);
         b("WindowDots", &mut c.window_dots);
         b("ClickCycles", &mut c.click_cycles);
         b("MenuBarFullscreen", &mut c.menu_bar_fullscreen);
@@ -525,6 +527,13 @@ impl Config {
         if let Some(x) = v.remove("DockGap").and_then(|x| x.as_f64()) {
             c.dock_gap = x.clamp(DOCK_GAP.0, DOCK_GAP.1);
         }
+        v.remove("FullscreenReveal");
+        if let Some(size)=v.remove("DockSize").and_then(|v|v.as_f64()){c.icon_size=size.clamp(16.,128.);}
+        if let Some(Ok(levels))=v.remove("GlassLevels").map(serde_json::from_value::<[u8;5]>){
+            c.glass=levels.map(|x|x.min(100));
+        }
+        c.quick = crate::dock::quick::Prefs::read(v.remove("QuickSwitcher").unwrap_or_default());
+        if c.quick.trigger != 0 { c.stage_manager = false; }
         c.extra = v;
         // docks set up before the Apps item existed get it once, after Finder (File Explorer) as on macOS;
         // removed later, it stays removed
@@ -547,7 +556,7 @@ impl Config {
         let mut m = self.extra.clone();
         let fields = json!({
             "Pinned": self.pinned,
-            "IconSize": self.icon_size,
+            "IconSize": self.icon_size, "DockSize": self.icon_size, "WindowsLogo":self.windows_logo,"GlassLevels":self.glass,
             "Magnify": self.magnify,
             "HideTaskbar": self.hide_taskbar,
             "MenuBar": self.menu_bar,
@@ -574,6 +583,7 @@ impl Config {
             "BatteryPercent": self.battery_percent,
             "SecondaryDocks": self.secondary_docks,
             "StageManager": self.stage_manager,
+            "QuickSwitcher": self.quick.json(),
             "StageSidebar": self.stage_sidebar,
             "DesktopWidgets": self.desktop_widgets,
             "AppSwitcher": self.app_switcher,
@@ -594,7 +604,7 @@ impl Config {
             "Language": self.language,
             "InterfaceFont": self.interface_font,
             "LaunchpadStyle": self.launchpad_style,
-            "FullscreenReveal": self.fullscreen_reveal,
+            "DockHidden": self.dock_hidden,
             "WindowPreview": self.window_preview,
             "WindowDots": self.window_dots,
             "ClickCycles": self.click_cycles,
@@ -700,16 +710,39 @@ mod tests {
     }
 
     #[test]
+    fn quick_switcher_excludes_stage_and_keeps_empty_slots() {
+        let cfg=Config::from_value(Some(json!({"AppsInDock":true,"StageManager":true,
+            "QuickSwitcher":{"trigger":2,"apps":["","C:/apps/one.exe"]}}))).unwrap();
+        assert!(!cfg.stage_manager);
+        assert_eq!(cfg.quick.trigger,2);
+        assert_eq!(cfg.to_value()["QuickSwitcher"]["apps"][1],"C:/apps/one.exe");
+        assert_eq!(Config::default().quick.trigger,0);
+    }
+
+    #[test]
+    fn old_recents_drop_staged_update_but_keep_installed_app() {
+        let c = Config::from_value(Some(json!({
+            "AppsInDock": true,
+            "Recent": [
+                {"Key":"run:temp","Launch":r"C:\Users\Test\AppData\Local\antigravity-updater\pending\Antigravity-x64.exe"},
+                {"Key":"run:app","Launch":r"C:\Programs\antigravity\Antigravity.exe"}
+            ]
+        }))).unwrap();
+        assert_eq!(c.recent.len(), 1);
+        assert_eq!(c.recent[0]["Key"], "run:app");
+    }
+
+    #[test]
     fn window_and_fullscreen_settings_default_off_and_round_trip() {
         // a config written before these existed (every 0.8.0 one) gets the defaults, which keep the dock as it was,
         // and keeps everything else
         let old = Config::from_value(Some(json!({ "AutoHide": true, "IconSize": 48.0, "AppsInDock": true }))).unwrap();
-        assert!(!old.fullscreen_reveal && !old.window_dots && !old.click_cycles && !old.menu_bar_fullscreen);
+        assert!(!old.dock_hidden && !old.window_dots && !old.click_cycles && !old.menu_bar_fullscreen);
         assert_eq!(old.window_preview, "fan");
         assert!(old.auto_hide);
         assert_eq!(old.icon_size, 48.0);
         let saved = old.to_value();
-        assert_eq!(saved["FullscreenReveal"], Value::Bool(false));
+        assert_eq!(saved["DockHidden"], Value::Bool(false));
         assert_eq!(saved["WindowDots"], Value::Bool(false));
         assert_eq!(saved["ClickCycles"], Value::Bool(false));
         assert_eq!(saved["MenuBarFullscreen"], Value::Bool(false));
@@ -717,13 +750,13 @@ mod tests {
 
         // each one turned on survives a save and a load
         let set = Config::from_value(Some(json!({
-            "FullscreenReveal": true, "WindowPreview": "picker", "WindowDots": true, "ClickCycles": true,
+            "DockHidden": true, "WindowPreview": "picker", "WindowDots": true, "ClickCycles": true,
             "MenuBarFullscreen": true, "AppsInDock": true,
         }))).unwrap();
-        assert!(set.fullscreen_reveal && set.window_dots && set.click_cycles && set.menu_bar_fullscreen);
+        assert!(set.dock_hidden && set.window_dots && set.click_cycles && set.menu_bar_fullscreen);
         assert_eq!(set.window_preview, "picker");
         let again = Config::from_value(Some(set.to_value())).unwrap();
-        assert!(again.fullscreen_reveal && again.window_dots && again.click_cycles && again.menu_bar_fullscreen);
+        assert!(again.dock_hidden && again.window_dots && again.click_cycles && again.menu_bar_fullscreen);
         assert_eq!(again.window_preview, "picker");
         // a value this build does not know falls back to the default instead of breaking the hover
         let odd = Config::from_value(Some(json!({ "WindowPreview": "grid", "AppsInDock": true }))).unwrap();
@@ -856,12 +889,30 @@ mod tests {
 }
 
 #[test]
+fn migration_keeps_dock_accessible() {
+    for legacy in [false,true] {
+        let mut v=json!({"FullscreenReveal":legacy,"AppsInDock":true,"IconSize":92});
+        Config::clean_visuals(&mut v);
+        let mut c=Config::from_value(Some(v)).unwrap();
+        assert!(!c.dock_hidden);
+        assert_eq!(c.icon_size,38.);
+        c.dock_hidden=true;c.auto_hide=true;c.windows_logo=true;c.icon_size=66.;c.glass=[10,25,55,65,98];
+        let mut next=c.to_value();
+        Config::clean_visuals(&mut next);
+        let again=Config::from_value(Some(next)).unwrap();
+        assert!(again.dock_hidden && again.auto_hide && again.windows_logo);
+        assert_eq!(again.glass,c.glass);
+        assert_eq!(again.icon_size,c.icon_size);
+    }
+}
+#[test]
 fn clean_preset_preserves_features() {
-    let mut v = json!({"IconSize":90,"IconTiles":true,"Magnify":2,"DockGap":25,
+    let mut v = json!({"FullscreenReveal":true,"IconSize":90,"IconTiles":true,"Magnify":2,"DockGap":25,
         "IconOverrides":{"test":"icon.png"},"Precipitation":"rain","AutoHide":true,"AppsInDock":true});
     Config::clean_visuals(&mut v);
     let c = Config::from_value(Some(v)).unwrap();
     assert_eq!((c.icon_size,c.magnify,c.dock_gap),(38.,1.55,5.));
+    assert!(!c.dock_hidden);
     assert!(c.auto_hide && !c.icon_tiles && c.icon_overrides.is_empty());
     assert_eq!(c.precipitation,"rain");
 }

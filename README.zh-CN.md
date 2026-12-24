@@ -20,6 +20,12 @@
 
 <p align="center"><img src="docs/cover.png" alt="MacDock · Windows 桌面，从未如此优雅" width="600"></p>
 
+### Windows 11 智能应用控制与签名
+
+公开版 **v49.7** 的 `macdock.exe`、`IconTool.exe` 和两份随包 PowerShell 脚本均未签名。智能应用控制可能因无法确认可信度而阻止运行。SHA-256 只能核对下载内容，不能证明发布者身份。若 Windows 阻止运行，请保留系统防护、暂停使用被拦截的文件，记录提示原文、文件名、版本和哈希。若报告威胁，请在保护历史记录核对检测名称，勿恢复或放行。等待经验证的签名版本。反馈前遮盖用户名和路径。
+
+[签名政策与排查步骤](docs/code-signing.md) · [微软智能应用控制说明](https://support.microsoft.com/en-us/windows/security/threat-malware-protection/smart-app-control-frequently-asked-questions)
+
 ## V49.7.1 更新
 
 恢复窗口时避免重复发送还原指令，减少最大化窗口恢复后变成小窗口的情况。感谢 @permanlin 反馈 [Chrome 问题 #2](https://github.com/Yuniuy/MacDock/issues/2)。

@@ -1,4 +1,4 @@
-English | **[简体中文](README.zh-CN.md)** · **[便携版直接下载 (V49.7)](https://github.com/Yuniuy/MacDock/releases/download/v49.7/MacDock-V49.7-Windows-x64.zip)**
+English | **[简体中文](README.zh-CN.md)** · **[便携版直接下载 (V49.7.1)](https://github.com/Yuniuy/MacDock/releases/download/v49.7.1/MacDock-V49.7.1-Windows-x64.zip)**
 
 # MacDock · macOS-Style Liquid Glass Dock for Windows 11
 
@@ -10,7 +10,7 @@ English | **[简体中文](README.zh-CN.md)** · **[便携版直接下载 (V49.7
 
 Sweep your cursor across the dock and icons rise smoothly in a wave. When it snows, sweep across again to brush accumulated snow off the glass rim.
 
-**[Download Windows 11 x64 Portable · V49.7](https://github.com/Yuniuy/MacDock/releases/download/v49.7/MacDock-V49.7-Windows-x64.zip)** · [Release Notes & SHA-256](https://github.com/Yuniuy/MacDock/releases/tag/v49.7) · [Quick Start (EN)](docs/quick-start.en.txt) · [中文说明](README.zh-CN.md) · [Issues](https://github.com/Yuniuy/MacDock/issues)
+**[Download Windows 11 x64 Portable · V49.7.1](https://github.com/Yuniuy/MacDock/releases/download/v49.7.1/MacDock-V49.7.1-Windows-x64.zip)** · [Release Notes & SHA-256](https://github.com/Yuniuy/MacDock/releases/tag/v49.7.1) · [Quick Start (EN)](docs/quick-start.en.txt) · [中文说明](README.zh-CN.md) · [Issues](https://github.com/Yuniuy/MacDock/issues)
 
 Download the ZIP above, right-click and choose **Extract All**, keep the `fonts` folder alongside the executable, and double-click **`macdock.exe`**. GitHub's green **Code** button downloads source code, not the ready-to-run build. To adjust an individual app's icon size or swap its icon image, double-click **`IconTool.exe`** in the extracted folder.
 
@@ -20,11 +20,13 @@ If MacDock makes your Windows 11 desktop nicer, consider giving it a **⭐ Star*
 
 <p align="center"><img src="docs/cover.png" alt="MacDock — Native Liquid Glass Dock for Windows 11" width="600"></p>
 
-## What's new in V49.7
+## What's new in V49.7.1
+
+This patch prevents duplicate restore requests that could leave a maximized window at its smaller size. Thanks to @permanlin for [reporting the Chrome issue](https://github.com/Yuniuy/MacDock/issues/2).
 
 Go to **Settings → General → Check for updates**. Optional automatic checks are off by default. When enabled, MacDock checks GitHub for a stable release about a minute after startup and every six hours. Select **View update** to read the notes, then choose **Download**. After the SHA-256 check, select **Install and restart**.
 
-[First upgrade and requirements](docs/release-v49.7.md)
+[Release notes and upgrade instructions](docs/release-v49.7.1.md)
 
 ## What's new in V49.6
 
@@ -56,7 +58,7 @@ Key changes focused on everyday Windows 11 usability:
 - Polished multi-language UI (automatically follows Windows language for English, Simplified Chinese, and Indonesian), improved everyday app compatibility, and added tray recall for minimized WeChat windows.
 - Improved multi-monitor dock layout, icon caching, and animation rendering.
 
-**V49.7** is this fork's release label (the underlying Rust crate version remains `0.8.4`). This build targets **Windows 11 x64** using Rust, Win32, and Direct3D 11.
+**V49.7.1** is this fork's release label (the underlying Rust crate version remains `0.8.4`). This build targets **Windows 11 x64** using Rust, Win32, and Direct3D 11.
 
 Feedback, bug reports, and contributions are welcome. If you repost or feature this project in a video or article, please link back to [this fork's GitHub repository](https://github.com/Yuniuy/MacDock) so readers can find the matching build.
 

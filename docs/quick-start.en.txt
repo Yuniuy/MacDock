@@ -1,4 +1,4 @@
-MacDock V49.7  |  Windows 11 x64  |  Yuniuy Public Fork
+MacDock V49.7.1  |  Windows 11 x64  |  Yuniuy Public Fork
 https://github.com/Yuniuy/MacDock
 ==================================================
 
@@ -114,6 +114,6 @@ QUIT & RESTORE TASKBAR
   and delete the extracted folder. Local settings and notes live in
   %APPDATA%\MacDock-Preview-V2 — back up or remove as desired.
 
-Based on GodrezJr2/MacDock 0.8.4. V49.7 is this independent fork's release
+Based on GodrezJr2/MacDock 0.8.4. V49.7.1 is this independent fork's release
 number. Code license: LICENSE (MIT). Licenses for Inter, Plate Display, Plate
 Text, and Source Han Sans are included in the fonts folder.

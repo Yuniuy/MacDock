@@ -1,4 +1,4 @@
-MacDock V49.7  |  Windows 11 x64  |  Yuniuy 公开版
+MacDock V49.7.1  |  Windows 11 x64  |  Yuniuy 公开版
 https://github.com/Yuniuy/MacDock
 ==================================================
 
@@ -85,6 +85,6 @@ https://github.com/Yuniuy/MacDock
 • 停用：如果开启了登录时自动启动，先取消勾选，再正常退出并移除解压的程序文件夹。
   本机配置、便签等保存在 %APPDATA%\MacDock-Preview-V2，请按需保留，避免误删。
 
-本版基于 GodrezJr2/MacDock 0.8.4，V49.7 为独立分支的发布编号。
+本版基于 GodrezJr2/MacDock 0.8.4，V49.7.1 为独立分支的发布编号。
 程序许可见 LICENSE。Inter、基于 Inter 的 Plate Display 和 Plate Text 字体、
 思源黑体的许可证均在 fonts 文件夹中。

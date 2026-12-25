@@ -7,3 +7,4 @@
 - Rebase interrupted stage transitions before presentation and follow visible cards — Live Windows harness with 80 switches and 25 reopen cycles. test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 376 filtered out; finished in 16.32s
 - Verify native insertion and cancellation with an isolated Dock — Native frame captures with test applications. test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 385 filtered out; finished in 2.84s
 - Keep music redraws local when right controls are hidden — Release hidden glass layers, check wide to compact transitions. test result: ok. 297 passed; 0 failed; 90 ignored; 0 measured; 0 filtered out; finished in 15.79s
+- 底部系统菜单共用顶部菜单命令和确认框，时钟左侧三横线、状态区右键及空隙右键均可进入。默认测试 299 通过，91 跳过，另跑状态区与双语菜单预览。未执行电源、锁屏或实际切换操作，混合 DPI 多屏仍待人工验收。

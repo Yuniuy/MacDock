@@ -1175,11 +1175,7 @@ impl MenuBar {
             let (entries, acts) = if path.is_empty() {
                 self.menu_entries(self.slots[i].item)
             } else if matches!(self.slots[i].item, Item::Logo) {
-                let mut rows = vec![(Entry::item("‹  Rain & Snow"), Do::Parent), (Entry::Sep, Do::None)];
-                for (n, label) in crate::fly_settings::EFFECT_NAMES.iter().enumerate() {
-                    rows.push((Entry::item(*label).checked(self.effect == n), Do::Effect(n)));
-                }
-                split(rows)
+                Self::weather_rows(self.effect)
             } else {
                 let Item::Menu(name) = self.slots[i].item else { return None };
                 let Some(rows) = native_level(self.target, name, &path) else {
@@ -1312,6 +1308,10 @@ impl MenuBar {
     }
 
     fn system_menu(&self) -> (Vec<Entry>, Vec<Do>) {
+        Self::system_rows(self.battery_pct,self.ai,self.tray,self.auto_hide_dock,self.dock_hidden)
+    }
+
+    fn system_rows(battery_pct:bool,ai:bool,tray:bool,auto_hide_dock:bool,dock_hidden:bool) -> (Vec<Entry>, Vec<Do>) {
         split(vec![
             (Entry::item("About This PC"), Do::Launch("ms-settings:about")),
 
@@ -1329,15 +1329,52 @@ impl MenuBar {
             (Entry::Sep, Do::None),
             (Entry::item("Lock Screen").gesture("Win+L"), Do::Lock),
             (Entry::Sep, Do::None),
-            (Entry::item("Show Battery Percentage").checked(self.battery_pct), Do::Opt(BarOpt::BatteryPercent)),
-            (Entry::item("Show AI Usage").checked(self.ai), Do::Opt(BarOpt::AiUsage)),
-            (Entry::item("Background apps button").checked(self.tray), Do::Opt(BarOpt::TrayIcons)),
+            (Entry::item("Show Battery Percentage").checked(battery_pct), Do::Opt(BarOpt::BatteryPercent)),
+            (Entry::item("Show AI Usage").checked(ai), Do::Opt(BarOpt::AiUsage)),
+            (Entry::item("Background apps button").checked(tray), Do::Opt(BarOpt::TrayIcons)),
             (Entry::Sep, Do::None),
-            (Entry::item("Automatically Hide Dock").checked(self.auto_hide_dock).enabled(!self.dock_hidden), Do::AutoHide),
+            (Entry::item("Automatically Hide Dock").checked(auto_hide_dock).enabled(!dock_hidden), Do::AutoHide),
             (Entry::item("Open Dock at Login").checked(at_login()), Do::Login),
             (Entry::item("Dock Settings…"), Do::Settings),
             (Entry::item("Quit Dock"), Do::Quit),
         ])
+    }
+
+    fn weather_rows(effect:usize)->(Vec<Entry>,Vec<Do>){
+        let mut rows = vec![(Entry::item("‹  Rain & Snow"), Do::Parent), (Entry::Sep, Do::None)];
+        for (n,label) in crate::fly_settings::EFFECT_NAMES.iter().enumerate(){
+            rows.push((Entry::item(*label).checked(effect==n),Do::Effect(n)));
+        }
+        split(rows)
+    }
+
+    pub(crate) fn dock_menu(owner:HWND,c:&crate::config::Config,at:menu::Anchor,dpi:f64)->Option<BarAct>{
+        use crate::fly_settings::{Change,Key,EFFECTS};
+        let mut weather=false;
+        loop {
+            let (entries,acts)=if weather {
+                Self::weather_rows(EFFECTS.iter().position(|&s|s==c.precipitation).unwrap_or(0))
+            }else{
+                Self::system_rows(c.battery_percent,c.ai_usage,c.tray_icons,c.auto_hide,c.dock_hidden)
+            };
+            let (work,_)=crate::display::cursor_work_area();
+            let scale=menu::fit_height(&entries,dpi,work.bottom-work.top);
+            let index=menu::popup(owner,&entries,at,scale)?;
+            match acts.into_iter().nth(index)? {
+                Do::Child(..)=>weather=true,
+                Do::Parent=>weather=false,
+                Do::Opt(o)=>{
+                    let (key,on)=match o {
+                        BarOpt::BatteryPercent=>(Key::BatteryPct,c.battery_percent),
+                        BarOpt::AiUsage=>(Key::AiUsage,c.ai_usage),
+                        BarOpt::TrayIcons=>(Key::TrayIcons,c.tray_icons),
+                    };
+                    push(Ev::Settings(Change::Set(key,if on{0.}else{1.},true)));
+                    return None
+                }
+                action=>return Self::run_system(owner,action),
+            }
+        }
     }
 
     fn target_ok(&self) -> bool {
@@ -1374,7 +1411,7 @@ impl MenuBar {
             Do::Overview => return Some(BarAct::Overview),
             Do::Notifications =>return Some(BarAct::Flyout(Extra::Notifications,0,unsafe{GetSystemMetrics(SM_CXSCREEN)}-10)),
             Do::KeysNow(k) => key(k),
-            Do::Launch(t) => shell::launch(t),
+
             Do::HideApp | Do::QuitApp | Do::HideOthers => {
                 if self.target_ok() {
                     let pid = shell::window_pid(self.target);
@@ -1409,21 +1446,7 @@ impl MenuBar {
                     }
                 }
             }
-            Do::Sleep => unsafe {
-                if let Err(err) = with_power_privilege(|| {
-                    if SetSuspendState(false, false, false).as_bool() { Ok(()) }
-                    else { Err(windows::core::Error::from_win32()) }
-                }) {
-                    let msg: Vec<u16> = format!("Windows 未能进入睡眠。\n{err}").encode_utf16().chain(Some(0)).collect();
-                    MessageBoxW(self.hwnd, windows::core::PCWSTR(msg.as_ptr()), w!("Dock"), MB_OK | MB_ICONWARNING | MB_TOPMOST);
-                }
-            },
-            Do::Restart => PowerAction::Restart.run(self.hwnd),
-            Do::ShutDown => PowerAction::ShutDown.run(self.hwnd),
-            Do::Lock => unsafe {
-                let _ = LockWorkStation();
-            },
-            Do::AutoHide => return Some(BarAct::ToggleAutoHide),
+
             Do::Opt(o) => {
                 let f = match o {
                     BarOpt::BatteryPercent => &mut self.battery_pct,
@@ -1439,12 +1462,36 @@ impl MenuBar {
                 self.render();
                 return Some(BarAct::Option(o, on));
             }
+            other=>return Self::run_system(self.hwnd,other),
+        }
+        None
+    }
+
+    fn run_system(owner:HWND,d:Do)->Option<BarAct>{
+        match d {
+            Do::Launch(t) => shell::launch(t),
+            Do::Sleep => unsafe {
+                if let Err(err) = with_power_privilege(|| {
+                    if SetSuspendState(false, false, false).as_bool() { Ok(()) }
+                    else { Err(windows::core::Error::from_win32()) }
+                }) {
+                    let msg: Vec<u16> = format!("Windows 未能进入睡眠。\n{err}").encode_utf16().chain(Some(0)).collect();
+                    MessageBoxW(owner, windows::core::PCWSTR(msg.as_ptr()), w!("Dock"), MB_OK | MB_ICONWARNING | MB_TOPMOST);
+                }
+            },
+            Do::Restart => PowerAction::Restart.run(owner),
+            Do::ShutDown => PowerAction::ShutDown.run(owner),
+            Do::Lock => unsafe {
+                let _ = LockWorkStation();
+            },
+            Do::AutoHide => return Some(BarAct::ToggleAutoHide),
             Do::Login => toggle_login(),
             Do::Widgets => push(Ev::Settings(crate::fly_settings::Change::EditWidgets(usize::MAX))),
             Do::Effect(n) => push(Ev::Settings(crate::fly_settings::Change::Set(crate::fly_settings::Key::Snow,n as f64,true))),
             Do::Settings => return Some(BarAct::OpenSettings),
 
-            Do::Quit => if crate::dock::confirm_exit(self.hwnd) { return Some(BarAct::Quit); },
+            Do::Quit => if crate::dock::confirm_exit(owner) { return Some(BarAct::Quit); },
+            _=>return None,
         }
         None
     }
@@ -1875,6 +1922,31 @@ enum Do {
     Settings,
 
     Quit,
+}
+
+#[test]
+fn dock_system_routes(){
+    let (rows,acts)=MenuBar::system_rows(false,true,true,false,false);
+    assert_eq!(rows.len(),acts.len());
+    assert_eq!(menu::fit_height(&rows,1.5,1080),1.5);
+    assert!(menu::fit_height(&rows,2.,720)<2.);
+    let checks:[fn(&Do)->bool;8]=[|a|matches!(a,Do::ShutDown),|a|matches!(a,Do::Restart),|a|matches!(a,Do::Sleep),|a|matches!(a,Do::Lock),|a|matches!(a,Do::Widgets),|a|matches!(a,Do::Child(..)),|a|matches!(a,Do::Launch("ms-settings:")),|a|matches!(a,Do::Quit)];
+    for f in checks {
+        assert_eq!(acts.iter().filter(|a|f(a)).count(),1);
+    }
+    let (_,weather)=MenuBar::weather_rows(0);
+    assert!(matches!(weather.first(),Some(Do::Parent)));
+    assert_eq!(weather.len(),crate::fly_settings::EFFECT_NAMES.len()+2);
+}
+#[test]
+#[ignore]
+fn dock_menu_preview(){
+    crate::i18n::set("zh-CN");
+    let (rows,_)=MenuBar::system_rows(false,true,true,false,false);
+    menu::preview_at(&rows,"target/system-menu.png");
+    crate::i18n::set("en");
+    let (rows,_)=MenuBar::system_rows(false,true,true,false,false);
+    menu::preview_at(&rows,"target/system-menu-en.png");
 }
 
 fn split(v: Vec<(Entry, Do)>) -> (Vec<Entry>, Vec<Do>) {

@@ -192,6 +192,11 @@ pub enum MenuResult {
     Dismissed,
 }
 
+pub(crate) fn fit_height(entries:&[Entry],dpi:f64,available:i32)->f64 {
+    let height=entries.iter().map(|e|if matches!(e,Entry::Sep){SEP_H}else{ITEM_H}).sum::<f64>()+2.*(PAD+MARGIN);
+    dpi.min(available.max(1) as f64/height)
+}
+
 pub fn popup(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64) -> Option<usize> {
     match track(owner, entries, at, dpi, None) {
         MenuResult::Chosen(i) => Some(i),
@@ -466,7 +471,10 @@ fn layout(entries:&[Entry],dpi:f64,from_bar:bool)->(Labels,Vec<(f64,f64,bool)>,f
 }
 
 #[cfg(test)]
-pub fn preview_widget(entries:&[Entry]) {
+pub fn preview_widget(entries:&[Entry]) {preview_at(entries,"target/widget-menu.png");}
+
+#[cfg(test)]
+pub fn preview_at(entries:&[Entry],path:&str) {
     let dpi=2.;
     let (texts,_,cw,pw,ph)=layout(entries,dpi,false);
     let (w,h)=((pw*dpi) as u32,(ph*dpi) as u32);
@@ -475,7 +483,7 @@ pub fn preview_widget(entries:&[Entry]) {
     bg.fill(Color::from_rgba8(136,90,84,255));
     paint_panel(&mut sf,dpi,Some(bg));
     paint(&mut sf,entries,&texts,Some(0),cw,dpi,None);
-    assert!(gfx::save_png("target/widget-menu.png",w,h,sf.bytes()));
+    assert!(gfx::save_png(path,w,h,sf.bytes()));
 }
 
 fn paint_panel(sf: &mut Surface, dpi: f64, under: Option<Pixmap>) {

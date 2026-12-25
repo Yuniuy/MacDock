@@ -2450,6 +2450,9 @@ impl Dock {
                     let choices=[Calendar,Notifications,Tray,Wifi,Battery,ControlCenter];
                     let i=layout.segment(p.0);
                     if i!=layout.segment(self.press_pt.0){return None}
+                    if i==controls::MENU_SEGMENT {
+                        return self.show_system_menu(Anchor::Above(((self.win_x()+p.0)*self.dpi) as i32,top));
+                    }
                     let index=if layout.compact_status(){
                         let entries=["Calendar","Notification Center","Background apps","Network status","Battery","System controls"].map(Entry::item);
                         self.popup(&entries,Anchor::Above(((self.win_x()+p.0)*self.dpi) as i32,top),self.dpi)?
@@ -2680,6 +2683,22 @@ impl Dock {
         self.refresh(true);
     }
 
+    fn show_system_menu(&mut self,at:Anchor)->Option<Act>{
+        use crate::menubar::{BarAct,MenuBar};
+        self.menu_up=true;
+        self.label_alpha=0.;
+        self.frame();
+        let action=MenuBar::dock_menu(self.hwnd,&self.cfg,at,self.dpi);
+        self.menu_up=false;
+        self.wake();
+        match action? {
+            BarAct::Quit=>Some(Act::Quit),
+            BarAct::OpenSettings=>Some(Act::OpenSettings),
+            BarAct::ToggleAutoHide=>{self.set_auto_hide(!self.cfg.auto_hide);None}
+            _=>None,
+        }
+    }
+
     fn context_menu(&mut self) -> Option<Act> {
         previews_hide();
         let (mx, my) = self.cursor();
@@ -2698,8 +2717,12 @@ impl Dock {
             self.wake();
             return None;
         }
+        if self.show_status() && self.control_at((mx,my))==Some(controls::Button::System){
+            return self.show_system_menu(Anchor::Point(p.x,p.y));
+        }
         enum Do {
             Hide,
+            SystemMenu,
             QuitDock,
             Profile,
             Settings,
@@ -2746,6 +2769,7 @@ impl Dock {
                 add(Entry::item("Dock Settings…"), Some(Do::Settings));
                 if !self.cfg.menu_bar {
                     add(Entry::Sep, None);
+                    add(Entry::item("System Menu").gesture("›"),Some(Do::SystemMenu));
                     add(Entry::item("Quit Dock"), Some(Do::QuitDock));
                 }
                 anchor = Anchor::Point(p.x, p.y);
@@ -2830,6 +2854,7 @@ impl Dock {
         match d {
             Do::Profile=>self.toggle_local_windows(),
             Do::Hide => self.set_auto_hide(!self.cfg.auto_hide),
+            Do::SystemMenu=>return self.show_system_menu(Anchor::Point(p.x,p.y)),
             Do::QuitDock => if confirm_exit(self.hwnd) { return Some(Act::Quit); },
             Do::Settings => return Some(Act::OpenSettings),
             Do::Launchpad => return Some(Act::OpenLaunchpad),

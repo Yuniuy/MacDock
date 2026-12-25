@@ -69,6 +69,7 @@ impl Layout {
     }
     pub(super) fn compact_status(self)->bool{self.status<100.}
     pub(super) fn segment(self,x:f64)->usize{
+        if x-self.right<24.{return MENU_SEGMENT}
         if self.compact_status(){return 0}
         (((x-self.right-64.)/30.).floor() as i32+1).clamp(0,5) as usize
     }
@@ -924,12 +925,25 @@ impl Panels {
 }
 
 // Leave the capsule's curved end clear, including both crossfade frames.
+pub(super) const MENU_SEGMENT:usize=6;
+
 fn draw_status(p:&mut Pixmap,d:f32,h:f32,dark:bool,compact:bool,time:(u16,u16,u16,u16),bat:Option<(u8,bool,bool)>,net:Option<crate::menubar::Net>){
     use crate::menubar::{self,Net};
     let (mo,day,hr,min)=time;
     let mid=h*0.5*d;
-    label(p,&format!("{hr:02}:{min:02}"),8.*d,52.*d,mid-6.*d,12.5*d,600,dark,true);
-    label(p,&format!("{mo:02}/{day:02}"),8.*d,52.*d,mid+7.*d,10.*d,430,dark,true);
+    let mut strokes=PathBuilder::new();
+    for offset in [-4.,0.,4.]{
+        strokes.move_to(10.*d,mid+offset*d);
+        strokes.line_to(20.*d,mid+offset*d);
+    }
+    let mut ink=Paint::default();
+    let color=if dark{18}else{255};
+    ink.set_color_rgba8(color,color,color,245);
+    if let Some(path)=strokes.finish(){
+        p.stroke_path(&path,&ink,&Stroke{width:1.55*d,line_cap:tiny_skia::LineCap::Round,..Default::default()},Transform::identity(),None);
+    }
+    label(p,&format!("{hr:02}:{min:02}"),24.*d,40.*d,mid-6.*d,12.5*d,600,dark,true);
+    label(p,&format!("{mo:02}/{day:02}"),24.*d,40.*d,mid+7.*d,10.*d,430,dark,true);
     if compact{return}
     let Some(mut layer)=Pixmap::new((214.*d).ceil() as u32,p.height())else{return};
     let tf=Transform::from_scale(d,d);
@@ -982,6 +996,9 @@ fn system_strip_layout(){
         let l=Layout::for_dock(1920.,64.,53.,free,[1.;4],true).unwrap().extend(1.);
         assert_eq!(l.compact_status(),compact);
         assert!(l.right+l.width(1)<=1920.);
+        assert_eq!(l.hit(l.right+15.,64.),Some(System));
+        assert_eq!(l.segment(l.right+15.),MENU_SEGMENT);
+        assert_eq!(l.segment(l.right+24.),0);
         assert_eq!(l.hit(l.right+24.,64.),Some(System));
         if !compact {for i in 1..=5{assert_eq!(l.segment(l.right+79.+30.*(i-1) as f64),i);}}
     }

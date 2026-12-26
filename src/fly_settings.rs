@@ -40,6 +40,7 @@ pub enum Key {
     WindowsLogo, GlassStyle, Transmission, Blur, Refraction, Highlight, Glow,
     RightDesktop,RightOverview,RightSnip,RightLock,
     DockStatus,
+    MusicControls,
     WinSpotlight,
     /// Alt+Space opens Spotlight (main.rs registers the hotkey)
     SpotlightHotkey,
@@ -249,6 +250,7 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::Badges => Some(&mut c.badges),
         Key::HideTaskbar => Some(&mut c.hide_taskbar),
         Key::DockStatus=>Some(&mut c.dock_status),
+        Key::MusicControls=>Some(&mut c.music_controls),
         Key::MenuBar => Some(&mut c.menu_bar),
         Key::Widgets => Some(&mut c.desktop_widgets),
         Key::Switcher => Some(&mut c.app_switcher),
@@ -458,6 +460,7 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
             v.push(("Weather effects",vec![Row::Choice(Snow,"Mode",&EFFECT_NAMES)]));
         }
         5=>v.push(("Quick actions",vec![
+            S(MusicControls,"Show left-side music controls"),
             S(RightDesktop,"Show desktop"),S(RightOverview,"Mission Control"),
             S(RightSnip,"Take screenshot"),S(RightLock,"Lock computer"),
         ])),
@@ -624,7 +627,7 @@ impl Settings {
                     let on=self.value(k)>=0.5;
                     let id=id_of(k);
                     let cy=ry+switch_h/2.;
-                    let needs_bottom=matches!(k,Key::DockStatus|Key::RightDesktop|Key::RightOverview|Key::RightSnip|Key::RightLock);
+                    let needs_bottom=matches!(k,Key::DockStatus|Key::MusicControls|Key::RightDesktop|Key::RightOverview|Key::RightSnip|Key::RightLock);
                     let disabled=matches!(k,Key::AutoHide|Key::HideMaximized) && self.cfg.dock_hidden ||
                         needs_bottom && (self.cfg.dock_hidden || self.cfg.dock_position!="bottom");
                     let hover=!disabled && ui.hit(id,x+3.,ry,w-6.,switch_h);
@@ -812,6 +815,7 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::Badges => b(c.badges),
         Key::HideTaskbar => b(c.hide_taskbar),
         Key::DockStatus=>b(c.dock_status),
+        Key::MusicControls=>b(c.music_controls),
         Key::MenuBar => b(c.menu_bar),
         Key::Widgets => b(c.desktop_widgets),
         Key::Switcher => b(c.app_switcher),
@@ -844,7 +848,7 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 64] = [Key::DockStatus,
+const ALL: [Key; 65] = [Key::DockStatus,
     Key::RightDesktop,Key::RightOverview,Key::RightSnip,Key::RightLock,
     Key::WindowsLogo,Key::GlassStyle,Key::Transmission,Key::Blur,Key::Refraction,Key::Highlight,Key::Glow,
     Key::StageSidebar,
@@ -854,7 +858,7 @@ const ALL: [Key; 64] = [Key::DockStatus,
     Key::TrayIcons, Key::SecondaryDocks, Key::Genie, Key::GenieMs, Key::MagnifySpeed, Key::HideDelay, Key::HideSpeed, Key::ReduceMotion,
     Key::Language, Key::InterfaceFont, Key::LaunchpadStyle, Key::Seasonal, Key::Snow, Key::LiveGlass, Key::LaunchBounce, Key::BounceUntilOpened,
     Key::DockTint, Key::DockTintColor, Key::DockTintStrength, Key::DockGap, Key::DockPosition, Key::MenuBarSolid,
-    Key::DockHidden, Key::WindowPreview, Key::WindowDots, Key::ClickCycles, Key::MenuBarFullscreen, Key::UpdateCheck, Key::HideMaximized,
+    Key::DockHidden, Key::WindowPreview, Key::WindowDots, Key::ClickCycles, Key::MenuBarFullscreen, Key::UpdateCheck, Key::HideMaximized, Key::MusicControls,
 ];
 
 fn id_of(k: Key) -> u32 {
@@ -1411,7 +1415,7 @@ mod tests {
         let mut c=Config::default();
         c.stage_manager=true; c.menu_bar=true; c.ai_usage=true; c.app_switcher=true;
         let mut seen=Vec::new();
-        for (page,count) in [13,9,3,6,0,4].into_iter().enumerate(){
+        for (page,count) in [13,9,3,6,0,5].into_iter().enumerate(){
             let before=seen.len();
             for (_,rows) in pane_groups(page,&c){
                 for row in rows{
@@ -1429,7 +1433,7 @@ mod tests {
             }
             assert_eq!(seen.len()-before,count);
         }
-        assert_eq!(seen.len(),35); // Win is now a segmented choice.
+        assert_eq!(seen.len(),36); // Win is now a segmented choice.
         for key in [Key::Stage,Key::MenuBar,Key::AiUsage,Key::Switcher]{
             apply(&mut c,key,0.);
         }

@@ -319,6 +319,7 @@ pub struct Apps {
     over_chips: bool,
     /// the last touchpad scroll: the list follows the fingers until they stop
     touch: Option<Instant>,
+    search_caret: Option<(f32, f32, f32)>,
     focus: bool,
     focus_t: f32,
     blink: Instant,
@@ -345,7 +346,7 @@ impl Apps {
             work_area: None, width: DEFAULT_W, height: DEFAULT_H, cols: COLS, dark: crate::sysctl::dark(), theme_checked: Instant::now(),
             apps, cat_of: Vec::new(), overrides: Categories::default(), folders:vec![],naming:None,order:Default::default(), cats: Vec::new(), recent_specs, query: String::new(), cat: None, recent: Vec::new(),
             shown: Vec::new(), sel: 0, kb: false, scroll: 0.0, target: 0.0, max_scroll: 0.0, chip_scroll: 0.0,
-            chip_max: 0.0, over_chips: false, touch: None, focus: true, focus_t: 1.0, blink: Instant::now(),
+            chip_max: 0.0, over_chips: false, touch: None, search_caret: None, focus: true, focus_t: 1.0, blink: Instant::now(),
             changed: None, last_tick: None, motion,
         }
     }
@@ -567,18 +568,18 @@ impl Apps {
         let caret = (ACCENT.0, ACCENT.1, ACCENT.2, 255);
         let tx = fx + 6.0;
         let max = fw - 14.0;
-        if self.query.is_empty() {
+        let caret_x = if self.query.is_empty() {
             // a category picked shows its name; the placeholder dims a little once it has the typing
             let a = if self.cat.is_some() { 0xF2 } else { (0xF2 as f32 - 0x40 as f32 * ease_out(self.focus_t)) as u8 };
             ui.smooth_label_mid(tx, my, self.title(), 17.0, self.ink(a), Some(max));
-            if caret_on {
-                ui.fill(tx - 1.5, my - 9.0, 1.5, 18.0, 0.0, caret);
-            }
+            tx - 1.5
         } else {
             let end = ui.smooth_label_mid(tx, my, &self.query, 17.0, self.ink(0xF5), Some(max));
-            if caret_on {
-                ui.fill(tx + end.min(max) + 1.0, my - 9.0, 1.5, 18.0, 0.0, caret);
-            }
+            tx + end.min(max) + 1.0
+        };
+        self.search_caret = Some((caret_x, my - 9.0, 18.0));
+        if caret_on {
+            ui.fill(caret_x, my - 9.0, 1.5, 18.0, 0.0, caret);
         }
         // "…": MacDock's settings (where the classic full-screen Launchpad can be picked)
         let mx=cw-32.;
@@ -716,6 +717,10 @@ impl Apps {
 }
 
 impl Content for Apps {
+    fn search_caret(&self) -> Option<(f32, f32, f32)> {
+        self.search_caret
+    }
+
     fn width(&self) -> f32 {
         self.width + 2.0 * MARGIN
     }

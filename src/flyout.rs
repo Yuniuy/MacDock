@@ -14,6 +14,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::gfx::{self, Font, Surface};
 use crate::{push, Ev};
 
+mod ime;
+
 pub const MARGIN: f32 = 13.0; // shadow room around the panel
 const PANEL_FILL: (u8, u8, u8, u8) = (0x1C, 0x1C, 0x1F, 0xF2);
 pub const ACCENT: (u8, u8, u8) = (0x0A, 0x84, 0xFF);
@@ -690,6 +692,8 @@ pub trait Content {
     fn padding(&self) -> (f32, f32) {
         (14.0, 14.0)
     }
+    /// Search insertion point in content DIPs (left, top, height), including the off blink.
+    fn search_caret(&self) -> Option<(f32, f32, f32)> { None }
     /// Paint everything; return the content height.
     fn draw(&mut self, ui: &mut Ui) -> f32;
     /// Screen coordinates of the lower-left corner of the clicked control, for anchored menus.
@@ -771,6 +775,7 @@ pub trait Content {
 }
 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    ime::event(h, msg, wp, lp);
     let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
     match msg {
         WM_MOUSEMOVE => push(Ev::Fly(h.0 as isize, FlyEv::Move(x, y))),
@@ -1290,6 +1295,9 @@ impl Flyout {
         let Some(sf) = self.surface.as_mut() else { return };
         sf.bytes().copy_from_slice(frame.data());
         sf.present_alpha(self.hwnd, 0, 0, (e * 255.0).round().clamp(1.0, 255.0) as u8);
+        if let Some(caret) = self.content.search_caret() {
+            ime::place(self.hwnd, caret, (s * z, ox, oy), Transform::identity());
+        }
     }
 
     /// The glass window: what is on screen behind it, blurred and bent at the rim like a lens, with a dark tint
@@ -1377,6 +1385,7 @@ impl Flyout {
         self.spots = spots;
         self.view = (s, ox, oy);
         self.content.placed(&self.spots, (x + (ox * s) as i32, y + (oy * s) as i32), s);
+        let mut transform = Transform::identity();
         if opening {
             let u = crate::gfx::reveal(t * 1000.0 / GLASS_IN_MS);
             let z = 0.935 + 0.065 * u;
@@ -1384,7 +1393,8 @@ impl Flyout {
             if let Some(mut out) = Pixmap::new(pw, ph) {
                 let (ax, ay) = (pw as f32 / 2.0, (MARGIN + panel_h / 2.0) * s);
                 let paint = PixmapPaint { opacity: a, quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
-                out.draw_pixmap(0, 0, pm.as_ref(), &paint, Transform::from_row(z, 0.0, 0.0, z, ax - ax * z, ay - ay * z), None);
+                transform = Transform::from_row(z, 0.0, 0.0, z, ax - ax * z, ay - ay * z);
+                out.draw_pixmap(0, 0, pm.as_ref(), &paint, transform, None);
                 pm = out;
             }
         }
@@ -1394,6 +1404,9 @@ impl Flyout {
         if let Some(sf) = self.surface.as_mut() {
             sf.bytes().copy_from_slice(pm.data());
             sf.present(self.hwnd, x, y);
+            if let Some(caret) = self.content.search_caret() {
+                ime::place(self.hwnd, caret, self.view, transform);
+            }
         }
     }
 

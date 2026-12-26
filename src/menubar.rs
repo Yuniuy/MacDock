@@ -2022,20 +2022,29 @@ unsafe fn covers(h: HWND, m: RECT, bar_px: i32, primary: windows::Win32::Graphic
 }
 
 pub static WINDOWS_LOGO:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+fn draw_windows(pm: &mut Pixmap, x: f32, mid: f32, dpi: f32) {
+    // Like the Apple path, x is the left edge of a 15 DIP content slot.
+    // Snap the whole grid once so both panes share the same pixel gap.
+    let gap = dpi.round().max(1.);
+    let side = (7. * dpi).round();
+    let half = side + gap * 0.5;
+    let left = (x + 7.5 * dpi - half).round();
+    let top = (mid - half).round();
+    let mut ink = tiny_skia::Paint::default();
+    ink.set_color_rgba8(255, 255, 255, 250);
+    for col in [left, left + side + gap] {
+        for row in [top, top + side + gap] {
+            if let Some(r) = tiny_skia::Rect::from_xywh(col, row, side, side) {
+                pm.fill_rect(r, &ink, tiny_skia::Transform::identity(), None);
+            }
+        }
+    }
+}
+
 fn draw_logo(pm: &mut Pixmap, x: f32, mid: f32, dpi: f32) {
     let mut p = PathBuilder::new();
     if WINDOWS_LOGO.load(std::sync::atomic::Ordering::Relaxed){
-        let mut ink=tiny_skia::Paint::default();
-        ink.set_color_rgba8(255,255,255,250);
-        let gap=dpi.max(1.).round();
-        let side=(7.*dpi).round();
-        for col in [x.round()-side-gap/2., x.round()+gap/2.] {
-            for row in [mid.round()-side-gap/2.,mid.round()+gap/2.] {
-                if let Some(r)=tiny_skia::Rect::from_xywh(col.round(),row.round(),side,side){
-                    pm.fill_rect(r,&ink,tiny_skia::Transform::identity(),None);
-                }
-            }
-        }
+        draw_windows(pm, x, mid, dpi);
         return;
     }
     p.move_to(7.4,4.8);
@@ -2251,4 +2260,32 @@ mod net_icon_tests {
         let path = format!(r"{}/target/net_icons.png", env!("CARGO_MANIFEST_DIR"));
         assert!(crate::gfx::save_png(&path, w, h, pm.data()));
     }
+}
+
+#[test]
+fn windows_glyph_is_centered_in_the_highlight_slot() {
+    let mut worst = 0_f32;
+    for scale in [1., 1.25, 1.5, 1.75, 2., 2.25, 2.5, 3.] {
+        for left in [3., 6.5, 12.] {
+            let mut pm = Pixmap::new(256, 128).unwrap();
+            let origin = (left + PAD_X) as f32 * scale;
+            let mid = H as f32 * 0.5 * scale;
+            draw_windows(&mut pm, origin, mid, scale);
+            let (mut l, mut t, mut r, mut b) = (256, 128, 0, 0);
+            for (n, p) in pm.pixels().iter().enumerate() {
+                if p.alpha() == 0 { continue; }
+                let (x, y) = (n % 256, n / 256);
+                l = l.min(x);
+                t = t.min(y);
+                r = r.max(x + 1);
+                b = b.max(y + 1);
+            }
+            let center = (left + (2. * PAD_X + 15.) * 0.5) as f32 * scale;
+            assert!(r > l && b > t && r - l == b - t);
+            worst = worst.max(((l + r) as f32 * 0.5 - center).abs())
+                .max(((t + b) as f32 * 0.5 - mid).abs());
+        }
+    }
+    println!("24 logo placements, worst center error {worst:.3} px");
+    assert!(worst <= 0.501);
 }

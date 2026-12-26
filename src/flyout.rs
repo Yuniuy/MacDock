@@ -198,6 +198,8 @@ pub enum FlyEv {
     Char(char),
     Key(u32),
     Deactivated,
+    MenuEscape,
+    MenuOutside,
     TrayCheck,
     Tick,
     Data,
@@ -947,6 +949,7 @@ pub struct Flyout {
     feed: crate::backdrop::PanelFeed,
     tracking: bool,
     pub stay_open: bool,
+    menu_escape:bool,
     tray_menu: Option<crate::fly_tray::MenuWatch>,
     /// a window panel: stays open, can be dragged, minimized and zoomed to fill the screen
     window: bool,
@@ -965,6 +968,17 @@ pub struct Flyout {
     /// a panel taller than the screen scrolls: how far (DIPs), and how far it can
     scroll: f32,
     overflow: f32,
+}
+
+#[test]
+fn settings_fit_narrow_work_areas() {
+    for width in [768,1080,1366,1440,1920,2560,3840] {
+        for dpi in [1.,1.25,1.5,1.75,2.] {
+            let s=Flyout::settings_scale(768.,width,dpi);
+            assert!((768.*s).ceil()<=width as f64 && s<=dpi);
+            if width>=1920 {assert_eq!(s,dpi);}
+        }
+    }
 }
 
 impl Flyout {
@@ -992,12 +1006,22 @@ impl Flyout {
     pub fn above_dock(kind:crate::menubar::Extra,content:Box<dyn Content>,bottom:i32)->Self{
         Self::open_at(kind,content,0,0,1.,Some(bottom))
     }
+    fn settings_scale(width:f64,available:i32,scale:f64)->f64 {
+        // Use the same transform for text, shadows, scrolling and hit tests.
+        scale.min(((available-2).max(1) as f64)/(width+16.))
+    }
+
     fn open_at(kind:crate::menubar::Extra,content:Box<dyn Content>,right_px:i32,top_px:i32,dpi:f64,bottom:Option<i32>)->Self{
         let mut notice=(bottom.is_some()||kind==crate::menubar::Extra::Notifications).then(crate::display::cursor_work_area);
         if let (Some((area,_)),Some(edge))=(&mut notice,bottom){area.bottom=area.bottom.min(edge);}
+        let settings=kind==crate::menubar::Extra::Settings && bottom.is_none();
+        if settings {notice=Some(crate::display::cursor_work_area());}
         let notice_area=notice.map(|v|v.0);
         let dpi=notice.map_or_else(||content.centered_work_area().map_or(dpi,|(_,scale)|scale),|v|v.1);
-        let top_px=notice_area.map_or(top_px,|r|r.top+(10.*dpi) as i32);
+        let (dpi,top_px)=if let Some(r)=notice_area.filter(|_|settings) {
+            let scale=Self::settings_scale(content.width() as f64,r.right-r.left,dpi);
+            (scale,r.top+(top_px.max(0) as f64).min(80.*scale) as i32)
+        } else {(dpi,notice_area.map_or(top_px,|r|r.top+(10.*dpi) as i32))};
         let window = kind.is_window();
         let prior=unsafe { GetForegroundWindow() };
         let origin=(!kind.centred() && !prior.0.is_null()).then(||(prior,crate::shell::window_pid(prior)));
@@ -1006,7 +1030,7 @@ impl Flyout {
         let screen_w_px = unsafe { GetSystemMetrics(SM_CXSCREEN) };
         let mut f = Flyout {
             hwnd, kind, content, from_dock:bottom.is_some(),notice_area, origin, dpi: dpi as f32, right_px, top_px, screen_w_px, pos: (0, 0), mouse: None, hot: None,
-            press: None, spots: Vec::new(), surface: None, stage_pm: None, opening_layer: None, glass: None, under: None, feed: Default::default(), glass_h: 0.0, tracking: false, stay_open: window, tray_menu: None, window, moved: None,
+            press: None, spots: Vec::new(), surface: None, stage_pm: None, opening_layer: None, glass: None, under: None, feed: Default::default(), glass_h: 0.0, tracking: false, stay_open: window, menu_escape:false, tray_menu: None, window, moved: None,
             full: false, view: (dpi as f32, 0.0, 0.0), stage: false, resume_ms, born: std::time::Instant::now(), anim_timer: false, last_anim: std::time::Instant::now(),
             scroll: 0.0, overflow: 0.0,
         };
@@ -1092,6 +1116,13 @@ impl Flyout {
         }
     }
 
+    #[cfg(test)]
+    pub fn app_points(&self,classic:bool)->Vec<(i32,i32)>{
+        let (s,ox,oy)=self.view;
+        self.spots.iter().filter(|a|if classic{(1..=30).contains(&a.id)}else{(100..1000).contains(&a.id)})
+            .map(|a|(((a.x+a.w/2.+ox)*s)as i32,((a.y+a.h/2.+oy)*s)as i32)).collect()
+    }
+
     fn spot_at(&self, p: (f32, f32)) -> Option<Spot> {
         // last drawn wins: rows first, buttons inside them after
         self.spots.iter().rev().find(|s| p.0 >= s.x && p.0 < s.x + s.w && p.1 >= s.y && p.1 < s.y + s.h).copied()
@@ -1103,6 +1134,7 @@ impl Flyout {
 
     /// Returns true when the flyout should close (and the Cmd to run after).
     pub fn handle(&mut self, e: FlyEv) -> Option<Cmd> {
+        if matches!(e,FlyEv::Down(..)|FlyEv::RightUp(..)|FlyEv::Wheel(_)|FlyEv::Key(0..=26|28..)|FlyEv::Char(_)){self.menu_escape=false;}
         let editing=self.content.editing_apps();
         let mut cmd = Cmd::None;
         match e {
@@ -1196,6 +1228,9 @@ impl Flyout {
             FlyEv::Wheel(d) => self.content.wheel(d),
             FlyEv::HWheel(d) => self.content.hwheel(d),
             FlyEv::Char(c) => cmd = self.content.char(c),
+            FlyEv::MenuEscape=>{self.menu_escape=true;return None;}
+            FlyEv::MenuOutside=>return Some(Cmd::Close),
+            FlyEv::Key(0x1B) if self.menu_escape=>{self.restore_focus();return Some(Cmd::Close);}
             FlyEv::Key(0x1B) if self.full => self.set_full(false),
             FlyEv::Key(0x1B) => {
                 cmd=self.content.escape();
@@ -1203,6 +1238,11 @@ impl Flyout {
             }
             FlyEv::Key(vk) => cmd = self.content.key(vk),
             FlyEv::Deactivated => {
+                // Menu focus changes are queued while its modal pump owns the thread.
+                if self.kind==crate::menubar::Extra::Launchpad {
+                    let fg=unsafe{GetForegroundWindow()};
+                    if fg==self.hwnd || fg.0.is_null(){return None;}
+                }
                 if self.content.editing_apps(){self.press=None;}
                 if !self.stay_open && self.tray_menu.is_none() {
                     cmd = Cmd::Close;
@@ -1496,7 +1536,9 @@ impl Flyout {
             self.right_px + (MARGIN * s) as i32 - win_w
         };
         let x = x.min(self.screen_w_px - win_w - (4.0 * s) as i32).max((8.0 * s) as i32);
-        let x=self.notice_area.map_or(x,|r|(r.right-win_w-(4.*s) as i32).max(r.left));
+        let x=self.notice_area.map_or(x,|r|if self.kind==Extra::Settings {
+            r.left+((r.right-r.left-win_w)/2).max(0)
+        }else{(r.right-win_w-(4.*s) as i32).max(r.left)});
         let y = if self.from_dock {let r=self.notice_area.unwrap();(r.bottom-total_h as i32).max(r.top)}else{self.top_px - (7.0 * s) as i32};
         let (x, y) = self.moved.unwrap_or((x, y));
         // Capture once before showing the panel. Reuse this strip on subpages

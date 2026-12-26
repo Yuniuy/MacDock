@@ -198,17 +198,27 @@ pub(crate) fn fit_height(entries:&[Entry],dpi:f64,available:i32)->f64 {
 }
 
 pub fn popup(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64) -> Option<usize> {
-    match track(owner, entries, at, dpi, None) {
+    match track(owner, entries, at, dpi, None,false) {
         MenuResult::Chosen(i) => Some(i),
         _ => None,
     }
 }
 
 pub fn bar_popup(owner: HWND, entries: &[Entry], left: i32, top: i32, dpi: f64, neighbour: &dyn Fn(i32)->bool) -> MenuResult {
-    track(owner, entries, Anchor::Below(left, top), dpi, Some(neighbour))
+    track(owner, entries, Anchor::Below(left, top), dpi, Some(neighbour),false)
 }
 
-fn track(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64, neighbour: Option<&dyn Fn(i32)->bool>) -> MenuResult {
+#[cfg(test)]
+thread_local!{pub static APP_PROBE:std::cell::Cell<u8>=const{std::cell::Cell::new(0)};}
+
+pub fn apps_popup(owner:HWND,entries:&[Entry],at:Anchor,dpi:f64)->Option<usize>{
+    match track(owner,entries,at,dpi,None,true){
+        MenuResult::Chosen(i)=>Some(i),
+        _=>None
+    }
+}
+
+fn track(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64, neighbour: Option<&dyn Fn(i32)->bool>,apps:bool) -> MenuResult {
     crate::flyout::finish_exit(None);
     let from_bar=neighbour.is_some();
     if entries.is_empty() {
@@ -313,6 +323,23 @@ fn track(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64, neighbour: Option
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(hwnd);
         SetCapture(hwnd);
+        #[cfg(test)]
+        if apps {
+            let action=APP_PROBE.replace(0);
+            if action==1{
+                let c=((MARGIN+PAD+ITEM_H/2.)*dpi) as isize;
+                for m in [WM_LBUTTONDOWN,WM_LBUTTONUP]{PostMessageW(hwnd,m,WPARAM(0),LPARAM(c|(c<<16))).unwrap();}
+            }else if action==2 || action==3{
+                let mut r=windows::Win32::Foundation::RECT::default();
+                GetWindowRect(owner,&mut r).unwrap();
+                let px=if action==3 {r.left-3}else if x>r.left+30{r.left+25}else{r.right-25};
+                let py=r.top+50;
+                let lp=LPARAM((((py-yy) as isize)<<16)|(((px-x) as isize)&65535));
+                PostMessageW(hwnd,WM_LBUTTONDOWN,WPARAM(0),lp).unwrap();
+            }
+        }
+        let mut outside=false;
+        let mut escaped=false;
         let mut pressed_bar = false;
         let mut last_pointer = POINT::default();
         let _ = GetCursorPos(&mut last_pointer);
@@ -331,6 +358,16 @@ fn track(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64, neighbour: Option
             if !GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
                 PostQuitMessage(msg.wParam.0 as i32);
                 break;
+            }
+            if apps && msg.hwnd==hwnd && matches!(msg.message,WM_LBUTTONDOWN|WM_RBUTTONDOWN){
+                let mut panel=windows::Win32::Foundation::RECT::default();
+                let p=POINT{x:(msg.lParam.0 as i16 as i32)+x,y:((msg.lParam.0>>16) as i16 as i32)+yy};
+                let contains=|r:windows::Win32::Foundation::RECT|p.x>=r.left && p.x<r.right && p.y>=r.top && p.y<r.bottom;
+                let mut menu=panel;
+                if GetWindowRect(hwnd,&mut menu).is_ok() && !contains(menu){
+                    outside=GetWindowRect(owner,&mut panel).is_err() || !contains(panel);
+                    break;
+                }
             }
             // A synthetic move after a keyboard switch must not switch back.
             if from_bar && msg.hwnd==hwnd && msg.message==WM_MOUSEMOVE && msg.pt!=last_pointer {
@@ -361,6 +398,7 @@ fn track(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64, neighbour: Option
             if msg.message == WM_KEYDOWN {
                 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT, VK_HOME, VK_END};
                 let k = msg.wParam.0 as u16;
+                escaped=apps && k==VK_ESCAPE.0;
                 let enabled = |e: &Entry| matches!(e, Entry::Item { enabled: true, .. });
                 if k == VK_HOME.0 || k == VK_END.0 {
                     with(|s| s.hover = if k == VK_HOME.0 { entries.iter().position(enabled) } else { entries.iter().rposition(enabled) });
@@ -406,13 +444,26 @@ fn track(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64, neighbour: Option
             }
         }
         STATE.with(|s| *s.borrow_mut() = None);
-        let _ = ReleaseCapture();
+        if GetCapture()==hwnd {let _ = ReleaseCapture();}
         // Destroying an active unowned popup lets Windows select an unrelated app.
+        if apps && !outside && GetForegroundWindow()==hwnd && IsWindow(owner).as_bool(){
+            let _=SetForegroundWindow(owner);
+            let _=SetFocus(owner);
+        }
         if from_bar && GetForegroundWindow() == hwnd && IsWindow(previous).as_bool() {
             let _ = SetForegroundWindow(previous);
         }
         let _ = DestroyWindow(hwnd);
-        if !owner.0.is_null() {
+        if apps {
+            // Activation can momentarily be NULL while the popup is torn down.
+            // Only an actual outside press or a different foreground window dismisses Apps.
+            let fg=GetForegroundWindow();
+            let away=!fg.0.is_null() && fg!=owner && fg!=hwnd;
+            let event=if outside || away {crate::flyout::FlyEv::MenuOutside}
+                else if escaped {crate::flyout::FlyEv::MenuEscape}
+                else {return result;};
+            crate::push(crate::Ev::Fly(owner.0 as isize,event));
+        } else if !owner.0.is_null() {
             crate::ensure_no_activate(owner);
         }
     }

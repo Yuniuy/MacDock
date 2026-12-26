@@ -16,7 +16,7 @@
 //! Reduce motion), frames paced to the display by a thread that waits on DwmFlush.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -66,7 +66,42 @@ const WM_SW_FRAME: u32 = WM_APP + 8; // the display took a frame: draw the next 
 const WM_SW_CYCLE: u32 = WM_APP + 9; // Alt+`: wparam 1 = backwards
 
 static HWND_SW: AtomicIsize = AtomicIsize::new(0);
-static ACTIVE: AtomicBool = AtomicBool::new(false); // an Alt+Tab session is running: the hook eats our keys
+// Each accepted Tab gets a distinct odd ticket. The UI can finish only the
+// ticket it actually processed, even when the next key is still being posted.
+struct Tabs {
+    ticket: AtomicUsize,
+    owned: AtomicBool,
+}
+
+impl Tabs {
+    const fn new() -> Self {
+        Self { ticket: AtomicUsize::new(0), owned: AtomicBool::new(false) }
+    }
+
+    fn press(&self) -> usize {
+        self.owned.store(true, Ordering::Relaxed);
+        let previous = self.ticket.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+            |n| Some(n.wrapping_add(2) | 1)).unwrap();
+        previous.wrapping_add(2) | 1
+    }
+
+    fn release(&self) -> bool {
+        self.owned.swap(false, Ordering::Relaxed)
+    }
+
+    fn finish(&self, ticket: usize) {
+        let _ = self.ticket.compare_exchange(ticket, ticket & !1, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    fn active(&self) -> bool {
+        self.ticket.load(Ordering::Relaxed) & 1 != 0
+    }
+
+    fn deactivate(&self) {
+        self.ticket.fetch_and(!1, Ordering::Relaxed);
+    }
+}
+static TABS: Tabs = Tabs::new();
 static BACKTICK: AtomicBool = AtomicBool::new(true); // Alt+` cycles the app's windows (the AltBacktick setting)
 static ANIMATING: AtomicBool = AtomicBool::new(false); // the pacer thread posts WM_SW_FRAME each frame
 static FRAME_QUEUED: AtomicBool = AtomicBool::new(false); // one WM_SW_FRAME at a time in the queue
@@ -97,6 +132,7 @@ struct IconJob {
 }
 
 struct Switcher {
+    ticket: usize,
     hwnd: HWND,
     shell: Shell,
     icons: HashMap<String, Icon>,
@@ -573,11 +609,7 @@ impl Switcher {
 
     fn end(&mut self) {
         unsafe {
-            // a new Alt+Tab may already be waiting (the hook runs on its own thread): leave its session on
-            let mut m = MSG::default();
-            if !PeekMessageW(&mut m, self.hwnd, WM_SW_TAB, WM_SW_TAB, PM_NOREMOVE).as_bool() {
-                ACTIVE.store(false, Ordering::Relaxed);
-            }
+            TABS.finish(self.ticket);
             let _ = KillTimer(self.hwnd, TIMER_SHOW);
             let _ = KillTimer(self.hwnd, TIMER_POLL);
             if self.shown {
@@ -770,18 +802,25 @@ unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
         return CallNextHookEx(HHOOK::default(), code, wp, lp); // our own dummy key
     }
     let is_down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-    let alt = k.flags.0 & LLKHF_ALTDOWN.0 != 0 || down(VK_MENU.0 as i32);
-    let active = ACTIVE.load(Ordering::Relaxed);
-
+    // Alt may already be up. Pair the release with the consumed down, and
+    // leave Tab-up alone if the key was originally pressed in another app.
+    if vk == VK_TAB.0 && !is_down {
+        if TABS.release() { return LRESULT(1); }
+        return CallNextHookEx(HHOOK::default(), code, wp, lp);
+    }
+    let alt = (vk == VK_TAB.0 || vk == VK_OEM_3.0)
+        && (k.flags.0 & LLKHF_ALTDOWN.0 != 0 || down(VK_MENU.0 as i32));
     if vk == VK_TAB.0 && alt && !down(VK_LWIN.0 as i32) && !down(VK_RWIN.0 as i32) {
-        if is_down {
-            if !active {
-                ACTIVE.store(true, Ordering::Relaxed);
-            }
-            post(WM_SW_TAB, down(VK_SHIFT.0 as i32) as usize);
+        let ticket = TABS.press();
+        let back = down(VK_SHIFT.0 as i32);
+        if PostMessageW(Switcher::hwnd(), WM_SW_TAB, WPARAM(back as usize), LPARAM(ticket as isize)).is_err() {
+            TABS.finish(ticket);
+            TABS.release();
+            return CallNextHookEx(HHOOK::default(), code, wp, lp);
         }
         return LRESULT(1);
     }
+    let active = TABS.active();
     // Alt+` (the key under Esc): this hook exists only while the switcher runs, and an Alt+Tab session keeps its keys
     if vk == VK_OEM_3.0 && alt && !active && BACKTICK.load(Ordering::Relaxed) && !down(VK_LWIN.0 as i32) && !down(VK_RWIN.0 as i32) {
         if is_down {
@@ -793,7 +832,7 @@ unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
         return CallNextHookEx(HHOOK::default(), code, wp, lp);
     }
     if !is_down && (vk == VK_LMENU.0 || vk == VK_RMENU.0 || vk == VK_MENU.0) {
-        ACTIVE.store(false, Ordering::Relaxed);
+        TABS.deactivate();
         post(WM_SW_COMMIT, 0);
         return CallNextHookEx(HHOOK::default(), code, wp, lp);
     }
@@ -811,7 +850,7 @@ unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
     if let Some((m, w)) = msg {
         if is_down {
             if m == WM_SW_CANCEL || m == WM_SW_COMMIT {
-                ACTIVE.store(false, Ordering::Relaxed);
+                TABS.deactivate();
             }
             post(m, w);
         }
@@ -823,7 +862,10 @@ unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_SW_TAB => {
-            with(|s| if s.apps.is_empty() { s.start(wp.0 == 1) } else { s.step(wp.0 == 1) });
+            with(|s| {
+                s.ticket = lp.0 as usize;
+                if s.apps.is_empty() { s.start(wp.0 == 1) } else { s.step(wp.0 == 1) }
+            });
             return LRESULT(0);
         }
         WM_SW_CYCLE => {
@@ -922,7 +964,7 @@ pub fn start() {
         HWND_SW.store(hwnd.0 as isize, Ordering::Relaxed);
         let vdm: Option<IVirtualDesktopManager> = CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL).ok();
         let sw = Switcher {
-            hwnd, shell: Shell::default(), icons: HashMap::new(), icon_px: 0, loader: None, apps: Vec::new(), sel: 0,
+            ticket: 0, hwnd, shell: Shell::default(), icons: HashMap::new(), icon_px: 0, loader: None, apps: Vec::new(), sel: 0,
             shown: false, s: 1.0, pos: (0, 0), size: (1, 1), cell: 1.0, glass: None, glass_job: None, surface: None,
             label: None, shown_at: None, slide: None, vdm, mon: target_monitor(), this_screen: true,
             per_window: false, vis: 0, first: 0,
@@ -965,6 +1007,40 @@ fn hook_thread() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn rapid_repress_survives_previous_commit() {
+        let tabs = Tabs::new();
+        let mut last = 0;
+        for i in 0..10000 {
+            let next = tabs.press();
+            tabs.finish(last);
+            assert!(tabs.active());
+            if i % 2 == 0 { tabs.deactivate(); }
+            assert!(tabs.release());
+            assert!(!tabs.release());
+            tabs.deactivate();
+            assert!(!tabs.active());
+            last = next;
+        }
+    }
+
+    #[test]
+    fn held_alt_and_repeating_tab() {
+        let tabs = Tabs::new();
+        assert!(!tabs.release());
+        let mut last = tabs.press();
+        for _ in 0..10000 {
+            let next = tabs.press();
+            tabs.finish(last);
+            assert!(tabs.active());
+            last = next;
+        }
+        assert!(tabs.release());
+        assert!(tabs.active());
+        tabs.finish(last);
+        assert!(!tabs.active());
+    }
+
     /// Writes target/switcher_glide.png (the square half way from the first app to the third) and
     /// target/switcher.png (settled), over the real screen. One app has no icon: its faint tile shows.
     #[test]
@@ -974,7 +1050,7 @@ mod tests {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
         let mut sw = Switcher {
-            hwnd: HWND::default(), shell: Shell::default(), icons: HashMap::new(), icon_px: 0, loader: None, apps: Vec::new(),
+            ticket: 0, hwnd: HWND::default(), shell: Shell::default(), icons: HashMap::new(), icon_px: 0, loader: None, apps: Vec::new(),
             sel: 0, shown: true, s: 1.0, pos: (0, 0), size: (1, 1), cell: 1.0, glass: None, glass_job: None, surface: None,
             label: None, shown_at: None, slide: None, vdm: None, mon: target_monitor(), this_screen: true,
             per_window: false, vis: 0, first: 0,

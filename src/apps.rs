@@ -227,8 +227,8 @@ fn load_categories() -> Option<Categories> {
     }
 }
 
-// Return true only when the user chose Keep in Dock.
-pub fn manage(owner: windows::Win32::Foundation::HWND, spec: &str, current: usize) -> bool {
+// True only for the pin/unpin action. The caller owns Dock persistence.
+pub fn manage(owner: windows::Win32::Foundation::HWND, spec: &str, current: usize, pinned:bool) -> bool {
     use crate::menu::{Entry, Anchor};
     let categories = load_categories();
     let writable = categories.is_some();
@@ -237,11 +237,11 @@ pub fn manage(owner: windows::Win32::Foundation::HWND, spec: &str, current: usiz
     if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) }.is_err() { return false; }
     let (_, scale) = crate::display::cursor_work_area();
     let mut recent = load_recents();
-    let mut rows = vec![Entry::item("Keep in Dock"),
+    let mut rows = vec![Entry::item(if pinned {"Remove from Dock"} else {"Keep in Dock"}),
         Entry::item("Remove from Recently Opened").enabled(recent.iter().any(|s| s == spec)),
         Entry::Sep, Entry::item("Automatic Category").checked(!overrides.contains_key(spec))];
     rows.extend(CATS.iter().enumerate().map(|(i, c)| Entry::item(c.0).checked(i == current)));
-    match crate::menu::popup(owner, &rows, Anchor::Point(point.x, point.y), scale) {
+    match crate::menu::apps_popup(owner, &rows, Anchor::Point(point.x, point.y), scale) {
         Some(0) => return true,
         Some(1) => {
             recent.retain(|s| s != spec);

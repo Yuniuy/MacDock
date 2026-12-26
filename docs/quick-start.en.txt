@@ -3,13 +3,16 @@ https://github.com/Yuniuy/MacDock
 ==================================================
 
 SECURITY
-Public v49.7 and UNSIGNED-LOCAL previews are unsigned. Smart App Control may block launch.
+V49.8 is unsigned. Smart App Control may block launch.
 Keep protection on. If blocked, stop, leave quarantined files alone and wait for a verified signed build.
 Inspect Properties > Digital Signatures. ZIP SHA-256 alone does not establish publisher identity.
 Report the Windows build, filename, hash and exact message with personal paths redacted.
 Windows 10 22H2 x64 compatibility is pending device validation. It uses wallpaper and panel snapshots.
 
 NEW CONTROLS
+• Settings → Desktop → Quick Switcher. Hold a side button or shortcut, point and release. Esc cancels.
+  Turn off Stage Manager to use it.
+• Settings → Dock imports taskbar pins, changes the edge and bottom gap, and can hide the Dock when windows maximize.
 • Settings > Dock adjusts size. Completely hide Dock also disables edge reveal. Restore it through
   the top menu or run macdock.exe --settings from the program folder. Auto-hide is remembered.
 • Settings > Menu Bar switches the logo. Liquid Glass offers five presets and fine tuning.

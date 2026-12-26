@@ -19,18 +19,19 @@ fn capabilities(build: u32) -> Desktop {
     }
 }
 
+pub(crate) fn build_number() -> u32 {
+    #[link(name = "ntdll")]
+    extern "system" { fn RtlGetVersion(info: *mut OSVERSIONINFOW) -> i32; }
+    let mut info = OSVERSIONINFOW::default();
+    info.dwOSVersionInfoSize = std::mem::size_of_val(&info) as u32;
+    if unsafe { RtlGetVersion(&mut info) } == 0 {info.dwBuildNumber} else {0}
+}
+
 pub(crate) fn desktop() -> Desktop {
     #[cfg(test)]
     if std::env::var_os("MACDOCK_TEST_WIN10").is_some() { return capabilities(19045); }
     static CAPS: OnceLock<Desktop> = OnceLock::new();
-    *CAPS.get_or_init(|| {
-        #[link(name = "ntdll")]
-        extern "system" { fn RtlGetVersion(info: *mut OSVERSIONINFOW) -> i32; }
-        let mut info = OSVERSIONINFOW::default();
-        info.dwOSVersionInfoSize = std::mem::size_of_val(&info) as u32;
-        let ok = unsafe { RtlGetVersion(&mut info) } == 0;
-        capabilities(if ok { info.dwBuildNumber } else { 0 })
-    })
+    *CAPS.get_or_init(|| capabilities(build_number()))
 }
 
 #[test]

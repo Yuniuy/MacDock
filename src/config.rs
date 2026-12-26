@@ -20,6 +20,7 @@ pub struct Config {
     pub icon_tiles: bool,
     /// Slide the dock away until the pointer touches the bottom edge (no space reserved for it).
     pub auto_hide: bool,
+    pub hide_maximized: bool,
     /// Red unread badges from window titles and Action Center toasts.
     pub badges: bool,
     /// Host the notification-area icons behind a ^ item in the menu bar.
@@ -46,6 +47,7 @@ pub struct Config {
     /// A tap of the Windows key opens Spotlight instead of Start.
     pub win_spotlight: bool,
     pub win_launchpad: bool,
+    pub win_fullscreen: bool,
     pub dock_status:bool,
     pub right_actions:[bool;4],
     /// Alt+Space opens Spotlight. On by default as it always was; off leaves the key to launchers such as Flow Launcher.
@@ -122,6 +124,9 @@ pub struct Config {
     pub menu_bar_fullscreen: bool,
     /// Keys we don't know (written by a newer build) survive a save.
     extra: Map<String, Value>,
+    // Each clone has its own last-successful view. Share the immutable bytes
+    // until that clone writes, never the dirty state of a different editor.
+    saved: std::cell::RefCell<Option<std::sync::Arc<Value>>>,
 }
 
 /// Allowed ranges (min, max) of the numeric settings.
@@ -330,6 +335,7 @@ impl Default for Config {
             genie: true,
             icon_tiles: false,
             auto_hide: false,
+            hide_maximized: false,
             badges: true,
             tray_icons: true,
             menu_bar_solid: false,
@@ -342,7 +348,7 @@ impl Default for Config {
             update_check: false,
             window_fan: true,
             win_spotlight: false,
-            win_launchpad:false,
+            win_launchpad:false,win_fullscreen:false,
             dock_status:false,
             right_actions:[true;4],
             spotlight_hotkey: true, // as it has always been; Flow Launcher and the like can ask for the key off
@@ -381,25 +387,81 @@ impl Default for Config {
             window_dots: false,
             click_cycles: false,
             menu_bar_fullscreen: false, // a full-screen video keeps the whole screen unless asked
-            extra: Map::new(),
+            extra: Map::new(), saved: Default::default(),
         }
     }
 }
 
-/// Write config.json through a temporary file and a rename, so a crash or power cut mid-write never leaves a
-/// half-written file (which the next start would read as no config at all).
-fn write_atomic(s: &str) {
-    let tmp = format!("{}.tmp", path());
-    if std::fs::write(&tmp, s).is_ok() && std::fs::rename(&tmp, path()).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        let _ = std::fs::write(path(), s);
+fn checked_read(file: &str) -> std::io::Result<Option<Value>> {
+    use std::io::{Error, ErrorKind};
+    let text = match std::fs::read_to_string(file) {
+        Ok(s) => s,
+        Err(e) if e.kind()==ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let v:Value=serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
+    if !v.is_object(){return Err(Error::new(ErrorKind::InvalidData,"invalid configuration root"));}
+    Ok(Some(v))
+}
+
+// Never fall back to truncating a live file, including on sharing violations.
+fn replace(target:&str, value:&Value)->std::io::Result<()> {
+    use std::io::Write;
+    static SERIAL:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+    let seq=SERIAL.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+    let tmp=format!("{target}.{}.{seq}.tmp",std::process::id());
+    let mut file=std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+    let result=(||{
+        file.write_all(&serde_json::to_vec_pretty(value)?)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp,target)
+    })();
+    if result.is_err(){let _=std::fs::remove_file(tmp);}
+    result
+}
+
+fn transaction(change:impl FnOnce(Option<&Value>)->Value)->std::io::Result<()> {
+    static WRITER:std::sync::Mutex<()>=std::sync::Mutex::new(());
+    let _guard=WRITER.lock().unwrap_or_else(|e|e.into_inner());
+    std::fs::create_dir_all(dir())?;
+    let file=path();
+    let lock=std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(format!("{file}.lock"))?;
+    lock.try_lock().map_err(std::io::Error::from)?;
+    let old=checked_read(&file)?;
+    let next=change(old.as_ref());
+    if old.as_ref()==Some(&next){return Ok(());}
+    if let Some(previous)=old {replace(&format!("{file}.bak"),&previous)?;}
+    replace(&file,&next)
+}
+
+fn warn_storage(){
+    #[cfg(not(test))]
+    {
+        use std::sync::atomic::{AtomicBool,Ordering};
+        static WARNED:AtomicBool=AtomicBool::new(false);
+        if WARNED.swap(true,Ordering::Relaxed){return;}
+        let msg=match crate::i18n::lang(){
+            crate::i18n::Lang::ZhCn=>"无法读写设置，改动可能未保存。请检查文件权限和内容。若文件损坏，请先备份原件，再从 config.json.bak 恢复。",
+            crate::i18n::Lang::Id=>"Pengaturan tidak dapat dibaca atau disimpan. Periksa izin dan isi berkas. Cadangkan berkas yang rusak sebelum memulihkan config.json.bak.",
+            _=>"Settings could not be read or saved. Check permissions and file contents. Back up damaged files before restoring config.json.bak.",
+        };
+        let text=format!("{msg}\n{}",path());
+        let _=std::thread::Builder::new().name("settings-warning".into()).spawn(move||unsafe{
+            use windows::Win32::UI::WindowsAndMessaging::*;
+            MessageBoxW(None,windows::core::PCWSTR(crate::shell::wide(&text).as_ptr()),windows::core::w!("MacDock"),MB_OK|MB_ICONWARNING);
+        });
     }
 }
 
 impl Config {
     fn clean_visuals(v: &mut Value) {
         if let Some(m) = v.as_object_mut() {
-            for key in ["IconSize","Magnify","DockGap","DockPosition","IconTiles","IconOverrides",
+            if !m.contains_key("WinKeyFullscreen") && m.get("LaunchpadStyle").and_then(Value::as_str)==Some("classic")
+                && m.get("WinKeyLaunchpad").and_then(Value::as_bool)==Some(true) && m.get("WinKeySpotlight").and_then(Value::as_bool)!=Some(true) {
+                m.insert("WinKeyFullscreen".into(),Value::Bool(true));
+            }
+            for key in ["IconSize","Magnify","DockGap","IconTiles","IconOverrides",
                 "InterfaceFont","LaunchpadStyle","DockTint","DockTintColor","DockTintStrength",
                 "LiveGlass","DockLiquidGlass","Seasonal","GenieDuration","MagnifySpeed",
                 "AutoHideSpeed","AutoHideDelay","BounceUntilOpened","WindowDots","WindowPreview",
@@ -408,18 +470,37 @@ impl Config {
     }
 
     pub fn load() -> Config {
-        let Some(c) = Self::from_value(std::fs::read_to_string(path()).ok().and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok()).map(|mut v| { Self::clean_visuals(&mut v); v })) else {
-            let mut c = Config::default();
-            c.extra.insert("AppsInDock".into(), Value::Bool(true));
-            c.save();
-            return c;
+        let mut v=match checked_read(&path()) {
+            Ok(Some(v))=>v,
+            Ok(None)=>{
+                let mut c=Config::default();
+                c.extra.insert("AppsInDock".into(),Value::Bool(true));
+                if transaction(|old|old.cloned().unwrap_or_else(||c.cleaned())).is_err(){warn_storage();}
+                c.remember();
+                return c;
+            }
+            Err(_)=>{
+                warn_storage();
+                checked_read(&format!("{}.bak",path())).ok().flatten().unwrap_or_else(||json!({"AppsInDock":true}))
+            }
         };
+        Self::clean_visuals(&mut v);
+        let c=Self::from_value(Some(v)).unwrap_or_default();
+        c.remember();
         c
     }
+
+    fn cleaned(&self)->Value {
+        let mut v=self.to_value();
+        Self::clean_visuals(&mut v);
+        v
+    }
+    fn remember(&self){self.saved.replace(Some(std::sync::Arc::new(self.cleaned())));}
 
     fn from_value(value: Option<Value>) -> Option<Config> {
         let mut c = Config::default();
         let Some(Value::Object(mut v)) = value else { return None };
+        let classic=v.get("LaunchpadStyle").and_then(|x|x.as_str())==Some("classic");
         let mut b = |k: &str, d: &mut bool| {
             if let Some(x) = v.remove(k).and_then(|x| x.as_bool()) {
                 *d = x;
@@ -431,6 +512,7 @@ impl Config {
         b("Genie", &mut c.genie);
         b("IconTiles", &mut c.icon_tiles);
         b("AutoHide", &mut c.auto_hide);
+        b("HideDockWhenMaximized", &mut c.hide_maximized);
         b("Badges", &mut c.badges);
         b("TrayIcons", &mut c.tray_icons);
         b("MenuBarSolidWhenMaximized", &mut c.menu_bar_solid);
@@ -443,6 +525,8 @@ impl Config {
         for (i,name) in ["RightDesktop","RightOverview","RightSnip","RightLock"].iter().enumerate(){b(name,&mut c.right_actions[i]);}
         b("WinKeyLaunchpad", &mut c.win_launchpad);
         c.win_launchpad &= !c.win_spotlight;
+        c.win_fullscreen=c.win_launchpad && classic;
+        b("WinKeyFullscreen",&mut c.win_fullscreen);
         b("SpotlightHotkey", &mut c.spotlight_hotkey);
         b("Snow", &mut c.snow);
         b("DownloadsStack", &mut c.downloads_stack);
@@ -534,8 +618,8 @@ impl Config {
         if let Some(x) = v.remove("Magnify").and_then(|x| x.as_f64()) {
             c.magnify = x.clamp(MAGNIFY.0, MAGNIFY.1);
         }
-        if let Some(x) = v.remove("DockGap").and_then(|x| x.as_f64()) {
-            c.dock_gap = x.clamp(DOCK_GAP.0, DOCK_GAP.1);
+        if let Some(x) = v.remove("DockBottomGap").and_then(|x| x.as_f64()) {
+            c.dock_gap = x.round().clamp(DOCK_GAP.0, DOCK_GAP.1);
         }
         v.remove("FullscreenReveal");
         if let Some(size)=v.remove("DockSize").and_then(|v|v.as_f64()){c.icon_size=size.clamp(16.,128.);}
@@ -573,6 +657,7 @@ impl Config {
             "Genie": self.genie,
             "IconTiles": self.icon_tiles,
             "AutoHide": self.auto_hide,
+            "HideDockWhenMaximized": self.hide_maximized,
             "Badges": self.badges,
             "TrayIcons": self.tray_icons,
             "AiUsage": self.ai_usage,
@@ -586,6 +671,7 @@ impl Config {
             "WinKeySpotlight": self.win_spotlight,
             "DockStatus":self.dock_status,
             "WinKeyLaunchpad":self.win_launchpad,
+            "WinKeyFullscreen":self.win_fullscreen,
             "RightDesktop":self.right_actions[0],
             "RightOverview":self.right_actions[1],
             "RightSnip":self.right_actions[2],
@@ -630,32 +716,34 @@ impl Config {
             m.extend(f);
         }
         // written apart: one more key in the json! above overflows the macro's recursion limit
-        m.insert("DockGap".into(), json!(self.dock_gap));
+        m.insert("DockBottomGap".into(), json!(self.dock_gap));
         m.insert("DockPosition".into(), json!(self.dock_position));
         m.insert("MenuBarSolidWhenMaximized".into(), json!(self.menu_bar_solid));
         Value::Object(m)
     }
 
     pub fn save(&self) {
-        let mut val = self.to_value();
-        // the widget window writes its layout on its own: keep what is on disk, not the copy read at start
-        if let Some(Value::Object(disk_map)) = read_disk() {
-            if let Value::Object(ref mut m) = val {
-                for key in ["Widgets", "WidgetItems", "WidgetPosition", "WidgetOffset"] {
-                    match disk_map.get(key) {
-                        Some(v) => m.insert(key.to_string(), v.clone()),
-                        None => m.remove(key),
-                    };
-                }
-            }
-        }
-        let _ = std::fs::create_dir_all(dir());
-        Self::clean_visuals(&mut val);
-        if let Ok(s) = serde_json::to_string_pretty(&val) {
-            write_atomic(&s);
-        }
+        if self.try_save().is_err(){warn_storage();}
     }
 
+    fn try_save(&self)->std::io::Result<()> {
+        let view=self.cleaned();
+        let base=self.saved.borrow().clone();
+        transaction(|old|{
+            let Some(old)=old else{return view.clone()};
+            let mut next=old.clone();
+            Self::clean_visuals(&mut next);
+            let target=next.as_object_mut().unwrap();
+            for (k,v) in view.as_object().unwrap() {
+                if matches!(k.as_str(),"Widgets"|"WidgetItems"|"WidgetPosition"|"WidgetOffset"){continue;}
+                if base.as_ref().is_some_and(|b|b.get(k)==Some(v)){continue;}
+                target.insert(k.clone(),v.clone());
+            }
+            next
+        })?;
+        self.saved.replace(Some(std::sync::Arc::new(view)));
+        Ok(())
+    }
 }
 
 /// The Alt+Tab "this screen only" switch as it is on disk now (read per Alt+Tab, so it applies at once).
@@ -675,19 +763,85 @@ pub fn read_disk() -> Option<Value> {
 
 /// Set one top-level key in config.json, leaving the rest as it is on disk.
 pub fn save_key(key: &str, value: Value) {
-    let mut disk = read_disk().unwrap_or_else(|| Config::default().to_value());
-    if let Value::Object(ref mut m) = disk {
-        m.insert(key.into(), value);
-    }
-    let _ = std::fs::create_dir_all(dir());
-    if let Ok(s) = serde_json::to_string_pretty(&disk) {
-        write_atomic(&s);
-    }
+    if transaction(|old|{
+        let mut disk=old.cloned().unwrap_or_else(||Config::default().cleaned());
+        disk[key]=value;
+        disk
+    }).is_err(){warn_storage();}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore="run alone in a test process, uses a PID-specific temporary configuration"]
+    fn config_recovery_and_interleaved_saves() {
+        use std::fs;
+        fs::create_dir_all(dir()).unwrap();
+        let file=path();
+        assert!(file.contains("macdock-test-"));
+        fs::write(&file,r#"{"AppsInDock":true,"WinKeyLaunchpad":true,"LaunchpadStyle":"classic","Future":{"x":1}}"#).unwrap();
+        let mut first=Config::load();
+        assert!(first.win_fullscreen);
+        let mut second=first.clone();
+        first.pinned=vec!["new.exe".into()];
+        first.try_save().unwrap();
+        second.auto_hide=!second.auto_hide;
+        save_key("WidgetPosition",json!([34,56]));
+        second.try_save().unwrap();
+        let saved=read_disk().unwrap();
+        assert_eq!(saved["WidgetPosition"],json!([34,56]));
+        assert_eq!(saved["Pinned"],json!(["new.exe"]));
+        assert_eq!(saved["Future"]["x"],1);
+        assert_eq!(saved["WinKeyFullscreen"],true);
+        assert_eq!(Config::load().auto_hide,second.auto_hide);
+        let backup=fs::read(format!("{file}.bak")).unwrap();
+        for bad in ["{broken","null","[]",""] {
+            fs::write(&file,bad).unwrap();
+            let cfg=Config::load();
+            assert!(cfg.try_save().is_err());
+            save_key("Widgets",json!([]));
+            assert_eq!(fs::read_to_string(&file).unwrap(),bad);
+            assert_eq!(fs::read(format!("{file}.bak")).unwrap(),backup);
+        }
+        fs::write(&file,serde_json::to_vec(&saved).unwrap()).unwrap();
+        let mut c=Config::load();
+        c.win_fullscreen=false;
+        let mut perm=fs::metadata(&file).unwrap().permissions();
+        perm.set_readonly(true);
+        fs::set_permissions(&file,perm.clone()).unwrap();
+        let failed=c.try_save().is_err();
+        perm.set_readonly(false);
+        fs::set_permissions(&file,perm).unwrap();
+        assert!(failed);
+        assert_eq!(read_disk().unwrap(),saved);
+        c.try_save().unwrap();
+        assert!(!Config::load().win_fullscreen);
+    }
+
+    #[test]
+    fn fullscreen_migration_precedes_cleanup() {
+        for (launch,spot,explicit,result) in [(true,false,None,true),(true,true,None,false),
+            (false,false,None,false),(true,false,Some(false),false)] {
+            let mut v=json!({"AppsInDock":true,"WinKeyLaunchpad":launch,"WinKeySpotlight":spot,"LaunchpadStyle":"classic"});
+            if let Some(b)=explicit {v["WinKeyFullscreen"]=json!(b);}
+            Config::clean_visuals(&mut v);
+            assert!(v.get("LaunchpadStyle").is_none());
+            assert_eq!(Config::from_value(Some(v)).unwrap().win_fullscreen,result);
+        }
+    }
+
+    #[test]
+    #[ignore="requires exclusive temporary test config"]
+    fn dock_edge_disk_cycle(){
+        let mut c=Config::default();
+        for pos in ["left","right","bottom"]{
+            c.dock_position=pos.into();
+            c.save();
+            assert_eq!(Config::load().dock_position,pos);
+        }
+    }
 
     #[test]
     fn ai_usage_is_opt_in_and_preserves_the_users_choice() {
@@ -725,6 +879,14 @@ mod tests {
         assert!(!again.spotlight_hotkey && !again.alt_backtick);
     }
 
+    #[test]
+    fn win_key_mode_upgrades_and_persists(){
+        let mut c=Config::from_value(Some(json!({"AppsInDock":true,"WinKeyLaunchpad":true,"LaunchpadStyle":"classic"}))).unwrap();
+        assert!(c.win_fullscreen&&c.win_launchpad);
+        c.win_fullscreen=false;
+        let c=Config::from_value(Some(c.to_value())).unwrap();
+        assert!(!c.win_fullscreen&&c.win_launchpad);
+    }
     #[test]
     fn feedback_settings_preserve_existing_wheel(){
         let mut c=Config::from_value(Some(json!({"AppsInDock":true,"MenuBar":false,"WinKeySpotlight":true,
@@ -770,6 +932,7 @@ mod tests {
         assert!(!old.dock_hidden && !old.window_dots && !old.click_cycles && !old.menu_bar_fullscreen);
         assert_eq!(old.window_preview, "fan");
         assert!(old.auto_hide);
+        assert!(!old.hide_maximized);
         assert_eq!(old.icon_size, 48.0);
         let saved = old.to_value();
         assert_eq!(saved["DockHidden"], Value::Bool(false));
@@ -871,7 +1034,9 @@ mod tests {
         for pos in ["left", "bottom", "right"] {
             let parsed = Config::from_value(Some(json!({ "DockPosition": pos, "AppsInDock": true }))).unwrap();
             assert_eq!(parsed.dock_position, pos);
-            let again = Config::from_value(Some(parsed.to_value())).unwrap();
+            let mut disk=parsed.to_value();
+            Config::clean_visuals(&mut disk);
+            let again = Config::from_value(Some(disk)).unwrap();
             assert_eq!(again.dock_position, pos);
         }
         let odd = Config::from_value(Some(json!({ "DockPosition": "top", "AppsInDock": true }))).unwrap();
@@ -926,13 +1091,15 @@ fn migration_keeps_dock_accessible() {
         let mut c=Config::from_value(Some(v)).unwrap();
         assert!(!c.dock_hidden);
         assert_eq!(c.icon_size,38.);
-        c.dock_hidden=true;c.auto_hide=true;c.windows_logo=true;c.icon_size=66.;c.glass=[10,25,55,65,98];
+        c.dock_hidden=true;c.auto_hide=true;c.hide_maximized=true;c.windows_logo=true;c.icon_size=66.;c.glass=[10,25,55,65,98];
         let mut next=c.to_value();
         Config::clean_visuals(&mut next);
         let again=Config::from_value(Some(next)).unwrap();
-        assert!(again.dock_hidden && again.auto_hide && again.windows_logo);
+        assert!(again.dock_hidden && again.auto_hide && again.hide_maximized && again.windows_logo);
         assert_eq!(again.glass,c.glass);
         assert_eq!(again.icon_size,c.icon_size);
+        c.dock_gap=19.;
+        assert_eq!(Config::from_value(Some(c.cleaned())).unwrap().dock_gap,19.);
     }
 }
 #[test]

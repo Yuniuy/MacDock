@@ -23,6 +23,7 @@ pub enum Key {
     IconSize,
     Magnify,
     AutoHide,
+    HideMaximized,
     Recents,
     WindowFan,
     Downloads,
@@ -113,7 +114,7 @@ const POS_NAMES: [&str; 3] = ["Left", "Bottom", "Right"];
 /// the choice rows, in the order their option ids are numbered (ID_CHOICE + 10 * row + option)
 const MATERIALS:[[u8;5];5]=[[50;5],[78,27,65,48,45],[26,86,25,35,30],[68,34,78,82,70],[46,45,10,12,8]];
 const OPTICS:[Key;5]=[Key::Transmission,Key::Blur,Key::Refraction,Key::Highlight,Key::Glow];
-const CHOICES: [Key; 8] = [Key::Snow, Key::GlassStyle, Key::LaunchpadStyle, Key::Seasonal, Key::DockTint, Key::DockTintColor, Key::WindowPreview,Key::WinSpotlight];
+const CHOICES: [Key; 9] = [Key::Snow, Key::GlassStyle, Key::LaunchpadStyle, Key::Seasonal, Key::DockTint, Key::DockTintColor, Key::WindowPreview,Key::WinSpotlight,Key::DockPosition];
 const TINT_NAMES: [&str; 5] = ["None", "Auto", "Dark", "Light", "Colour"];
 const TINT_COLOR_NAMES: [&str; 6] = ["Blue", "Purple", "Pink", "Orange", "Green", "Custom…"];
 /// Tint colour option that opens the Windows colour picker (any colour)
@@ -239,6 +240,7 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::StageSidebar => Some(&mut c.stage_sidebar),
         Key::Stage => Some(&mut c.stage_manager),
         Key::AutoHide => Some(&mut c.auto_hide),
+        Key::HideMaximized => Some(&mut c.hide_maximized),
         Key::Recents => Some(&mut c.show_recents),
         Key::WindowFan => Some(&mut c.window_fan),
         Key::Downloads => Some(&mut c.downloads_stack),
@@ -259,9 +261,9 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::RightSnip=>Some(&mut c.right_actions[2]),
         Key::RightLock=>Some(&mut c.right_actions[3]),
         Key::WinSpotlight => {
-            let old=(c.win_launchpad,c.win_spotlight);
-            (c.win_launchpad,c.win_spotlight)=(v==1.,v==2.);
-            return old!=(c.win_launchpad,c.win_spotlight)
+            let old=(c.win_launchpad,c.win_spotlight,c.win_fullscreen);
+            (c.win_launchpad,c.win_spotlight,c.win_fullscreen)=(v==1.||v==3.,v==2.,v==3.);
+            return old!=(c.win_launchpad,c.win_spotlight,c.win_fullscreen)
         }
         Key::SpotlightHotkey => Some(&mut c.spotlight_hotkey),
         Key::BatteryPct => Some(&mut c.battery_percent),
@@ -289,7 +291,7 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
 #[test]
 fn win_choice_roundtrip(){
     let mut c=Config::default();
-    for i in [1.,2.,0.]{assert!(apply(&mut c,Key::WinSpotlight,i));assert_eq!(value_of(&c,Key::WinSpotlight),i);}
+    for i in [1.,2.,3.,0.]{assert!(apply(&mut c,Key::WinSpotlight,i));assert_eq!(value_of(&c,Key::WinSpotlight),i);}
 }
 
 pub fn reset_animations(c: &mut Config) {
@@ -381,7 +383,7 @@ const TITLE_H: f32 = 22.0;
 const PANES: [&str;6]=["Dock","Menu Bar","Desktop","General","Liquid Glass","Dock shortcuts"];
 const ID_PANE: u32 = 120; // 120 + page
 const SIDE_W: f32 = 170.0;
-/// Reserve enough space for all twelve Dock switches at the same window height.
+/// Reserve enough space for the Dock controls at the same window height.
 const PANE_H: f32 = 606.0;
 
 fn claude_login_present()->bool{
@@ -396,14 +398,21 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
     use Row::Switch as S;
     match p {
         0 => {
-            v.push(("Dock behavior",vec![
+            let mut behavior=vec![
                 S(AutoHide,"Automatically hide the dock"),
+                S(HideMaximized,"Hide Dock when a window is maximized"),
                 S(DockHidden,"Completely hide Dock"),
+                Row::Choice(DockPosition,"Screen position",&POS_NAMES),
                 Row::Slider(IconSize,"Dock size",16.,128.),
                 S(SecondaryDocks,"Bottom dock on every monitor"),
                 S(WindowFan,"Preview windows on hover"),
                 S(ClickCycles,"Click cycles through an app's windows"),
-            ]));
+            ];
+            if c.dock_position=="bottom" {
+                let (lo,hi)=config::DOCK_GAP;
+                behavior.insert(5,Row::Slider(DockGap,"Distance from bottom",lo,hi));
+            }
+            v.push(("Dock behavior",behavior));
             v.push(("Dock items",vec![
                 S(Recents,"Show recent apps"), S(Downloads,"Show Downloads stack"),
                 S(Batteries,"Show battery when a supported device connects"), S(Badges,"Notification badges"),
@@ -422,6 +431,10 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
                 bar.push(S(TrayIcons,"Background apps button"));
             }
             bar.push(S(DockStatus,"Show Dock status when the menu bar is off"));
+            if !c.menu_bar && c.dock_status {
+                bar.push(Row::Note(if c.dock_hidden {"Run macdock.exe --settings to reopen settings."}
+                    else {"If space is limited, right-click a Dock icon for the system menu."}));
+            }
             v.push(("Status area",bar));
             if c.menu_bar {
                 let mut ai=vec![S(AiUsage,"AI usage in the menu bar")];
@@ -454,7 +467,7 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
         }
         _ => {
             v.push(("",vec![Row::Dropdown(Language), S(UpdateCheck,"Automatically check GitHub for updates")]));
-            v.push(("Search",vec![Row::Choice(WinSpotlight,"Windows key",&["Start menu","Launchpad","Spotlight"]),S(SpotlightHotkey,"Alt+Space opens Spotlight")]));
+            v.push(("Search",vec![Row::Choice(WinSpotlight,"Windows key",&["Start menu","Apps window","Spotlight","Full-screen Launchpad"]),S(SpotlightHotkey,"Alt+Space opens Spotlight")]));
             let mut tab=vec![S(Switcher,"Mac-style Alt+Tab")];
             if c.app_switcher {
                 tab.push(S(ThisScreen,"Alt+Tab: windows on this screen only"));
@@ -538,6 +551,7 @@ impl Settings {
     /// A slider's min and max as drawn; None for switches and choices.
     fn range(k: Key) -> Option<(f64, f64)> {
         if k==Key::IconSize{return Some(config::ICON_SIZE);}
+        if k==Key::DockGap{return Some(config::DOCK_GAP);}
         if OPTICS.contains(&k){return Some((0.,100.));}
         let mut every = Config::default();
         (every.dock_tint, every.seasonal) = ("color".into(), "on".into());
@@ -577,11 +591,13 @@ impl Settings {
             ui.text(x + 6.0, y, t(title), 12.5, 600, (207,220,242,211), w-12.);
             y + 22.0
         };
+        let switch_h=if self.pane==0 {28.}else{SWITCH_H};
+        let slider_h=if self.pane==0 {32.}else{SLIDER_H};
         let h: f32 = rows
             .iter()
             .map(|r| match r {
-                Row::Quick(_) | Row::Switch(..) => SWITCH_H,
-                Row::Slider(..) => SLIDER_H,
+                Row::Quick(_) | Row::Switch(..) => switch_h,
+                Row::Slider(..) => slider_h,
                 Row::Dropdown(_) | Row::Menu(..) | Row::Choice(..) | Row::Swatches(..) => CHOICE_H,
                 Row::Note(s) => note_h(ui, t(s), w),
             })
@@ -595,25 +611,29 @@ impl Settings {
         for (i, r) in rows.iter().enumerate() {
             match *r {
                 Row::Quick(row) => {
-                    let cy=ry+SWITCH_H/2.;
-                    if ui.hit(9100+row,x+3.,ry,w-6.,SWITCH_H) {ui.fill(x+4.,ry+2.,w-8.,SWITCH_H-4.,12.,white(15));}
+                    let cy=ry+switch_h/2.;
+                    if ui.hit(9100+row,x+3.,ry,w-6.,switch_h) {ui.fill(x+4.,ry+2.,w-8.,switch_h-4.,12.,white(15));}
                     let (title,value)=if row==0 {("Trigger",crate::dock::quick::label(self.cfg.quick.trigger))} else {("Eight directions","Arrange apps…")};
                     ui.text_mid(x+INSET,cy,t(title),13.5,400,white(240),w*0.42);
-                    let tw=ui.smooth_label_width(t(value),12.5);
-                    ui.smooth_label_mid(x+w-INSET-tw-18.,cy,t(value),12.5,white(215),Some(w*0.55));
+                    let tw=ui.smooth_label_width(t(value),12.5).min(w*0.50-INSET);
+                    ui.smooth_label_mid(x+w-INSET-tw-18.,cy,t(value),12.5,white(215),Some(tw+1.));
                     ui.glyph(x+w-INSET-5.,cy,'\u{E76C}',10.,white(173));
-                    ry+=SWITCH_H;
+                    ry+=switch_h;
                 }
                 Row::Switch(k, label) => {
                     let on=self.value(k)>=0.5;
                     let id=id_of(k);
-                    let cy=ry+SWITCH_H/2.;
-                    let disabled=k==Key::AutoHide && self.cfg.dock_hidden;
-                    let hover=!disabled && ui.hit(id,x+3.,ry,w-6.,SWITCH_H);
-                    if hover {ui.fill(x+4.,ry+2.,w-8.,SWITCH_H-4.,12.,white(if ui.pressed==Some(id){26}else{13}));}
+                    let cy=ry+switch_h/2.;
+                    let needs_bottom=matches!(k,Key::DockStatus|Key::RightDesktop|Key::RightOverview|Key::RightSnip|Key::RightLock);
+                    let disabled=matches!(k,Key::AutoHide|Key::HideMaximized) && self.cfg.dock_hidden ||
+                        needs_bottom && (self.cfg.dock_hidden || self.cfg.dock_position!="bottom");
+                    let hover=!disabled && ui.hit(id,x+3.,ry,w-6.,switch_h);
+                    if hover {ui.fill(x+4.,ry+2.,w-8.,switch_h-4.,12.,white(if ui.pressed==Some(id){26}else{13}));}
                     let label=t(label);
-                    let note=t("restart");
-                    let nw=if needs_restart(k){ui.text_w(note,10.5,500)+14.}else{0.};
+                    let note=t(if disabled && needs_bottom {
+                        if self.cfg.dock_hidden {"Dock hidden"} else {"Bottom only"}
+                    } else {"restart"});
+                    let nw=if needs_restart(k) || disabled && needs_bottom{ui.text_w(note,10.5,500)+14.}else{0.};
                     let right=x+w-INSET-34.;
                     ui.text_mid(x+INSET,cy,label,13.5,400,white(if disabled{95}else{242}),right-x-INSET-20.-nw);
                     if nw>0. {
@@ -626,7 +646,17 @@ impl Settings {
                     let cx=right+if on{24.}else{10.};
                     ui.circle(cx,cy+0.7,8.6,(0,0,0,48));
                     ui.circle(cx,cy,if ui.pressed==Some(id){7.}else{8.},white(if disabled{95}else{255}));
-                    ry += SWITCH_H;
+                    ry += switch_h;
+                }
+                Row::Slider(k,label,lo,hi) if self.pane==0 => {
+                    let cy=ry+slider_h/2.;
+                    ui.text_mid(x+INSET,cy,t(label),13.,400,white(235),172.);
+                    let val=self.label(k);
+                    let vw=ui.text_w(&val,12.,400);
+                    ui.text_mid(x+w-INSET-vw,cy,&val,12.,400,white(190),0.);
+                    let f=((self.value(k)-lo)/(hi-lo)).clamp(0.,1.) as f32;
+                    slider(ui,id_of(k),x+INSET+182.,cy-KNOB,w-2.*INSET-256.,f);
+                    ry+=slider_h;
                 }
                 Row::Slider(k, label, lo, hi) => {
                     ui.text_mid(x + INSET, ry + 17.0, t(label), 13.0, 400, white(0xEB), w - 110.0);
@@ -773,6 +803,7 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::StageSidebar => b(c.stage_sidebar),
         Key::Stage => b(c.stage_manager),
         Key::AutoHide => b(c.auto_hide),
+        Key::HideMaximized => b(c.hide_maximized),
         Key::Recents => b(c.show_recents),
         Key::WindowFan => b(c.window_fan),
         Key::Downloads => b(c.downloads_stack),
@@ -792,7 +823,7 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::RightOverview=>b(c.right_actions[1]),
         Key::RightSnip=>b(c.right_actions[2]),
         Key::RightLock=>b(c.right_actions[3]),
-        Key::WinSpotlight => if c.win_spotlight {2.}else{b(c.win_launchpad)},
+        Key::WinSpotlight => if c.win_spotlight {2.}else if c.win_launchpad&&c.win_fullscreen{3.}else{b(c.win_launchpad)},
         Key::SpotlightHotkey => b(c.spotlight_hotkey),
         Key::BatteryPct => b(c.battery_percent),
         Key::SecondaryDocks => b(c.secondary_docks),
@@ -813,7 +844,7 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 63] = [Key::DockStatus,
+const ALL: [Key; 64] = [Key::DockStatus,
     Key::RightDesktop,Key::RightOverview,Key::RightSnip,Key::RightLock,
     Key::WindowsLogo,Key::GlassStyle,Key::Transmission,Key::Blur,Key::Refraction,Key::Highlight,Key::Glow,
     Key::StageSidebar,
@@ -823,7 +854,7 @@ const ALL: [Key; 63] = [Key::DockStatus,
     Key::TrayIcons, Key::SecondaryDocks, Key::Genie, Key::GenieMs, Key::MagnifySpeed, Key::HideDelay, Key::HideSpeed, Key::ReduceMotion,
     Key::Language, Key::InterfaceFont, Key::LaunchpadStyle, Key::Seasonal, Key::Snow, Key::LiveGlass, Key::LaunchBounce, Key::BounceUntilOpened,
     Key::DockTint, Key::DockTintColor, Key::DockTintStrength, Key::DockGap, Key::DockPosition, Key::MenuBarSolid,
-    Key::DockHidden, Key::WindowPreview, Key::WindowDots, Key::ClickCycles, Key::MenuBarFullscreen, Key::UpdateCheck,
+    Key::DockHidden, Key::WindowPreview, Key::WindowDots, Key::ClickCycles, Key::MenuBarFullscreen, Key::UpdateCheck, Key::HideMaximized,
 ];
 
 fn id_of(k: Key) -> u32 {
@@ -1078,8 +1109,8 @@ impl Content for Settings {
         let captions=["Dock behavior, apps and motion","Status items and system controls","Window groups, widgets and weather","Language, search and shortcuts","One material across your desktop","Choose what appears on the right"];
         ui.text_mid(x+5.,19.,t(PANES[self.pane]),23.,700,white(250),pw);
         ui.text_mid(x+6.,47.,t(captions[self.pane]),12.5,400,(203,215,237,195),pw);
-        if self.pane==0 {action(ui,9102,x+pw-237.,6.,237.,'\u{E8B5}',"Import Windows taskbar pins",false);}
-        let mut y=76.;
+        if self.pane==0 {action(ui,9102,x+pw-244.,6.,244.,'\u{E8B5}',"Import taskbar pins",false);}
+        let mut y=if self.pane==0 {68.}else{76.};
         for (title, mut rows) in pane_groups(self.pane, &self.cfg) {
             if rows.iter().any(|row|matches!(row,Row::Switch(Key::ClaudeOAuth,_))) && self.cfg.claude_usage_oauth && !self.claude_login{
                 rows.push(Row::Note("no Claude Code login"));
@@ -1091,7 +1122,7 @@ impl Content for Settings {
                 y+=50.;
                 if !self.advanced{continue;}
             }
-            y = self.group(ui, x, y, pw, title, &rows) + 18.0;
+            y = self.group(ui, x, y, pw, title, &rows) + if self.pane==0 {10.}else{18.};
             if matches!(rows.first(),Some(Row::Switch(Key::Widgets,_))) && self.cfg.desktop_widgets && self.started[1] {
                 action(ui,ID_WIDGETS,x,y-10.,pw,'\u{E70F}',"Edit Widgets…",false);
                 y+=48.;
@@ -1295,6 +1326,10 @@ mod tests {
         assert!(!c.secondary_docks);
         assert!(apply(&mut c, Key::SecondaryDocks, 1.0));
         assert!(c.secondary_docks);
+        assert!(!c.hide_maximized);
+        assert!(apply(&mut c, Key::HideMaximized, 1.0));
+        assert!(c.hide_maximized && !c.auto_hide);
+        assert_eq!(value_of(&c, Key::HideMaximized), 1.);
         assert!(apply(&mut c, Key::AutoHide, 1.0));
         assert!(c.auto_hide);
         assert!(!apply(&mut c, Key::AutoHide, 1.0));
@@ -1356,6 +1391,13 @@ mod tests {
 
     #[test]
     fn dock_gap_rounds_and_clamps() {
+        let shown=|c:&Config|pane_groups(0,c).iter().flat_map(|(_,rows)|rows)
+            .any(|r|matches!(r,Row::Slider(Key::DockGap,..)));
+        let mut cfg=Config::default();
+        assert!(shown(&cfg));
+        assert!(Settings::slider_of(id_of(Key::DockGap)).is_some());
+        cfg.dock_position="right".into();
+        assert!(!shown(&cfg));
         let mut c = Config::default();
         assert_eq!(c.dock_gap, 5.0, "use the calibrated bottom inset");
         assert!(apply(&mut c, Key::DockGap, 0.4));
@@ -1369,7 +1411,7 @@ mod tests {
         let mut c=Config::default();
         c.stage_manager=true; c.menu_bar=true; c.ai_usage=true; c.app_switcher=true;
         let mut seen=Vec::new();
-        for (page,count) in [12,9,3,6,0,4].into_iter().enumerate(){
+        for (page,count) in [13,9,3,6,0,4].into_iter().enumerate(){
             let before=seen.len();
             for (_,rows) in pane_groups(page,&c){
                 for row in rows{
@@ -1387,7 +1429,7 @@ mod tests {
             }
             assert_eq!(seen.len()-before,count);
         }
-        assert_eq!(seen.len(),34); // Win is now a segmented choice.
+        assert_eq!(seen.len(),35); // Win is now a segmented choice.
         for key in [Key::Stage,Key::MenuBar,Key::AiUsage,Key::Switcher]{
             apply(&mut c,key,0.);
         }
@@ -1515,7 +1557,16 @@ mod tests {
                     }
                 }
             }
-            if page==0{hit(9102);}
+            if page==0{
+                hit(9102);
+                let base=ID_CHOICE+10*CHOICES.iter().position(|&k|k==Key::DockPosition).unwrap() as u32;
+                for i in [0u32,2,1]{
+                    hit(base+i);
+                    s.click(base+i,0.);
+                    assert_eq!(s.cfg.dock_position,config::POSITIONS[i as usize]);
+                    assert!(matches!(crate::EVENTS.with(|q|q.borrow_mut().pop()),Some(Ev::Settings(Change::Set(Key::DockPosition,v,true))) if v==i as f64));
+                }
+            }
             if page==2{
                 for id in [9100,9101,ID_WIDGETS,ID_OVERVIEW,ID_NOTICES,ID_CHOICE,ID_CHOICE+1,ID_CHOICE+2,ID_CHOICE+3]{hit(id);}
             }

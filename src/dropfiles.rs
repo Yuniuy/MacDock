@@ -117,7 +117,7 @@ impl IDropTarget_Impl for Target_Impl {
             if let Some(d) = data {
                 let files = files_of(d);
                 if !files.is_empty() {
-                    crate::push(crate::Ev::Dock(self.hwnd, if self.pin.get() && e!=DROPEFFECT_MOVE {DockEv::PinFiles(files,pt.x,pt.y)}else{DockEv::DropFiles(files, pt.x, pt.y)}));
+                    crate::push(crate::Ev::Dock(self.hwnd, if self.pin.get() && e!=DROPEFFECT_MOVE {DockEv::PinFiles(files,pt.x,pt.y)}else{DockEv::DropFiles(files, pt.x, pt.y, e==DROPEFFECT_MOVE)}));
                 }
             }
         }

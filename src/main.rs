@@ -59,7 +59,11 @@ mod wechat;
 mod fly_widgets;
 mod hang;
 mod winkey;
+#[cfg(test)]
+mod switcher_probe;
+mod notes;
 mod pins;
+mod app_alias;
 mod wireless;
 
 use std::cell::RefCell;
@@ -84,7 +88,7 @@ pub enum Ev {
     Bar(menubar::BarEv),
     /// the flyout window it came from (a closing one still sends a deactivate)
     Fly(isize, flyout::FlyEv),
-    Stage(HWND,u32,usize),
+    Stage(HWND,u32,usize,Option<POINT>),
     Foreground(isize),
     MinimizeStart(isize),
     MoveSizeEnd(isize),
@@ -179,6 +183,8 @@ unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: 
     match ev {
         EVENT_SYSTEM_FOREGROUND => push(Ev::Foreground(h.0 as isize)),
         EVENT_SYSTEM_MINIMIZESTART => {
+            // The stage may have released its marker before the queued event is drained.
+            if stage::parked(h) {return;}
             if let Some((tick,at))=SHOW_DESKTOP.get() {
                 if at.elapsed().as_secs()>=3 { SHOW_DESKTOP.set(None); }
                 else if desktop_event(tick,event_time,is_desktop(GetForegroundWindow()))
@@ -265,8 +271,14 @@ impl App {
                     return true;
                 }
                 let action = if active {
-                    // Keep click-to-toggle for the foreground window only.
-                    Act::Minimize { fg: front, wins: vec![front] }
+                    // Explicit window cycling has already been handled by Dock::click.
+                    let mut open=Vec::new();
+                    for h in wins {
+                        if !open.contains(&h) && unsafe{IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool()} {open.push(h);}
+                    }
+                    if !open.contains(&front){return true;}
+                    genie::remember_hidden(&open);
+                    Act::Minimize { fg: front, wins: open }
                 } else {
                     let hidden = genie::take_hidden(&wins);
                     if let Some(&first) = hidden.first() {
@@ -483,8 +495,11 @@ impl App {
 
     /// Every app, in the style picked in Settings: the Apps window (macOS 26) or the full-screen Launchpad.
     fn all_apps(&self) -> Box<dyn flyout::Content> {
-        let c = self.dock.config();
-        if c.launchpad_style == "classic" {
+        self.apps_style(self.dock.config().launchpad_style=="classic")
+    }
+    fn apps_style(&self,fullscreen:bool)->Box<dyn flyout::Content>{
+        let c=self.dock.config();
+        if fullscreen {
             Box::new(launchpad::Launchpad::new(!c.reduce_motion))
         } else {
             Box::new(apps::Apps::new(!c.reduce_motion))
@@ -508,8 +523,12 @@ impl App {
                 return !restart();
             }
             Change::ImportPins => {
-                let count=self.dock.insert_pins(self.dock.cfg.pinned.len(),pins::taskbar());
-                let msg=shell::wide(&format!("{} {count}",i18n::t("New pins added:")));
+                let items=pins::taskbar();
+                let empty=items.is_empty();
+                let count=self.dock.insert_pins(self.dock.cfg.pinned.len(),items);
+                let msg=if empty {shell::wide(i18n::t("No readable Windows taskbar pins."))}
+                    else if count==0 {shell::wide(i18n::t("All pins already exist or are unavailable."))}
+                    else {shell::wide(&format!("{} {count}",i18n::t("New pins added:")))};
                 unsafe{MessageBoxW(self.win.as_ref().map(|w|w.hwnd).unwrap_or_default(),windows::core::PCWSTR(msg.as_ptr()),w!("MacDock"),MB_OK);}
             }
             Change::OpenConfig => {
@@ -639,6 +658,7 @@ impl App {
         if old.secondary_docks != self.dock.cfg.secondary_docks || old.dock_position != self.dock.cfg.dock_position {
             self.reconcile_displays();
         }
+        stage::set_dock_inset(self.dock.stage_inset());
         self.sync_config(self.dock.hwnd, done);
         if done {self.apply_genie_timing();snow::sync(&self.dock.cfg);}
         true
@@ -658,6 +678,7 @@ impl App {
         } else {
             self.dock.place_on(primary);
         }
+        stage::set_dock_inset(self.dock.stage_inset());
         let wanted = if edge.vertical() || !self.dock.cfg.secondary_docks { Vec::new() } else { display::secondary() };
         self.secondary.retain_mut(|dock| {
             if let Some(d) = wanted.iter().find(|d| d.id == dock.display.id) {
@@ -777,8 +798,8 @@ impl App {
                 self.sync_config(source, true);
                 if let Some(a) = action { return self.act(a, source); }
             }
-            Ev::Stage(h,msg,wp) if stage::geometry(h,msg,wp)=>self.update_fullscreen(),
-            Ev::Stage(h,msg,wp)=>stage::event(h,msg,wp),
+            Ev::Stage(h,msg,wp,_) if stage::geometry(h,msg,wp)=>self.update_fullscreen(),
+            Ev::Stage(h,msg,wp,point)=>stage::event(h,msg,wp,point),
             Ev::Foreground(h) => {
                 dock::quick::foreground(HWND(h as _));
                 stage::foreground(HWND(h as *mut _));
@@ -860,7 +881,9 @@ impl App {
             }
             Ev::Fly(h, fe) => {
                 if let Some(cmd) = self.fly.as_mut().filter(|f| f.hwnd.0 as isize == h).and_then(|f| f.handle(fe)) {
-                    self.close_flyout();
+                    if !matches!(cmd,flyout::Cmd::Manage(..)|flyout::Cmd::Pin(_)){
+                        self.close_flyout();
+                    }
                     match cmd {
                         flyout::Cmd::Launch(t) => {
                             let mon=display::cursor_work_area().0;
@@ -872,9 +895,13 @@ impl App {
                         flyout::Cmd::Overview => overview::open(),
                         flyout::Cmd::Stage => return self.on_settings(fly_settings::Change::Set(fly_settings::Key::Stage,if stage::enabled(){0.}else{1.},true)),
                         flyout::Cmd::Notices => push(Ev::Notices),
-                        flyout::Cmd::Pin(t) => self.dock.pin(&t),
+                        flyout::Cmd::Pin(t) => {self.dock.pin(&t);self.sync_config(self.dock.hwnd,true);},
                         flyout::Cmd::Manage(t, c) => {
-                            if apps::manage(self.dock.hwnd, &t, c) { self.dock.pin(&t); }
+                            let pinned=crate::pins::contains(&self.dock.cfg.pinned, &t);
+                            if apps::manage(HWND(h as *mut _), &t, c,pinned) {
+                                if pinned {self.dock.unpin_spec(&t);} else {self.dock.pin(&t);}
+                                self.sync_config(self.dock.hwnd,true);
+                            }
                         }
                         flyout::Cmd::Copy(s) => {
                             shell::copy_text(&s);
@@ -921,7 +948,16 @@ impl App {
                 }
             }
             Ev::Spotlight => self.open_spotlight(),
-            Ev::WinApps => self.open_launchpad(),
+            Ev::WinApps => {
+                let fullscreen=self.dock.cfg.win_fullscreen;
+                let open=self.fly.as_ref().is_some_and(|f|f.kind==menubar::Extra::Launchpad);
+                self.close_flyout();
+                if !open {
+                    let dpi=self.dock.dpi;
+                    let content=self.apps_style(fullscreen);
+                    self.fly=Some(flyout::Flyout::open(menubar::Extra::Launchpad,content,0,(80.*dpi) as i32,dpi));
+                }
+            },
             Ev::Notices=>{
                 let right=unsafe{GetSystemMetrics(SM_CXSCREEN)}-10;
                 if self.bar.is_some(){self.toggle_flyout(menubar::Extra::Notifications,right);}
@@ -953,6 +989,83 @@ fn destroy_dock(d: &mut Dock) {
 #[cfg(test)]
 mod monitor_tests {
     use super::*;
+
+    #[test]
+    #[ignore="isolated native application list and modal menu"]
+    fn apps_context_live(){
+        use windows::Win32::Foundation::{WPARAM,LPARAM};
+        unsafe{
+            let _=windows::Win32::System::Ole::OleInitialize(None);
+            let hwnd=dock::create_window();
+            let mut cfg=Config::default();
+            cfg.auto_hide=true;cfg.hide_taskbar=false;cfg.live_glass=false;
+            cfg.pinned=vec![config::APPS_ITEM.into()];
+            cfg.launchpad_style="window".into();
+            let mut app=App{dock:Dock::new(hwnd,cfg,display::Display::primary()),secondary:vec![],
+                genie:None,bar:None,fly:None,win:None,win_widgets:false,fullscreen:false,fs_window:None,
+                bar_away:false,explorer_pid:None,desktop_pending:false,started:[false;4]};
+            let mut cursor=POINT::default();
+            GetCursorPos(&mut cursor).unwrap();
+            struct Reset(POINT);
+            impl Drop for Reset{fn drop(&mut self){unsafe{let _=SetCursorPos(self.0.x,self.0.y);}}}
+            let _reset=Reset(cursor);
+            app.dock.aim_apps();
+            let drain=|app:&mut App|{
+                for _ in 0..12{
+                    let events=EVENTS.with(|v|std::mem::take(&mut *v.borrow_mut()));
+                    if events.is_empty(){break;}
+                    for e in events{if matches!(e,Ev::Fly(..)|Ev::Dock(_,DockEv::Down|DockEv::Up)){app.handle(e);}}
+                }
+            };
+            for mode in ["window","outside","classic"]{
+                app.dock.cfg.launchpad_style=if mode=="classic"{"classic"}else{"window"}.into();
+                app.dock.aim_apps();
+                for m in [WM_LBUTTONDOWN,WM_LBUTTONUP]{
+                    SendMessageW(hwnd,m,WPARAM(0),LPARAM(0));drain(&mut app);
+                }
+                let panel=app.fly.as_ref().expect("Dock Apps click").hwnd;
+                let _=SetForegroundWindow(panel);
+                let _=windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(panel);
+                let mut msg=MSG::default();
+                while PeekMessageW(&mut msg,panel,0,0,PM_REMOVE).as_bool(){DispatchMessageW(&msg);}
+                eprintln!("opened {mode} panel={panel:?} foreground={:?}",GetForegroundWindow());
+                let mut points=vec![];
+                for _ in 0..60{
+                    let f=app.fly.as_mut().unwrap();
+                    f.handle(flyout::FlyEv::Data);
+                    points=f.app_points(mode=="classic");
+                    if points.len()>=12 {break;}
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                assert!(points.len()>=11,"{} cells",points.len());
+                let base=app.dock.cfg.pinned.len();
+                let steps=match mode{"window"=>12,"outside"=>1,_=>1};
+                for i in 0..steps{
+                    let (x,y)=points[i.min(10)];
+                    let mut rect=RECT::default();
+                    GetWindowRect(panel,&mut rect).unwrap();
+                    SetCursorPos(rect.left+x,rect.top+y).unwrap();
+                    let lp=LPARAM((x|(y<<16)) as isize);
+                    for m in [WM_MOUSEMOVE,WM_RBUTTONDOWN,WM_RBUTTONUP]{SendMessageW(panel,m,WPARAM(0),lp);}
+                    if mode=="outside"{menu::APP_PROBE.set(3);}
+                    if mode=="window"{
+                        if i==11{PostMessageW(panel,WM_KEYDOWN,WPARAM(27),LPARAM(0)).unwrap();}
+                        else{menu::APP_PROBE.set(if i==10{2}else{1});}
+                    }
+                    drain(&mut app);
+                    if mode=="outside"{assert!(app.fly.is_none());break;}
+                    assert_eq!(app.fly.as_ref().expect("list remained open").hwnd,panel);
+                    assert!(IsWindowVisible(panel).as_bool());
+                    assert_eq!(GetForegroundWindow(),panel);
+                    if mode=="window"{assert_eq!(app.dock.cfg.pinned.len(),base+(i+1).min(10));}
+                }
+                if mode!="outside"{SendMessageW(panel,WM_KEYDOWN,WPARAM(27),LPARAM(0));drain(&mut app);}
+                assert!(app.fly.is_none());
+                println!("{mode}: pins {}",app.dock.cfg.pinned.len());
+            }
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
 
     #[test]
     #[ignore = "requires an interactive Windows desktop with an extended display"]
@@ -1129,7 +1242,7 @@ fn main() {
         power::serve_gpu();
         return;
     }
-    if std::env::args().any(|a| a == "--restore") {
+    if std::env::args_os().any(|a| a == "--restore") {
         // escape hatch if the dock was killed while the taskbar was hidden
         taskbar::restore(true);
         genie::restore_system_animation();
@@ -1137,15 +1250,13 @@ fn main() {
     }
     // no console in a windows-subsystem exe: keep the last panic where it can be read
     std::panic::set_hook(Box::new(|info| {
-        let _ = std::fs::create_dir_all(config::dir());
-        let bt = std::backtrace::Backtrace::force_capture();
-        let _ = std::fs::write(format!("{}\\panic.log", config::dir()), format!("{info}\n{bt}"));
+        hang::panic_report(info);
         taskbar::restore(true);
         genie::restore_system_animation();
     }));
     // one dock at a time; the C# build uses the same name, so the two never run together
     // after "Restart MacDock" the old process may still be shutting down: wait for it a few seconds
-    let tries = if std::env::args().any(|a| a == "--restart") { 200 } else { 1 }; // up to 20 s
+    let tries = if std::env::args_os().any(|a| a == "--restart") { 200 } else { 1 }; // up to 20 s
     // Owning the mutex is what counts, not its name existing: a copy stuck on its way out (one thread caught in a
     // driver, 25 Nov 2026) still holds the name open after the thread that owned it is gone, and that is
     // WAIT_ABANDONED here, free to take, where testing the name alone kept every new copy out until a reboot.
@@ -1205,7 +1316,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     }
     if cfg.hide_taskbar {
         taskbar::hide();
-    }
+    } else {taskbar::recover();}
     let hwnd = dock::create_window();
     dropfiles::register(hwnd);
     let genie = cfg.genie.then(genie::Genie::new);
@@ -1221,7 +1332,8 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     let want_widgets = cfg.desktop_widgets;
     let want_switcher = cfg.app_switcher;
     let started = [cfg.menu_bar, want_widgets, want_switcher, cfg.claude_usage_oauth];
-    let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(), genie, bar, fly: None, win: None, win_widgets: false, fullscreen: false, fs_window: None, bar_away: false, explorer_pid: taskbar::explorer_pid(), desktop_pending:false, started };
+    let home=display::dock_monitor(config::DockEdge::parse(&cfg.dock_position));
+    let mut app = App { dock: Dock::new(hwnd, cfg, home), secondary: Vec::new(), genie, bar, fly: None, win: None, win_widgets: false, fullscreen: false, fs_window: None, bar_away: false, explorer_pid: taskbar::explorer_pid(), desktop_pending:false, started };
     app.apply_genie_timing();
     if app.dock.config().launchpad_style == "classic" {
         flyout::warm_backdrop(); // only the full-screen Launchpad draws over it (~8 MB at 1080p)
@@ -1260,7 +1372,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         if let Some(w)=app.win.as_mut().filter(|_|!app.win_widgets){
             w.quick_editor(dock::quick::editor_slots(&mut app.dock));
         }
-    }else if std::env::args().any(|a| a == "--settings") {
+    }else if std::env::args_os().any(|a| a == "--settings") {
         app.open_settings();
     }
     if let Some(g) = app.genie.as_mut() {
@@ -1300,7 +1412,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
             if !app.awake() && EVENTS.with(|q|q.borrow().is_empty()) {
                 // asleep: block until something happens
                 hang::mark(hang::IDLE, 0, 0);
-                if !GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+                if GetMessageW(&mut msg, HWND::default(), 0, 0).0 <= 0 {
                     break;
                 }
                 if msg.message == WM_HOTKEY {
@@ -1354,6 +1466,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                             continue;
                         }
                     }
+                    hang::event(ev_kind(&e));
                     hang::mark(hang::EVENT, ev_kind(&e), 0);
                     if !app.handle(e) {
                         break 'run;
@@ -1391,6 +1504,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                 genie::loop_times((t1 - t0).as_secs_f64() * 1e3, t2.elapsed().as_secs_f64() * 1e3);
             }
         }
+        notes::shutdown();
         desktop_slide::cancel();
         stage::off();
         overview::opening_frame(true);

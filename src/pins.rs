@@ -122,45 +122,75 @@ pub fn taskbar() -> Vec<String> {
 }
 
 #[derive(Default)]
-struct Identity {
+pub(crate) struct Identity {
     spec: String,
-    id: Option<String>,
-    exe: Option<String>,
-    profile: Option<String>,
+    pub id: Option<String>,
+    pub exe: Option<String>,
+    pub profile: Option<String>,
+    // None means unreadable, not "no arguments". Don't collapse such shortcuts.
+    args: Option<String>,
 }
+
 impl Identity {
-    fn read(s: &str) -> Self {
-        let spec = s.to_lowercase();
+    pub fn read(s: &str) -> Self {
         let mut x = Self {
-            spec,
+            spec: s.to_lowercase(),
+            args: Some(String::new()),
             ..Default::default()
         };
         if x.spec.ends_with(".lnk") {
-            let (id, p) = shell::shortcut_identity(s);
-            x.id = id
-                .or_else(|| shell::item_aumid(s))
-                .map(|v| v.to_lowercase());
-            x.profile = p;
-            x.exe = shell::link_target(s).map(|v| v.to_lowercase());
-        } else if x.spec.starts_with("shell:appsfolder\\") {
-            x.id = Some(x.spec[APPS.len()..].to_owned());
-            x.exe = shell::link_target(s).map(|v| v.to_lowercase());
+            let link = shell::shortcut_identity(s);
+            x.args = link.as_ref().map(|(_, args)| args.trim().to_owned());
+            x.profile = x.args.as_deref().and_then(shell::profile_directory);
+            x.id = link.and_then(|(id, _)| id).or_else(|| shell::item_aumid(s));
+            x.exe = shell::link_target(s);
+        } else if x.spec.starts_with("shell:appsfolder\\") && s.len() > APPS.len() {
+            let id = &s[APPS.len()..];
+            x.id = Some(id.to_owned());
+            x.exe = if shell::eq_ic(id, "Microsoft.Windows.Explorer") {
+                Some(format!("{}\\explorer.exe", std::env::var("WINDIR").unwrap_or("C:\\Windows".into())))
+            } else {
+                shell::link_target(s).filter(|t| t.to_ascii_lowercase().ends_with(".exe"))
+            };
         } else if x.spec.ends_with(".exe") {
-            x.exe = Some(x.spec.clone())
+            x.exe = Some(s.to_owned());
+        }
+        if let Some((id, exe)) = x.exe.as_deref().and_then(crate::app_alias::resolve) {
+            x.id.get_or_insert(id);
+            x.exe = Some(exe);
         }
         x
     }
+
     fn same(&self, b: &Self) -> bool {
-        self.spec == b.spec
-            || self.profile == b.profile
-                && (self.id.is_some() && self.id == b.id
-                    || self.exe.is_some()
-                        && self.exe == b.exe
-                        && (self.id.is_none() || b.id.is_none()))
+        if self.spec == b.spec { return true; }
+        if self.args.is_none() || self.args != b.args || self.profile != b.profile {
+            return false;
+        }
+        match (&self.id, &b.id) {
+            (Some(a), Some(b)) => shell::eq_ic(a, b),
+            _ => self.exe.as_deref().zip(b.exe.as_deref())
+                .is_some_and(|(a,b)| shell::eq_ic(a,b)),
+        }
     }
+}
+
+/// Pinning from a menu uses the same identity test as import and drop.
+/// Unlike external files, internal launch specs have already been validated.
+pub fn remove_matching(pins: &mut Vec<String>, spec: &str) -> bool {
+    let id=Identity::read(spec);
+    let old=pins.len();
+    pins.retain(|p|!Identity::read(p).same(&id));
+    pins.len()!=old
+}
+
+pub fn contains(pins: &[String], spec: &str) -> bool {
+    let id = Identity::read(spec);
+    pins.iter().any(|p| Identity::read(p).same(&id))
 }
 pub fn candidate(s: &str) -> bool {
     let p = Path::new(s);
+    if p.is_dir() { return true; }
     if !p.is_file() {
         return false;
     }
@@ -175,6 +205,41 @@ pub fn candidate(s: &str) -> bool {
         }
         _ => false,
     }
+}
+/// External drop moves matching pins; import remains append-only. Keep the original
+/// shortcut (including its arguments and icon) when the identity matches.
+pub fn relocate(pins:&mut Vec<String>, at:usize, items:Vec<String>)->bool{
+    let mut at=at.min(pins.len());
+    let mut ids:Vec<_>=pins.iter().map(|x|Identity::read(x)).collect();
+    let mut result=pins.clone();
+    let mut batch=Vec::new();
+    let mut seen:Vec<Identity>=Vec::new();
+    for item in items.into_iter().filter(|p|candidate(p)){
+        let id=Identity::read(&item);
+        if seen.iter().any(|old|old.same(&id)){continue;}
+        if let Some(i)=ids.iter().position(|old|old.same(&id)){
+            ids.remove(i);
+            if i<at{at-=1;}
+            batch.push(result.remove(i));
+        }else{batch.push(item);}
+        seen.push(id);
+    }
+    result.splice(at..at,batch);
+    if result==*pins{return false;}
+    *pins=result;
+    true
+}
+#[test]
+fn folder_and_external_reorder(){
+    let a=std::env::temp_dir().to_string_lossy().into_owned();
+    let b=std::env::current_exe().unwrap().to_string_lossy().into_owned();
+    let mut p=vec![a.clone(),b.clone()];
+    assert!(relocate(&mut p,2,vec![a.clone(),a.clone()]));
+    assert_eq!(p,[b.clone(),a.clone()]);
+    assert!(!relocate(&mut p,1,vec![a.clone()]));
+    assert_eq!(insert(&mut p,2,vec![a.clone(),b.clone()]),0);
+    assert!(relocate(&mut p,0,vec![a.clone()]));
+    assert_eq!(p,[a,b]);
 }
 pub fn insert(pins: &mut Vec<String>, at: usize, items: Vec<String>) -> usize {
     let mut known: Vec<_> = pins.iter().map(|s| Identity::read(s)).collect();
@@ -193,6 +258,28 @@ pub fn insert(pins: &mut Vec<String>, at: usize, items: Vec<String>) -> usize {
     }
     n
 }
+#[test]
+fn distinct_launch_options_survive() {
+    let base = Identity { spec: "app.lnk".into(), id: Some("Example".into()),
+        exe: Some(r"C:\example.exe".into()), args: Some(String::new()), ..Default::default() };
+    let mut b = Identity { spec: "other.lnk".into(), id: Some("example".into()),
+        exe: Some(r"C:\example.exe".into()), args: Some(String::new()), ..Default::default() };
+    assert!(base.same(&b));
+    b.args = Some("--private".into());
+    assert!(!base.same(&b));
+    b.args = None;
+    assert!(!base.same(&b));
+    b.args = Some(String::new());
+    b.profile = Some("Work".into());
+    assert!(!base.same(&b));
+    b.profile = None;
+    b.id = Some("Other".into());
+    assert!(!base.same(&b));
+    b.id = None;
+    b.exe = Some(r"D:\example.exe".into());
+    assert!(!base.same(&b));
+}
+
 #[test]
 fn pin_order_and_truncation() {
     let mut bytes = vec![];

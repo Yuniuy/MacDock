@@ -216,6 +216,78 @@ pub fn editor_slots(d: &mut Dock) -> editor::Editor {
     editor.tap = d.cfg.quick.tap;
     editor
 }
+// A deleted desktop link is not a durable app identity. Only recover an
+// exact, unambiguous packaged app; never guess an executable from a title.
+fn registered_target<'a>(title: &str, apps: &'a [(String, String)]) -> Option<&'a str> {
+    let mut matches = apps.iter().filter(|(name, _)| shell::eq_ic(name, title));
+    let spec = matches.next()?.1.as_str();
+    let id = spec.strip_prefix("shell:AppsFolder\\")?;
+    let (package, app) = id.split_once('!')?;
+    (package.contains('_') && !app.is_empty() && !id.contains(['\\','/',':'])
+        && valid(spec) && matches.all(|(_, other)| shell::eq_ic(spec, other))).then_some(spec)
+}
+
+#[derive(Default)]
+struct SlotIcons(Option<Vec<(String,String)>>);
+impl SlotIcons {
+    fn item(&mut self, dock: &mut Dock, spec: &str) -> Item {
+        let path = std::path::Path::new(spec);
+        if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("lnk")) {
+            return dock.pinned_item(spec);
+        }
+        let title = path.file_stem().and_then(|n| n.to_str()).unwrap_or("");
+        if matches!(path.try_exists(), Ok(false)) && !title.is_empty() {
+            let apps = self.0.get_or_insert_with(crate::launchpad::registered_apps);
+            if let Some(target) = registered_target(title, apps) {
+                return dock.pinned_item(target);
+            }
+        }
+        let mut item = dock.pinned_item(spec);
+        if item.name.is_empty() || item.name == spec { item.name = title.to_owned(); }
+        // Prefer the target's own artwork but keep the link and its arguments for launch.
+        let source = item.aumid.as_ref().filter(|id| id.contains('!'))
+            .map(|id| format!("shell:AppsFolder\\{id}"))
+            .or_else(|| item.exe.clone().filter(|e| e.to_ascii_lowercase().ends_with(".exe")
+                && !e.to_ascii_lowercase().ends_with("\\explorer.exe")));
+        if let Some(src) = source {
+            if let Some(icon) = dock.app_icon(&item.key, &src, item.exe.as_deref()) {
+                item.icon = Some(icon);
+            }
+        }
+        item
+    }
+}
+
+#[test]
+fn slot_recovery_is_exact_and_unique() {
+    let mut apps = vec![("画图".into(),r"shell:AppsFolder\Example_123!App".into())];
+    assert_eq!(registered_target("画图", &apps),Some(apps[0].1.as_str()));
+    assert_eq!(registered_target("画", &apps),None);
+    apps.push(("画图".into(),r"shell:AppsFolder\Other_456!App".into()));
+    assert_eq!(registered_target("画图", &apps),None);
+    apps.truncate(1);
+    apps[0].1 = r"shell:AppsFolder\C:\unknown.exe".into();
+    assert_eq!(registered_target("画图", &apps),None);
+}
+
+#[test]
+#[ignore = "requires Windows Paint installed"]
+fn missing_paint_icon() {
+    unsafe {
+        use windows::Win32::System::Com::*;
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let mut d = Dock::new(HWND::default(), crate::config::Config::default(), crate::display::Display::primary());
+    let apps=crate::launchpad::registered_apps();
+    let (name, spec)=apps.iter().find(|(_,s)| s.eq_ignore_ascii_case(r"shell:AppsFolder\Microsoft.Paint_8wekyb3d8bbwe!App")).unwrap();
+    let link=std::env::temp_dir().join("missing-fixture").join(format!("{name}.lnk"));
+    let item=SlotIcons::default().item(&mut d, link.to_str().unwrap());
+    assert_eq!(item.launch.as_ref(),Some(spec));
+    let pm=item.icon.unwrap();
+    assert!(pm.data().chunks_exact(4).any(|p| p[3]>128));
+    assert!(gfx::save_png("target/paint-slot.png",pm.width(),pm.height(),pm.data()));
+}
+
 fn editor_apps(d: &mut Dock) -> editor::Editor {
     let mut prefs = d.cfg.quick.clone();
     if let Some(ready) = STATE.with(|state| {
@@ -229,11 +301,12 @@ fn editor_apps(d: &mut Dock) -> editor::Editor {
         return ready;
     }
     let apps = prefs.seed(&d.cfg.pinned);
+    let mut icons = SlotIcons::default();
     editor::Editor::new(std::array::from_fn(|i| {
         if !valid(&apps[i]) {
             return None;
         }
-        let item = d.pinned_item(&apps[i]);
+        let item = icons.item(d, &apps[i]);
         Some((item.name, item.icon))
     }))
 }
@@ -424,10 +497,11 @@ fn install(d: &mut Dock, p: &Prefs) -> bool {
     let mut pins = Vec::new();
     let mut indices = [None; 8];
     let mut prefs = p.clone();
+    let mut icons = SlotIcons::default();
     for (i, s) in prefs.seed(&d.cfg.pinned).iter().enumerate() {
         if valid(s) {
             indices[i] = Some(pins.len());
-            pins.push(d.pinned_item(s));
+            pins.push(icons.item(d, s));
         }
     }
     STATE.with(|st| {

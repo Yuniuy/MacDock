@@ -1,6 +1,7 @@
 //! Read-only Explorer import. Taskband has no public order API. Only consume
 //! complete length-delimited records, never pass registry bytes to the shell.
 use crate::shell;
+pub(crate) mod profiles;
 use std::path::Path;
 const APPS: &str = "shell:AppsFolder\\";
 fn records(mut data: &[u8]) -> impl Iterator<Item = &[u8]> {
@@ -104,21 +105,23 @@ fn favorites() -> Vec<u8> {
         data
     }
 }
-pub fn taskbar() -> Vec<String> {
+fn taskbar_links() -> Vec<String> {
     let Some(root) = std::env::var_os("APPDATA") else {
         return vec![];
     };
     let files = std::fs::read_dir(
         Path::new(&root).join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"),
     );
-    let links: Vec<_> = files
+    files
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|f| f.path().into_os_string().into_string().ok())
         .filter(|p| p.to_lowercase().ends_with(".lnk"))
-        .collect();
-    ordered(&favorites(), &links)
+        .collect()
+}
+pub fn taskbar() -> Vec<String> {
+    ordered(&favorites(), &taskbar_links())
 }
 
 #[derive(Default)]

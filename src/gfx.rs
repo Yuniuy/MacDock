@@ -1516,6 +1516,35 @@ fn ico_selects_the_smallest_sufficient_frame_or_the_largest_available() {
     }
 }
 
+/// Capture the actual notification icon once. Forcing a 16px icon through
+/// DrawIconEx at 32px before UI scaling also stretches badge pixels.
+pub(crate) fn tray_icon(icon: HICON) -> Option<Pixmap> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
+    if icon.0.is_null() { return None; }
+    let mut info = ICONINFO::default();
+    let mut px = 32;
+    unsafe {
+        if GetIconInfo(icon, &mut info).is_ok() {
+            // GetIconInfo gives us two owned copies, never ownership of icon.
+            // A monochrome mask stacks the AND and XOR planes vertically.
+            let mono = info.hbmColor.0.is_null();
+            let bitmap = if mono { info.hbmMask } else { info.hbmColor };
+            let mut bm = BITMAP::default();
+            if !bitmap.0.is_null()
+                && GetObjectW(bitmap, size_of::<BITMAP>() as i32, Some((&mut bm as *mut BITMAP).cast())) != 0
+                && bm.bmWidth > 0
+                && bm.bmWidth.checked_mul(if mono { 2 } else { 1 }) == Some(bm.bmHeight)
+            {
+                px = (bm.bmWidth as u32).min(128);
+            }
+            for copy in [info.hbmColor, info.hbmMask] {
+                if !copy.0.is_null() { let _ = DeleteObject(copy); }
+            }
+        }
+    }
+    icon_pixmap(icon, px)
+}
+
 /// An HICON as premultiplied BGRA: drawn on black and on white, alpha from the difference (works for 32-bit
 /// icons and for old masked ones alike).
 pub fn icon_pixmap(h: HICON, px: u32) -> Option<Pixmap> {

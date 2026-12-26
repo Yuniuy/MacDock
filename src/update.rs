@@ -13,8 +13,12 @@ use windows::Win32::{
     UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT},
 };
 
+#[cfg(any(test,feature="signed-updater"))]
+mod signed;
+
 // Public fork tags are independent of the upstream Cargo package version.
-pub const VERSION: &str = "v49.7.1";
+pub const VERSION: &str = "v49.8";
+#[cfg(any(test, not(feature="signed-updater")))]
 const HELPER: &str = concat!(
     include_str!("update/package.ps1"), "\n",
     include_str!("update/window.ps1"), "\n",
@@ -48,22 +52,30 @@ fn helper() -> std::io::Result<Command> {
     let mut cmd = Command::new(sys.join(r"WindowsPowerShell\v1.0\powershell.exe"));
     cmd.current_dir(sys)
         .creation_flags(0x08000000) // CREATE_NO_WINDOW, WPF supplies the UI
-        .args(["-NoLogo","-NoProfile","-NonInteractive","-STA","-Command"]);
+        .args(["-NoLogo","-NoProfile","-NonInteractive","-STA"]);
     Ok(cmd)
 }
 
 fn run(manual: bool) -> std::io::Result<()> {
-    let mut child = helper()?
+    let mut cmd=helper()?;
+    #[cfg(feature="signed-updater")]
+    let script=signed::Script::stage(include_bytes!(env!("MACDOCK_SIGNED_UPDATER")))?;
+    #[cfg(feature="signed-updater")]
+    cmd.arg("-File").arg(&script.path);
+    #[cfg(not(feature="signed-updater"))]
+    cmd.arg("-Command").arg(HELPER);
+    let mut child = cmd
         .env("MD_EXE", std::env::current_exe()?)
         .env("MD_PARENT", std::process::id().to_string())
         .env("MD_VERSION", VERSION)
         .env("MD_MANUAL", if manual {"1"} else {"0"})
         .env("MD_ZH", if crate::i18n::lang()==crate::i18n::Lang::ZhCn {"1"} else {"0"})
         .env("MD_STATE", crate::config::dir())
-        .arg(HELPER)
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
     for line in BufReader::new(child.stdout.take().unwrap()).lines() {
         if line? == "MD_READY" {
+            #[cfg(feature="signed-updater")]
+            drop(script);
             unsafe {
                 let _ = PostThreadMessageW(MAIN.load(SeqCst), WM_QUIT, WPARAM(0), LPARAM(0));
             }
@@ -95,7 +107,7 @@ mod tests {
         // Use the exact same quoting/command length as shipping. No UI or network.
         let script = format!("{}\n{}", HELPER.split("# START UPDATER").next().unwrap(), include_str!("update/test.ps1"));
         assert!(HELPER.encode_utf16().count()<30000);
-        let out=helper().unwrap().arg(script).output().unwrap();
+        let out=helper().unwrap().arg("-Command").arg(script).output().unwrap();
         assert!(out.status.success(), "{}",String::from_utf8_lossy(&out.stderr));
         assert!(String::from_utf8_lossy(&out.stdout).contains("TEST_OK"));
     }

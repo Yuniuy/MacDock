@@ -33,6 +33,8 @@ const ID_SAVER_TEXT: u32 = 16;
 const ID_MIXER: u32 = 17;
 const ID_NOTIFICATIONS: u32 = 18;
 const ID_OVERVIEW: u32 = 19;
+const ID_MIC:u32=23;
+const ID_ENERGY:u32=24;
 const ID_STAGE: u32 = 22;
 const ID_BACK: u32 = 20;
 const ID_FOOTER: u32 = 21;
@@ -87,6 +89,13 @@ fn dock_player_probe() {
 
 #[derive(Default)]
 struct State {
+    mic:Option<f32>,
+    input_revision:u64,
+    devices:Vec<crate::wireless::Device>,
+    sampling:bool,
+    paired_at: Option<std::time::Instant>,
+    output_change: OutputChange,
+    pc:Option<String>,
     revisions: [u64;2],
     polling: [bool;2],
     wifi_on: Option<bool>,
@@ -108,10 +117,37 @@ struct State {
     bt_devs: Option<Vec<sysctl::BtDevice>>,
 }
 
+// Serialize endpoint changes and discard snapshots taken before or during a switch.
+#[derive(Default)]
+struct OutputChange {
+    revision: u64,
+    pending: Option<String>,
+    running: bool,
+}
+
+impl OutputChange {
+    fn enqueue(&mut self, id: String) -> bool {
+        self.revision += 1;
+        self.pending = Some(id);
+        !std::mem::replace(&mut self.running, true)
+    }
+
+    fn snapshot(&self) -> Option<u64> {
+        (!self.running).then_some(self.revision)
+    }
+
+    fn accepts(&self, token: Option<u64>) -> bool {
+        token.is_some() && token == self.snapshot()
+    }
+}
+
 /// (pending value, worker running)
 type Job<T> = Arc<Mutex<(Option<T>, bool)>>;
 
 pub struct ControlCenter {
+    offer:bool,
+    transition:Option<(std::time::Instant,f32)>,
+    mic_job: Job<f32>,
     hwnd: isize,
     st: Arc<Mutex<State>>,
     dark: bool,
@@ -151,7 +187,7 @@ impl ControlCenter {
         // only cheap reads here: the panel opens at once and the worker fills in the rest
         let st = State { wifi_on: None, wifi_sub: LAST_WIFI.lock().unwrap().clone(), bt: None, ..Default::default() };
         ControlCenter {
-            hwnd: 0, st: Arc::new(Mutex::new(st)), dark: sysctl::dark(), power: sysctl::power_mode(),
+            offer:false,transition:None,mic_job:Arc::new(Mutex::new((None,false))),hwnd: 0, st: Arc::new(Mutex::new(st)), dark: sysctl::dark(), power: sysctl::power_mode(),
             saver: LAST_SAVER.load(std::sync::atomic::Ordering::Relaxed), drag: None, lift: None,
             hovered: None, wheel_delta: 0,
             bright_job: Arc::new(Mutex::new((None, false))), vol_job: Arc::new(Mutex::new((None, false))),
@@ -212,11 +248,14 @@ impl ControlCenter {
         {
             let mut st=self.st.lock().unwrap();
             if id==ID_BRIGHT && st.brightness.is_none() && (st.polling[0] || st.monitors.as_ref().is_none_or(Vec::is_empty)) {return;}
-            st.revisions[usize::from(id==ID_VOL)]+=1;
+            if id != ID_MIC { st.revisions[usize::from(id==ID_VOL)] += 1; }
         }
         self.drag = Some((id, v));
         let pct = (v * 100.0).round() as u8;
-        if id == ID_VOL {
+        if id==ID_MIC {
+            {let mut s=self.st.lock().unwrap();s.mic=Some(v);s.input_revision+=1;}
+            self.push_job(&self.mic_job.clone(),v,sysctl::set_microphone);
+        } else if id == ID_VOL {
             self.st.lock().unwrap().volume = Some(v);
             self.push_job(&self.vol_job.clone(), v, sysctl::set_volume);
         } else if id >= ID_MON && id < ID_MON + MAX_ROWS as u32 {
@@ -248,7 +287,7 @@ impl ControlCenter {
         if self.drag.is_some() || (if volume {self.vol_job.lock().unwrap().1} else {self.bright_job.lock().unwrap().1}) {return;}
         let rev={
             let mut s=self.st.lock().unwrap();
-            if s.polling[i] || (!volume && s.brightness.is_none() && s.monitors.is_some()) {return;}
+            if (volume && s.output_change.running) || s.polling[i] || (!volume && s.brightness.is_none() && s.monitors.is_some()) {return;}
             s.polling[i]=true;
             s.revisions[i]
         };
@@ -262,6 +301,46 @@ impl ControlCenter {
         });
     }
 
+    fn sample_devices(&self) {
+        if self.drag.is_some() {return;}
+        let (rev, output)={
+            let mut s=self.st.lock().unwrap();
+            if std::mem::replace(&mut s.sampling,true){return;}
+            (s.input_revision, s.output_change.snapshot())
+        };
+        let input=matches!(self.page, Page::Main | Page::Sound) && !self.mic_job.lock().unwrap().1;
+        let check_paired = self.page == Page::Main && {
+            let s = self.st.lock().unwrap();
+            s.bt == Some(true) && s.paired_at.is_none_or(|t| t.elapsed().as_secs() >= 12)
+        };
+        self.work(move |state|{
+            use windows::Win32::System::Power::{GetSystemPowerStatus,SYSTEM_POWER_STATUS};
+            let mut p=SYSTEM_POWER_STATUS::default();
+            let pc=if unsafe{GetSystemPowerStatus(&mut p)}.is_ok() && p.BatteryLifePercent<=100 && p.BatteryFlag&128==0 {
+                let time=if p.ACLineStatus==0 && p.BatteryLifeTime<u32::MAX && p.BatteryLifeTime>0{
+                    format!("  {}:{:02}",p.BatteryLifeTime/3600,(p.BatteryLifeTime/60)%60)
+                }else{String::new()};
+                Some(format!("PC  {}%{}{}",p.BatteryLifePercent,if p.ACLineStatus==1{" +"}else{""},time))
+            }else{None};
+            let outs=output.map(|_| sysctl::audio_outputs());
+            let mic=if input {sysctl::microphone()}else{None};
+            let mut devs=crate::wireless::devices().0;
+            devs.retain(|d|!d.id.starts_with("bt:") && !d.asleep);
+            for d in crate::wireless::bluetooth(){
+                if !devs.iter().any(|x|x.id==d.id || x.name==d.name){devs.push(d);}
+            }
+            let paired = check_paired.then(sysctl::bt_paired);
+            let mut s=state.lock().unwrap();
+            if let Some(list) = paired {
+                s.bt_devs = Some(list);
+                s.paired_at = Some(std::time::Instant::now());
+            }
+            if input && s.input_revision==rev{s.mic=mic;}
+            if s.output_change.accepts(output) { s.outputs = outs; }
+            s.devices=devs;s.pc=pc;s.sampling=false;
+        });
+    }
+
     fn refresh(&self) {
         self.sample_level(true);
         self.sample_level(false);
@@ -269,16 +348,26 @@ impl ControlCenter {
     }
 
     fn is_slider(id: u32) -> bool {
-        id == ID_BRIGHT || id == ID_VOL || (ID_MON..ID_MON + MAX_ROWS as u32).contains(&id)
+        id==ID_MIC || id == ID_BRIGHT || id == ID_VOL || (ID_MON..ID_MON + MAX_ROWS as u32).contains(&id)
     }
 
     fn open_page(&mut self, p: Page) {
+        if self.page!=p && crate::flyout::motion(){
+            self.transition=Some((std::time::Instant::now(),if p==Page::Main{-1.}else{1.}));
+        }
         self.page = p;
+        self.hover(None);
         match p {
             Page::Sound => self.work(|st| {
-                let outs = sysctl::audio_outputs();
+                let (rev, output) = {
+                    let s = st.lock().unwrap();
+                    (s.input_revision, s.output_change.snapshot())
+                };
+                let mic=sysctl::microphone();
+                let outs = output.map(|_| sysctl::audio_outputs());
                 let mut s = st.lock().unwrap();
-                s.outputs = Some(outs);
+                if s.input_revision==rev{s.mic=mic;}
+                if s.output_change.accepts(output) { s.outputs = outs; }
             }),
             Page::Bluetooth => self.work(|st| {
                 let devs = sysctl::bt_paired();
@@ -315,8 +404,10 @@ impl Content for ControlCenter {
         2000
     }
     fn opened(&mut self, hwnd: isize) {
+        self.offer=crate::support::offer();
         self.hwnd = hwnd;
         self.refresh();
+        self.sample_devices();
         self.work(|st| {
             let on = fly_wifi::is_on();
             let sub = wifi_sub(on);
@@ -347,6 +438,7 @@ impl Content for ControlCenter {
         });
     }
     fn tick(&mut self) {
+        self.sample_devices();
         match self.page {
             // a device connecting or dropping shows within a couple of seconds
             Page::Bluetooth => self.work(|st| {
@@ -358,7 +450,7 @@ impl Content for ControlCenter {
     }
     fn escape(&mut self)->Cmd {
         if self.page==Page::Main {return Cmd::Close;}
-        self.page=Page::Main;
+        self.open_page(Page::Main);
         self.hover(None);
         Cmd::None
     }
@@ -375,6 +467,7 @@ impl Content for ControlCenter {
             let s=self.st.lock().unwrap();
             let monitor=|i:usize|s.monitors.as_ref()?.get(i).map(|m|m.level as f32/100.);
             match id {
+                ID_MIC=>s.mic,
                 ID_VOL=>s.volume,
                 ID_BRIGHT=>s.brightness.or_else(||monitor(0)),
                 _=>monitor((id-ID_MON) as usize),
@@ -395,7 +488,7 @@ impl Content for ControlCenter {
     }
 
     fn animating(&self)->bool {
-        crate::flyout::motion() && self.lift.is_some_and(|(_,start,_,_)|start.elapsed().as_millis()<210)
+        self.transition.is_some_and(|(start,_)|start.elapsed().as_millis()<200) || crate::flyout::motion() && self.lift.is_some_and(|(_,start,_,_)|start.elapsed().as_millis()<210)
     }
 
     fn press(&mut self, id: u32, fx: f32) {
@@ -423,6 +516,7 @@ impl Content for ControlCenter {
     }
 
     fn click(&mut self, id: u32, _fx: f32) -> Cmd {
+        if self.offer && matches!(id,8101|8102){self.offer=false;if id==8101{crate::support::open();}return Cmd::None;}
         match id {
             ID_WIFI_DOT => {
                 let on = {
@@ -473,7 +567,8 @@ impl Content for ControlCenter {
             ID_STAGE => return Cmd::Stage,
             ID_MIXER => return Cmd::Launch("ms-settings:apps-volume".into()),
             ID_NOTIFICATIONS => return Cmd::Launch("ms-settings:notifications".into()),
-            ID_BACK => self.page = Page::Main,
+            ID_BACK => self.open_page(Page::Main),
+            ID_ENERGY=>self.open_page(Page::Power),
             ID_FOOTER => {
                 return Cmd::Launch(
                     match self.page {
@@ -496,7 +591,7 @@ impl Content for ControlCenter {
             }
             id if (ID_OUT..ID_OUT + MAX_ROWS as u32).contains(&id) => {
                 let i = (id - ID_OUT) as usize;
-                let target = {
+                {
                     let mut s = self.st.lock().unwrap();
                     let Some(outs) = s.outputs.as_mut() else { return Cmd::None };
                     let Some(t) = outs.get(i).map(|o| o.id.clone()) else { return Cmd::None };
@@ -504,15 +599,23 @@ impl Content for ControlCenter {
                     for (j, o) in outs.iter_mut().enumerate() {
                         o.default = j == i;
                     }
-                    t
-                };
-                self.work(move |st| {
+                    s.revisions[1] += 1;
+                    if !s.output_change.enqueue(t) { return Cmd::None; }
+                }
+                self.work(move |st| loop {
+                    let (target, volume_revision) = {
+                        let mut s = st.lock().unwrap();
+                        (s.output_change.pending.take().unwrap(), s.revisions[1])
+                    };
                     sysctl::set_audio_output(&target);
                     let outs = sysctl::audio_outputs();
                     let vol = sysctl::volume();
                     let mut s = st.lock().unwrap();
+                    if s.output_change.pending.is_some() { continue; }
+                    s.output_change.running = false;
                     s.outputs = Some(outs);
-                    s.volume = vol;
+                    if s.revisions[1] == volume_revision { s.volume = vol; }
+                    break;
                 });
             }
             // connecting goes through Windows for now: the row opens the Bluetooth page of Settings
@@ -543,6 +646,10 @@ impl Content for ControlCenter {
     fn draw(&mut self, ui: &mut Ui) -> f32 {
         let arc = self.st.clone();
         let st = arc.lock().unwrap();
+        if let Some((start,dir))=self.transition{
+            let tail=(1.-start.elapsed().as_secs_f32()/0.20).max(0.).powi(3);
+            ui.flow_offset(12.*dir*tail);
+        }
         match self.page {
             Page::Main => self.draw_main(ui, &st),
             Page::Power => self.draw_power(ui, &st),
@@ -574,21 +681,25 @@ impl ControlCenter {
         let title_h = ui.line_h(12.5, 600);
         // a desktop has no panel brightness: the tile then drives the external monitors (DDC/CI)
         let ext = st.monitors.as_ref().and_then(|m| m.first()).map(|m| m.level as f32 / 100.0);
-        for (id, text_id, title, v) in [(ID_BRIGHT, ID_DISPLAY_TEXT, "Display", st.brightness.or(ext)), (ID_VOL, ID_SOUND_TEXT, "Sound", st.volume)] {
+        for (id, text_id, title, v) in [(ID_BRIGHT, ID_DISPLAY_TEXT, "Display", st.brightness.or(ext)), (ID_VOL, ID_SOUND_TEXT, "Sound", st.volume),
+            (ID_MIC, ID_SOUND_TEXT, "Microphone", st.mic)] {
+            if id == ID_MIC && v.is_none() { continue; }
             if id == ID_BRIGHT && v.is_none() && !st.polling[0] && st.monitors.is_some() {
                 continue; // nothing adjustable (a monitor without DDC/CI)
             }
-            let h = 10.0 + title_h + 8.0 + 26.0 + 10.0;
+            let h = 5.0 + title_h + 5.0 + 26.0 + 5.0;
             tile(ui,0.,y,w,h);
             // One material for the title and slider. Keep their actions separate.
-            ui.hit(text_id, 4.0, y + 4.0, w - 8.0, title_h + 12.0);
-            ui.heading(14.,y+10.+title_h/2.,crate::i18n::t(title),14.,None);
-            chevron(ui,w-16.,y+10.+title_h/2.);
-            let sy = y + 10.0 + title_h + 8.0;
+            ui.hit(text_id, 4.0, y, w - 8.0, title_h + 7.0);
+            ui.heading(14.,y+5.+title_h/2.,crate::i18n::t(title),14.,None);
+            chevron(ui,w-16.,y+5.+title_h/2.);
+            let sy = y + 5.0 + title_h + 5.0;
             let ready=v.is_some();
             let v = self.drag.filter(|d| d.0 == id).map(|d| d.1).or(v).unwrap_or(0.0);
             let g = if id == ID_BRIGHT {
                 '\u{E706}'
+            } else if id == ID_MIC {
+                '\u{E720}'
             } else if v <= 0.001 {
                 '\u{E74F}'
             } else if v < 0.34 {
@@ -600,11 +711,29 @@ impl ControlCenter {
             };
             let percent=if ready {format!("{:.0}%",v*100.)} else {"–".to_string()};
             let tw=ui.smooth_label_width(&percent,12.);
-            ui.smooth_label_mid(w-31.-tw,y+10.+title_h/2.,&percent,12.,white(188),None);
+            ui.smooth_label_mid(w-31.-tw,y+5.+title_h/2.,&percent,12.,white(188),None);
             slider(ui, id, 10.0, sy, SLIDER_W, v, g, self.elevation(id));
             y += h+8.;
         }
 
+
+        // Use the same endpoint indices and serialized setter as the Sound page.
+        if let Some(outs) = st.outputs.as_ref().filter(|o| !o.is_empty()) {
+            let count = outs.len().min(MAX_ROWS);
+            let cols = count.min(2);
+            let width = (w - 14.) / cols as f32;
+            for (i, out) in outs.iter().take(count).enumerate() {
+                let x = 7. + (i % cols) as f32 * width;
+                let top = y + (i / cols) as f32 * 33.;
+                let hot = ui.hit(ID_OUT + i as u32, x, top, width, 32.);
+                let bg = if out.default { (36,133,248,198) } else { white(if hot { 46 } else { 22 }) };
+                ui.fill(x+3.,top+1.,width-6.,28.,14.,bg);
+                ui.glyph(x+19.,top+15.,if out.default {'\u{E73E}'} else {'\u{E767}'},13.,white(235));
+                ui.smooth_label_mid(x+31.,top+15.,&out.name,12.,white(245),Some(width-42.));
+            }
+            y += count.div_ceil(cols) as f32 * 33. + 3.;
+        }
+        y = draw_batteries(ui, st, y);
 
         // now playing
         if let Some(m) = &st.media {
@@ -671,12 +800,30 @@ impl ControlCenter {
             let tw=ui.smooth_label_width(label,11.5).min(step-2.);
             ui.smooth_label_mid(x-tw/2.,cy+36.,label,11.5,white(226),Some(step-2.));
         }
-        y+73.
+        y+=73.;
+        if self.offer {
+            for (id,x,label) in [(8101,0.,if zh{"去点 Star"}else{"Star on GitHub"}),(8102,w/2.,if zh{"不再提醒"}else{"Don’t ask again"})]{
+                let hot=ui.hit(id,x,y,w/2.,32.);
+                ui.text_mid(x+10.,y+16.,label,12.,500,white(if hot{255}else{190}),w/2.-12.);
+            }
+            y+=32.;
+        }
+        y
     }
 
     fn draw_power(&mut self, ui: &mut Ui, st: &State) -> f32 {
         let w = ui.w;
         let mut y = header(ui, crate::i18n::t("Power Mode"));
+        if st.pc.is_some()||!st.devices.is_empty(){
+            y=section(ui,y,crate::i18n::t("Batteries"));
+            if let Some(pc)=&st.pc{ui.heading(12.,y+14.,pc,14.,Some(w-24.));y+=30.;}
+            for d in &st.devices{
+                let level=if d.known{format!("{}%",d.level)}else{"–".into()};
+                ui.smooth_label_mid(12.,y+14.,&d.name,13.,white(226),Some(w-84.));
+                ui.smooth_label_mid(w-58.,y+14.,&level,13.,white(245),Some(52.));y+=29.;
+            }
+            y+=8.;
+        }
         for (i, (name, _)) in sysctl::POWER_MODES.iter().enumerate() {
             let g = ['\u{EC0A}', '\u{E83F}', '\u{E945}'][i];
             y += choice_row(ui, ID_PM + i as u32, y, w, g, crate::i18n::t(name), None, self.power == i);
@@ -694,6 +841,11 @@ impl ControlCenter {
         let v = self.drag.filter(|d| d.0 == ID_VOL).map(|d| d.1).or(st.volume).unwrap_or(0.0);
         slider(ui, ID_VOL, 10.0, y, SLIDER_W, v, vol_glyph(v), self.elevation(ID_VOL));
         y += 26.0 + 12.0;
+        if let Some(v)=st.mic{
+            y=section(ui,y,crate::i18n::t("Microphone"));
+            slider(ui,ID_MIC,10.,y,SLIDER_W,v,'\u{E720}',self.elevation(ID_MIC));
+            y+=38.;
+        }
         y = section(ui, y, crate::i18n::t("Output"));
         match &st.outputs {
             None => y += note(ui, y, w, crate::i18n::t("Loading…")),
@@ -758,7 +910,7 @@ impl ControlCenter {
             Some(false) => y += note(ui, y, w, crate::i18n::t("Bluetooth is off.")),
             Some(true) => {
                 y = section(ui, y, crate::i18n::t("My Devices"));
-                let batt = crate::wireless::devices().0;
+                let batt=&st.devices;
                 match &st.bt_devs {
                     None => y += note(ui, y, w, crate::i18n::t("Looking for devices…")),
                     Some(d) if d.is_empty() => y += note(ui, y, w, crate::i18n::t("No paired devices")),
@@ -857,10 +1009,43 @@ fn footer(ui: &mut Ui, y: f32, w: f32, label: &str) -> f32 {
     ry + 28.0
 }
 
-fn tile(ui: &mut Ui, x: f32, y: f32, w: f32, h: f32) {
-    let r = (h*0.5).min(19.);
-    ui.fill(x,y,w,h,r,(7,16,37,48));
-    ui.inset(x,y,w,h,false,false);
+// Keep percentages separate from device names so a long name never hides the level.
+fn draw_batteries(ui: &mut Ui, st: &State, y: f32) -> f32 {
+    let unknown = st.bt_devs.iter().flatten().filter(|d| {
+        st.bt == Some(true) && d.connected &&
+            !st.devices.iter().any(|b| b.name.eq_ignore_ascii_case(&d.name))
+    });
+    let count = usize::from(st.pc.is_some()) + st.devices.len() + unknown.clone().count();
+    if count == 0 { return y; }
+    let cols = count.min(2);
+    let width = (ui.w-12.) / cols as f32;
+    let h = count.div_ceil(cols) as f32 * 30.;
+    ui.hit(ID_ENERGY, 0., y, ui.w, h);
+    let mut i = 0;
+    let mut cell = |name: &str, value: &str, tint| {
+        let x = 6. + (i % cols) as f32 * width;
+        let cy = y + (i / cols) as f32 * 30. + 15.;
+        ui.glyph(x+12.,cy,'\u{E83F}',14.,tint);
+        let tw = ui.smooth_label_width(value,12.);
+        ui.smooth_label_mid(x+25.,cy,name,12.,white(224),Some(width-tw-40.));
+        ui.smooth_label_mid(x+width-tw-7.,cy,value,12.,white(248),Some(tw+2.));
+        i += 1;
+    };
+    if let Some(pc) = &st.pc {
+        let pct = pc.split_whitespace().nth(1).unwrap_or("–");
+        cell("PC",pct,if pc.contains('+') {(132,232,166,255)} else {white(210)});
+    }
+    for d in &st.devices {
+        let text = if d.known {format!("{}%",d.level)} else {"–".to_owned()};
+        let tint = if !d.known {white(145)} else if d.level <= 20 {(255,142,117,255)} else {(132,232,166,255)};
+        cell(&d.name,&text,tint);
+    }
+    for d in unknown { cell(&d.name,"–",white(145)); }
+    y + h + 8.
+}
+
+fn tile(ui: &mut Ui, x: f32, y: f32, w: f32, _h: f32) {
+    ui.fill(x+12.,y-3.,w-24.,0.8,0.4,white(38));
 }
 
 fn chevron(ui:&mut Ui,x:f32,y:f32) {
@@ -923,7 +1108,7 @@ fn toggle(ui: &mut Ui, x: f32, y: f32, w: f32, g: char, title: &str, sub: &str, 
     let cy=y+28.5;
     ui.hit(text_id,x,y,w,57.);
     ui.hit(dot_id,x+4.,y+6.,44.,45.);
-    ui.inset(x,y,w,57.,false,false);
+    if y==0. {ui.fill(x+11.,y+60.,w-22.,0.7,0.35,white(32));}
     let cx=x+26.;
     let active=match dot_id {ID_DARK=>(125,91,235,255),ID_POWER_DOT=>(48,177,105,255),_=>ACCENT4};
     ui.circle(cx,cy,18.,if on {active}else{(14,26,47,90)});
@@ -964,7 +1149,14 @@ fn slider(ui: &mut Ui, id: u32, x: f32, y: f32, w: f32, v: f32, g: char, lift:f3
     }
     let x=left+THUMB;
     let ink=(38,49,67,255);
-    if sun {
+    if id==ID_MIC {
+        ui.fill(x-2.5,cy-7.,5.,9.,2.5,ink);
+        ui.line(x,cy+3.,x,cy+7.,1.4,ink);
+        ui.line(x-3.,cy+7.,x+3.,cy+7.,1.4,ink);
+        let mut p=tiny_skia::PathBuilder::new();
+        p.move_to(x-5.,cy-1.);p.cubic_to(x-5.,cy+6.,x+5.,cy+6.,x+5.,cy-1.);
+        ui.mark(p,ink,1.3);
+    }else if sun {
         let core=2.45+1.5*v+0.45*lift;
         ui.circle(x,cy,core,ink);
         for i in 0..8 {
@@ -1000,6 +1192,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn output_switch_coalesces_requests_and_rejects_late_samples() {
+        let mut change = OutputChange::default();
+        let before = change.snapshot();
+        assert!(change.enqueue("speaker".into()));
+        let during = change.snapshot();
+        assert!(!change.enqueue("monitor".into()));
+        assert!(!change.enqueue("headphones".into()));
+        assert_eq!(change.pending.take().as_deref(), Some("headphones"));
+        change.running = false;
+        assert!(!change.accepts(before));
+        assert!(!change.accepts(during));
+        assert!(change.accepts(change.snapshot()));
+    }
+
+    #[test]
     fn wheel_and_escape_do_not_leak_between_controls() {
         let mut cc=ControlCenter::new();
         cc.page=Page::Display;
@@ -1029,11 +1236,15 @@ mod tests {
             st.saver_tile=Some(false);
             st.brightness=Some(0.7);
             st.volume=Some(0.42);
+            st.mic=Some(0.63);
+            st.pc=Some("PC  86%".to_string());
+            st.devices.push(crate::wireless::Device{id:"bt:1".into(),name:"Buds".into(),kind:crate::wireless::Kind::Headset,level:72,known:true,charging:false,asleep:false});
+            st.outputs=Some(vec![sysctl::AudioOut{id:"preview".into(),name:"Buds".into(),default:true},sysctl::AudioOut{id:"speaker".into(),name:"扬声器 (Realtek Audio)".into(),default:false}]);
             st.media=Some(Media{source:String::new(),buttons:7,liked:None,title:"夜曲".into(),artist:"周杰伦".into(),playing:false,art:None});
         }
         for scale in [1.,1.25,1.5,2.] {
             let (pm,spots)=crate::flyout::control_preview(&mut cc,scale);
-            for id in [ID_BRIGHT,ID_VOL,ID_MIXER,ID_OVERVIEW,ID_STAGE,ID_NOTIFICATIONS,ID_PLAY,ID_POWER_DOT,ID_WIFI_DOT,ID_BT_DOT,ID_SAVER_DOT] {
+            for id in [ID_MIC,ID_OUT,ID_OUT+1,ID_ENERGY,ID_BRIGHT,ID_VOL,ID_MIXER,ID_OVERVIEW,ID_STAGE,ID_NOTIFICATIONS,ID_PLAY,ID_POWER_DOT,ID_WIFI_DOT,ID_BT_DOT,ID_SAVER_DOT] {
                 let hit=spots.iter().find(|s|s.id==id).unwrap();
                 assert!(hit.x>=0. && hit.x+hit.w<=PANEL_W-2.*(PAD+crate::flyout::MARGIN)+0.1);
                 assert_eq!(spots.iter().rev().find(|s| (hit.x+hit.w/2.-s.x).abs()<=s.w && hit.x+hit.w/2.>=s.x &&
@@ -1041,7 +1252,7 @@ mod tests {
             }
             if scale==1.5 {
                 assert!(crate::gfx::save_png("target/cc-tahoe.png",pm.width(),pm.height(),pm.data()));
-                for (id,file) in [(ID_BT_DOT,"hover"),(ID_DARK,"moon"),(ID_DISPLAY_TEXT,"display"),(ID_BRIGHT,"sun"),(ID_VOL,"volume")] {
+                for (id,file) in [(ID_MIC,"mic"),(ID_BT_DOT,"hover"),(ID_DARK,"moon"),(ID_DISPLAY_TEXT,"display"),(ID_BRIGHT,"sun"),(ID_VOL,"volume")] {
                     let s=spots.iter().find(|s|s.id==id).unwrap();
                     let down=ControlCenter::is_slider(id).then_some(id);
                     let x=if id==ID_DARK {s.x+26.}else if down.is_none(){s.x+s.w/2.}else{s.x+THUMB+(s.w-2.*THUMB)*if id==ID_VOL{0.42}else{0.7}};
@@ -1067,6 +1278,31 @@ mod tests {
 
     /// Render every page with this machine's real devices to target/cc_<page>.png
     /// (cargo test --release cc_snapshot -- --ignored --nocapture).
+    #[test]
+    #[ignore]
+    fn home_devices_read_only() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let mut cc = ControlCenter::new();
+        let mut st = cc.st.lock().unwrap();
+        st.mic = sysctl::microphone();
+        st.outputs = Some(sysctl::audio_outputs());
+        st.bt_devs = Some(sysctl::bt_paired());
+        st.devices = crate::wireless::bluetooth();
+        st.bt = Some(true);
+        let outputs = st.outputs.as_ref().unwrap().len();
+        let mic = st.mic.is_some();
+        let connected = st.bt_devs.iter().flatten().filter(|d| d.connected).count();
+        let batteries = st.devices.len();
+        println!("outputs={outputs}, mic={mic}, connected={connected}, bluetooth_levels={batteries}");
+        drop(st);
+        let (_, hits) = crate::flyout::control_preview(&mut cc, 1.25);
+        assert_eq!(hits.iter().any(|h| h.id == ID_MIC), mic);
+        assert_eq!(hits.iter().filter(|h| (ID_OUT..ID_OUT + MAX_ROWS as u32).contains(&h.id)).count(), outputs.min(MAX_ROWS));
+        assert_eq!(hits.iter().any(|h| h.id == ID_ENERGY), connected + batteries > 0);
+    }
+
     #[test]
     #[ignore]
     fn cc_snapshot() {

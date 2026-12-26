@@ -7,6 +7,32 @@ $pkg=SelectPackage $release $env:MD_VERSION
 if (!$pkg -or (SelectPackage $release 'v49.6.0') -or (SelectPackage $release 'v49.10')) {throw 'Ordering'}
 function Reject([scriptblock]$case) {try {& $case} catch {return};throw 'Expected rejection'}
 Reject {VersionOf 'v49.8-beta'}
+function CheckPath($from,$tag,$expected) {
+    $name='MacDock-V'+$tag.Substring(1)+'-Windows-x64.zip'
+    $file=$asset.Clone()
+    $file.name=$name
+    $file.browser_download_url='https://github.com/Yuniuy/MacDock/releases/download/'+$tag+'/'+$name
+    $candidate=@{tag_name=$tag;assets=@($file);draft=$false;prerelease=$false}
+    $chosen=SelectPackage $candidate $from
+    if ([bool]$chosen -ne $expected) {throw "Ordering $from to $tag"}
+    if ($expected) {
+        $file.digest='invalid'
+        Reject {SelectPackage $candidate $from}
+    }
+}
+CheckPath 'v49.7.1' 'v49.8' $true
+CheckPath 'v49.7.1' 'v1.0.0' $false
+CheckPath 'v49.8' 'v1.0.0' $true
+CheckPath 'v49.8.1' 'v1.2.3' $true
+CheckPath 'v49.8' 'v1.0' $false
+CheckPath 'v49.8' 'v0.9.9' $false
+CheckPath 'v49.8' 'v49.7.1' $false
+CheckPath 'v49.8' 'v49.8.1' $true
+CheckPath 'v1.0.0' 'v49.8' $false
+CheckPath 'v1.0.0' 'v1.0.0' $false
+CheckPath 'v1.0.1' 'v1.0.0' $false
+CheckPath 'v1.0.0' 'v1.0.1' $true
+CheckPath 'v1.0.1' 'v2.0.0' $true
 $release.prerelease=$true
 Reject {SelectPackage $release $env:MD_VERSION}
 $release.prerelease=$false

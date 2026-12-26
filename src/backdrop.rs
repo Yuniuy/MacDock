@@ -585,7 +585,7 @@ pub struct Backdrop {
     region: RECT,
 }
 
-pub static PANEL_LIVE: AtomicBool = AtomicBool::new(true);
+pub static PANEL_LIVE: AtomicBool = AtomicBool::new(false);
 pub const PANEL_TIMER: usize = 0x55af;
 
 #[derive(Default)]
@@ -596,14 +596,19 @@ pub struct PanelFeed {
 
 impl PanelFeed {
     pub fn arm(hwnd: HWND) {
-        if PANEL_LIVE.load(Ordering::Relaxed) {
+        if PANEL_LIVE.load(Ordering::Relaxed) && !NO_BORDERLESS.load(Ordering::Relaxed) {
             unsafe { SetTimer(hwnd, PANEL_TIMER, 155, None); }
         }
     }
 
     // Coalesce frame notifications. A static scene only needs a layout check.
     pub fn frame(&mut self, hwnd: HWND, (x,y):(i32,i32), w:u32, h:u32, seed:Option<&Pixmap>) -> Option<Pixmap> {
-        if !PANEL_LIVE.load(Ordering::Relaxed) || unsafe { IsIconic(hwnd).as_bool() } {
+        if !PANEL_LIVE.load(Ordering::Relaxed) || NO_BORDERLESS.load(Ordering::Relaxed) {
+            unsafe { let _ = KillTimer(hwnd, PANEL_TIMER); }
+            self.source = None;
+            return None;
+        }
+        if unsafe { IsIconic(hwnd).as_bool() } {
             self.source = None;
             return None;
         }
@@ -640,7 +645,7 @@ impl Backdrop {
 
     fn create(notify: HWND, primary: bool, panel: bool) -> Option<Backdrop> {
         unsafe {
-            if !GraphicsCaptureSession::IsSupported().ok()? {
+            if !crate::compat::desktop().borderless || NO_BORDERLESS.load(Ordering::Relaxed) || !GraphicsCaptureSession::IsSupported().ok()? {
                 return None;
             }
             let notify = notify.0 as isize;

@@ -1,0 +1,7 @@
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <powershell-file path="MacDock.Update.ps1"><authenticode-sign/></powershell-file>
+    <powershell-file path="Build-IconTool.ps1"><authenticode-sign/></powershell-file>
+    <powershell-file path="Set-DockIcon.ps1"><authenticode-sign/></powershell-file>
+  </zip-file>
+</artifact-configuration>

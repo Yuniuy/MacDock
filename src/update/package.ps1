@@ -9,7 +9,12 @@ function VersionOf([string]$tag) {
 function SelectPackage($release,$current) {
     $tag=$release.tag_name
     if ($release.draft -ne $false -or $release.prerelease -ne $false) {throw 'Not stable'}
-    if ((VersionOf $tag) -le (VersionOf $current)) {return}
+    $next=VersionOf $tag
+    $from=VersionOf $current
+    # v49.8.x is the bridge. A user may miss v1.0.0 while offline.
+    if ($from.Major -eq 49 -and $from.Minor -eq 8 -and $next.Major -eq 1) {
+        if ($tag -cnotmatch '\Av1\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') {return}
+    } elseif ($next -le $from -or ($from.Major -lt 49 -and $next.Major -eq 49)) {return}
     $name='MacDock-V'+$tag.Substring(1)+'-Windows-x64.zip'
     $url='https://github.com/Yuniuy/MacDock/releases/download/'+$tag+'/'+$name
     $files=@($release.assets | Where-Object {$_.name -ceq $name})

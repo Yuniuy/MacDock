@@ -20,6 +20,7 @@ use crate::{push, Ev};
 pub enum Key {
     Stage,
     StageSidebar,
+    StageIconsOnly,
     IconSize,
     Magnify,
     AutoHide,
@@ -220,6 +221,7 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
             return changed;
         }
         Key::StageSidebar => Some(&mut c.stage_sidebar),
+        Key::StageIconsOnly => Some(&mut c.stage_icons_only),
         Key::Stage => Some(&mut c.stage_manager),
         Key::AutoHide => Some(&mut c.auto_hide),
         Key::Recents => Some(&mut c.show_recents),
@@ -401,6 +403,7 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
             let mut group=vec![S(Stage,"Stage Manager")];
             if c.stage_manager {
                 group.push(S(StageSidebar,"Show recent apps on the left"));
+                group.push(S(StageIconsOnly,"Use icons and titles instead of live previews"));
                 group.push(Row::Note(if c.stage_sidebar{"The sidebar steps aside for overlapping windows. Scroll to browse groups."}else{"Move to the middle of the left edge to reveal window groups."}));
             }
             v.push(("Window groups",group));
@@ -707,6 +710,7 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::DockGap => c.dock_gap,
         Key::Snow => EFFECTS.iter().position(|x| *x == c.precipitation).unwrap_or(0) as f64,
         Key::StageSidebar => b(c.stage_sidebar),
+        Key::StageIconsOnly => b(c.stage_icons_only),
         Key::Stage => b(c.stage_manager),
         Key::AutoHide => b(c.auto_hide),
         Key::Recents => b(c.show_recents),
@@ -744,8 +748,9 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 51] = [
+const ALL: [Key; 52] = [
     Key::StageSidebar,
+    Key::StageIconsOnly,
     Key::Stage,
     Key::IconSize, Key::Magnify, Key::AutoHide, Key::Recents, Key::WindowFan, Key::Downloads, Key::Batteries, Key::Tiles, Key::Badges,
     Key::HideTaskbar, Key::MenuBar, Key::Widgets, Key::Switcher, Key::ThisScreen, Key::PerWindow, Key::AltBacktick, Key::WinSpotlight, Key::SpotlightHotkey, Key::BatteryPct, Key::AiUsage, Key::ClaudeOAuth,
@@ -1236,7 +1241,7 @@ mod tests {
         let mut c=Config::default();
         c.stage_manager=true; c.menu_bar=true; c.ai_usage=true; c.app_switcher=true;
         let mut seen=Vec::new();
-        for (page,count) in [12,7,3,7].into_iter().enumerate(){
+        for (page,count) in [12,7,4,7].into_iter().enumerate(){
             let before=seen.len();
             for (_,rows) in pane_groups(page,&c){
                 for row in rows{
@@ -1254,13 +1259,13 @@ mod tests {
             }
             assert_eq!(seen.len()-before,count);
         }
-        assert_eq!(seen.len(),29);
+        assert_eq!(seen.len(),30);
         for key in [Key::Stage,Key::MenuBar,Key::AiUsage,Key::Switcher]{
             apply(&mut c,key,0.);
         }
         for page in 0..4{
             for (_,rows) in pane_groups(page,&c){
-                assert!(!rows.iter().any(|r|matches!(r,Row::Switch(Key::StageSidebar|Key::BatteryPct|Key::AiUsage|Key::ClaudeOAuth|Key::TrayIcons|Key::MenuBarFullscreen|Key::AltBacktick|Key::PerWindow|Key::ThisScreen,_))));
+                assert!(!rows.iter().any(|r|matches!(r,Row::Switch(Key::StageSidebar|Key::StageIconsOnly|Key::BatteryPct|Key::AiUsage|Key::ClaudeOAuth|Key::TrayIcons|Key::MenuBarFullscreen|Key::AltBacktick|Key::PerWindow|Key::ThisScreen,_))));
             }
         }
     }

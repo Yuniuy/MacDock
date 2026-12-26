@@ -517,6 +517,7 @@ impl App {
                 let c = self.dock.config().clone();
                 match k {
                     Key::StageSidebar => stage::set_sidebar(c.stage_sidebar),
+                    Key::StageIconsOnly => stage::set_icons_only(c.stage_icons_only),
                     Key::Stage => {
                         if c.stage_manager!=stage::enabled(){stage::toggle();}
                         if c.stage_manager!=stage::enabled(){self.dock.update_config(|cfg|cfg.stage_manager=stage::enabled());}
@@ -1122,7 +1123,8 @@ fn main() {
     }
     stage::recover();
     menubar::heal_login();
-    let cfg = Config::load();
+    let mut cfg = Config::load();
+    stage::recover_interrupted(&mut cfg);
     i18n::set(&cfg.language);
     gfx::load_fonts();
     gfx::set_interface_font(&cfg.interface_font);
@@ -1189,6 +1191,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
 
     hang::watch(hwnd);
     update::start(app.dock.cfg.update_check);
+    stage::set_icons_only(app.dock.cfg.stage_icons_only);
     stage::set_sidebar(app.dock.cfg.stage_sidebar);
     if app.dock.cfg.stage_manager || std::env::args_os().any(|a|a=="--stage") {
         stage::startup();

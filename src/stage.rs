@@ -1,6 +1,12 @@
 //! Event-driven Stage Manager. The collapsed edge has no timer, thumbnail or retained bitmap.
 //! Only ordinary, user-restorable top-level windows are ever minimized.
 use crate::{display, gfx, shell};
+#[cfg(test)]
+#[path = "stage_desktop.rs"]
+mod test_desktop;
+#[path = "stage_guard.rs"]
+mod guard;
+pub(crate) use guard::recover_interrupted;
 use windows::core::w;
 use windows::Win32::Foundation::{BOOL, COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::*;
@@ -104,7 +110,22 @@ pub fn geometry(h:HWND,msg:u32,wp:usize)->bool{
     cancel(h,GEOMETRY);
     true
 }
-thread_local! {static SIDEBAR:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+thread_local! {
+    static SIDEBAR:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+    static ICONS_ONLY:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+}
+pub fn set_icons_only(on:bool){
+    if ICONS_ONLY.replace(on)==on{return;}
+    RAILS.with(|v|{
+        let Ok(mut rails)=v.try_borrow_mut() else{return};
+        for rail in rails.iter_mut(){
+            rail.thumbs.clear();
+            if !on {rail.probe=guard::Probe::default();}
+            if rail.open {rail.paint();}
+        }
+    });
+    if enabled(){stage_diagnostics();}
+}
 pub fn set_sidebar(on:bool){
     SIDEBAR.set(on);
     track_geometry(on && enabled());
@@ -241,11 +262,14 @@ struct Thumb(isize);
 impl Drop for Thumb{fn drop(&mut self){unsafe{let _=DwmUnregisterThumbnail(self.0);}}}
 impl Thumb {
     fn new(host:HWND,e:&Entry)->Option<Self>{
-        e.id.valid().then(||unsafe{DwmRegisterThumbnail(host,e.id.0).ok().map(Self)}).flatten()
+        if ICONS_ONLY.get() || !e.id.valid() || host==e.id.0 || width(e.bounds)<=0 || height(e.bounds)<=0{return None;}
+        let t=unsafe{DwmRegisterThumbnail(host,e.id.0)}.ok().filter(|&n|n!=0).map(Self)?;
+        e.id.valid().then_some(t)
     }
-    fn show(&self,r:RECT,opacity:u8){
+    fn show(&self,r:RECT,opacity:u8)->bool{
+        if width(r)<1 || height(r)<1{return false;}
         let props=DWM_THUMBNAIL_PROPERTIES{dwFlags:13,rcDestination:r,opacity,fVisible:true.into(),..Default::default()};
-        unsafe{let _=DwmUpdateThumbnailProperties(self.0,&props);}
+        unsafe{DwmUpdateThumbnailProperties(self.0,&props).is_ok()}
     }
 }
 fn tween(a:RECT,b:RECT,t:f32)->RECT{
@@ -255,84 +279,8 @@ fn tween(a:RECT,b:RECT,t:f32)->RECT{
     let m=|x,y| (x as f32+(y-x) as f32*k).round() as i32;
     rect(m(a.left,b.left),m(a.top,b.top),m(width(a),width(b)),m(height(a),height(b)))
 }
-// Perspective is sampled from compositor-owned pixels. No CPU screenshot,
- // extra capture session or full-screen graphics device for this effect.
+// Only public DWM thumbnails. Never call a private dwmapi ordinal on first hover.
 const BANDS:usize=14;
-use windows::Win32::Graphics::DirectComposition::*;
-use windows::core::{Interface,PCSTR,HRESULT};
-type CreatePreview=unsafe extern "system" fn(HWND,HWND,u32,*const DWM_THUMBNAIL_PROPERTIES,
-    *mut std::ffi::c_void,*mut *mut std::ffi::c_void,*mut isize)->HRESULT;
-
-struct Scene{
-    dev:IDCompositionDesktopDevice,
-    _target:IDCompositionTarget,
-    root:IDCompositionVisual,
-    create:CreatePreview,
-}
-impl Scene{
-    // Optional Windows compositor extension. The ordinary live DWM path remains
-    // available without a composition target or this export.
-    unsafe fn new(host:HWND)->Option<Self>{
-        let lib=GetModuleHandleW(w!("dwmapi.dll")).ok()?;
-        let proc=windows::Win32::System::LibraryLoader::GetProcAddress(lib,PCSTR(147usize as *const u8))?;
-        let create=std::mem::transmute::<_,CreatePreview>(proc);
-        let dev:IDCompositionDesktopDevice=DCompositionCreateDevice2(None).ok()?;
-        let target=dev.CreateTargetForHwnd(host,true).ok()?;
-        let root:IDCompositionVisual=dev.CreateVisual().ok()?.cast().ok()?;
-        target.SetRoot(&root).ok()?;
-        dev.Commit().ok()?;
-        Some(Self{dev,_target:target,root,create})
-    }
-    unsafe fn attach(&self,host:HWND,e:&Entry)->Option<Fan>{
-        let mut raw=std::ptr::null_mut();
-        let mut handle=0;
-        let (w,h)=(width(e.bounds),height(e.bounds));
-        let props=DWM_THUMBNAIL_PROPERTIES{dwFlags:13,rcDestination:rect(0,0,w,h),opacity:255,fVisible:true.into(),..Default::default()};
-        (self.create)(host,e.id.0,2,&props,self.dev.as_raw(),&mut raw,&mut handle).ok().ok()?;
-        let thumb=Thumb(handle);
-        if raw.is_null(){return None;}
-        let content=IDCompositionVisual::from_raw(raw);
-        let layer:IDCompositionVisual=self.dev.CreateVisual().ok()?.cast().ok()?;
-        layer.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR).ok()?;
-        layer.SetBorderMode(DCOMPOSITION_BORDER_MODE_SOFT).ok()?;
-        let clip=self.dev.CreateRectangleClip().ok()?;
-        clip.SetLeft2(0.).ok()?;clip.SetTop2(0.).ok()?;
-        clip.SetRight2(w as f32).ok()?;clip.SetBottom2(h as f32).ok()?;
-        let r=w.min(h) as f32*0.052;
-        clip.SetTopLeftRadiusX2(r).ok()?;clip.SetTopLeftRadiusY2(r).ok()?;
-        clip.SetTopRightRadiusX2(r).ok()?;clip.SetTopRightRadiusY2(r).ok()?;
-        clip.SetBottomLeftRadiusX2(r).ok()?;clip.SetBottomLeftRadiusY2(r).ok()?;
-        clip.SetBottomRightRadiusX2(r).ok()?;clip.SetBottomRightRadiusY2(r).ok()?;
-        let inside:IDCompositionVisual=self.dev.CreateVisual().ok()?.cast().ok()?;
-        inside.SetClip(&clip).ok()?;
-        inside.AddVisual(&content,true,None).ok()?;
-        layer.AddVisual(&inside,true,None).ok()?;
-        let matrix=self.dev.CreateMatrixTransform3D().ok()?;
-        let group=self.dev.CreateEffectGroup().ok()?;
-        group.SetTransform3D(&matrix).ok()?;
-        layer.SetEffect(&group).ok()?;
-        self.root.AddVisual(&layer,true,None).ok()?;
-        Some(Fan{parts:vec![thumb],source:(w,h),last:None,plane:Some(Plane{root:self.root.clone(),layer,matrix,group})})
-    }
-}
-struct Plane{root:IDCompositionVisual,layer:IDCompositionVisual,matrix:IDCompositionMatrixTransform3D,group:IDCompositionEffectGroup}
-impl Drop for Plane{fn drop(&mut self){unsafe{let _=self.root.RemoveVisual(&self.layer);}}}
-impl Plane{
-    unsafe fn place(&self,r:RECT,size:(i32,i32),slope:f32,depth:f32,alpha:f32)->windows::core::Result<()>{
-        let (w,h)=(size.0 as f32,size.1 as f32);
-        let q=1./(1.-depth);
-        let top=r.top as f32-slope;
-        let far=r.top as f32+slope+height(r) as f32*depth*0.5;
-        let m=&self.matrix;
-        m.SetMatrixElement2(0,0,(r.right as f32*q-r.left as f32)/w)?;
-        m.SetMatrixElement2(0,1,(far*q-top)/w)?;
-        m.SetMatrixElement2(0,3,(q-1.)/w)?;
-        m.SetMatrixElement2(1,1,height(r) as f32/h)?;
-        m.SetMatrixElement2(3,0,r.left as f32)?;
-        m.SetMatrixElement2(3,1,top)?;
-        self.group.SetOpacity2(alpha)
-    }
-}
 #[derive(Default)]
 struct Scroll{at:f32,goal:f32,velocity:f32}
 impl Scroll{
@@ -351,35 +299,59 @@ impl Scroll{
     }
 }
 
-struct Fan { plane:Option<Plane>, parts:Vec<Thumb>, source:(i32,i32), last:Option<(RECT,u8,u8)> }
+/// A failed registration still occupies its original slot. The DWM handle and
+/// source identity always move together, even if another window closes mid-frame.
+struct Fan {id:Id,parts:Vec<Thumb>,source:(i32,i32),last:Option<(RECT,u8,u8)>}
 impl Fan {
-    fn new(host:HWND,e:&Entry,wide:bool)->Option<Self>{
-        let first=Thumb::new(host,e)?;
-        let sz=unsafe{DwmQueryThumbnailSourceSize(first.0)}.ok();
-        let mut parts=vec![first];
-        let source=sz.map_or((0,0),|s|(s.cx,s.cy));
-        // Landscape keeps one continuous live surface. Slicing resamples each strip
-        // independently and breaks the baselines of text and thin lines.
-        if !wide && source.0>=120 && source.1>=60 {
+    fn new(host:HWND,e:&Entry,wide:bool)->Self{
+        let mut fan=Self{id:e.id,parts:vec![],source:(0,0),last:None};
+        let Some(first)=Thumb::new(host,e) else{return fan};
+        let source=unsafe{DwmQueryThumbnailSourceSize(first.0)}.ok();
+        fan.source=source.map_or((0,0),|s|(s.cx,s.cy));
+        fan.parts.push(first);
+        // Use a continuous live DWM surface for landscape. Preserve the
+        // perspective bands on portrait monitors when the source permits it.
+        if !wide && fan.source.0>=120 && fan.source.1>=60 {
             for _ in 1..BANDS{
-                if let Some(t)=Thumb::new(host,e){parts.push(t)}else{parts.truncate(1);break;}
+                if let Some(t)=Thumb::new(host,e){fan.parts.push(t)}else{fan.parts.truncate(1);break;}
             }
         }
-        Some(Self{parts,source,last:None,plane:None})
+        fan
     }
-    fn show(&mut self,r:RECT,lean:f32,opacity:u8){
+    fn show(&mut self,r:RECT,lean:f32,opacity:u8)->bool{
+        if self.parts.is_empty(){return false;}
+        if !self.id.valid(){self.parts.clear();return false;}
         let key=(r,(lean*255.).round() as u8,opacity);
-        if self.last==Some(key){return;}
-        self.last=Some(key);
-        if self.parts.len()==1 {self.parts[0].show(r,opacity);return;}
-        for (i,t) in self.parts.iter().enumerate(){
-            let (src,dst)=band(r,self.source,i,lean);
-            let p=DWM_THUMBNAIL_PROPERTIES{dwFlags:15,rcDestination:dst,rcSource:src,
-                opacity,fVisible:true.into(),..Default::default()};
-            unsafe{let _=DwmUpdateThumbnailProperties(t.0,&p);}
-        }
+        if self.last==Some(key){return true;}
+        let ok=if self.parts.len()==1{
+            self.parts[0].show(r,opacity)
+        }else{
+            self.parts.iter().enumerate().all(|(i,t)|{
+                let (src,dst)=band(r,self.source,i,lean);
+                if width(src)<=0 || height(src)<=0 || width(dst)<=0 || height(dst)<=0{return false;}
+                let p=DWM_THUMBNAIL_PROPERTIES{dwFlags:15,rcDestination:dst,rcSource:src,
+                    opacity,fVisible:true.into(),..Default::default()};
+                unsafe{DwmUpdateThumbnailProperties(t.0,&p).is_ok()}
+            })
+        };
+        if ok{self.last=Some(key);}else{self.parts.clear();self.last=None;}
+        ok
     }
 }
+fn sync_previews(thumbs:&mut Vec<Fan>,host:HWND,entries:&[Group],wide:bool){
+    let visible=entries.iter().filter_map(|group|group.first());
+    if thumbs.iter().map(|t|t.id).eq(visible.clone().map(|e|e.id)){return;}
+    let mut old=std::mem::take(thumbs);
+    thumbs.reserve(entries.len());
+    for e in visible{
+        let fan=match old.iter().position(|t|t.id==e.id){
+            Some(i)=>old.swap_remove(i),
+            None=>Fan::new(host,e,wide),
+        };
+        thumbs.push(fan);
+    }
+}
+
 fn band(r:RECT,size:(i32,i32),i:usize,lean:f32)->(RECT,RECT){
     let edge=|j:usize|{
         let f=j as f32/BANDS as f32;
@@ -453,7 +425,7 @@ struct Flight{
 impl Drop for Flight{fn drop(&mut self){self.still=None;self.tracks.clear();unsafe{let _=DestroyWindow(self.host);}}}
 impl Flight{
     fn sweep(s:RECT,group:&Group,back:bool)->Option<Self>{
-        if !crate::flyout::motion(){return None;}
+        if ICONS_ONLY.get() || !crate::flyout::motion(){return None;}
         let mut f=Self::host(s)?;
         for e in group.iter().rev().take(6){
             let Some(t)=Thumb::new(f.host,e) else{continue;};
@@ -469,7 +441,7 @@ impl Flight{
         Some(f)
     }
     fn start(s:RECT,from:RECT,to:RECT,out:Option<&Entry>,incoming:&Entry)->Option<Self>{
-        if !crate::flyout::motion() {return None;}
+        if ICONS_ONLY.get() || !crate::flyout::motion() {return None;}
         unsafe{
             let mut f=Self::host(s)?;
             let host=f.host;
@@ -569,11 +541,12 @@ impl RowMotion{
     }
 }
 struct Rail{
-    shell:shell::Shell,first:usize,full_owner:Option<Id>,expanded:bool,spread:Spring,flat:bool,scene:Option<Scene>,scroll:Scroll,
+    shell:shell::Shell,first:usize,full_owner:Option<Id>,expanded:bool,spread:Spring,scroll:Scroll,
     host:HWND, overlay:Option<HWND>, badge_buf:Option<gfx::Surface>, screen:RECT, scale:f32, area:RECT, groups:Vec<Group>, thumbs:Vec<Fan>,
     rows:RowMotion,scratch:Option<gfx::Surface>,
     reveal:Spring, lift:[Spring;LIMIT], tick:Instant, closing:bool,
-    icons:Vec<(Id,Option<tiny_skia::Pixmap>)>,sources:Vec<Id>,page:usize,visible:usize,hot:Option<usize>,drag:Option<(Id,POINT)>,
+    icons:Vec<(Id,Option<tiny_skia::Pixmap>)>,page:usize,visible:usize,hot:Option<usize>,drag:Option<(Id,POINT)>,
+    probe:guard::Probe,
     peek:Option<Id>,open:bool,blocked:bool,engaged:bool,flight:Option<Flight>,follow:Option<Id>,
 }
 impl Drop for Rail{
@@ -600,6 +573,7 @@ fn timer(h:HWND,id:usize,ms:u32){unsafe{SetTimer(h,id,ms,None);}}
 fn cancel(h:HWND,id:usize){unsafe{let _=KillTimer(h,id);}}
 impl Rail {
     fn new(d:display::Display)->Option<Self>{
+        if !d.scale.is_finite() || d.scale<=0. || width(d.rect)<64 || height(d.rect)<64{return None;}
         unsafe{
             let class=w!("MacDockStageEdge");
             let instance=GetModuleHandleW(None).ok()?;
@@ -608,8 +582,8 @@ impl Rail {
             RegisterClassW(&wc);
             let host=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_LAYERED,class,
                 w!("台前调度"),WS_POPUP,0,0,1,1,None,None,instance,None).ok()?;
-            let mut r=Self{shell:shell::Shell::default(),first:0,full_owner:None,expanded:false,spread:Spring::default(),flat:false,scene:None,scroll:Scroll::default(),host,overlay:None,badge_buf:None,screen:d.rect,area:d.rect,scale:(d.scale as f32).clamp(0.8,2.5),groups:vec![],
-                thumbs:vec![],rows:RowMotion::default(),scratch:None,reveal:Spring::default(),lift:Default::default(),tick:Instant::now(),closing:false,icons:vec![],sources:vec![],page:0,visible:0,hot:None,drag:None,peek:None,open:false,blocked:false,engaged:false,flight:None,follow:None};
+            let mut r=Self{probe:guard::Probe::default(),shell:shell::Shell::default(),first:0,full_owner:None,expanded:false,spread:Spring::default(),scroll:Scroll::default(),host,overlay:None,badge_buf:None,screen:d.rect,area:d.rect,scale:(d.scale as f32).clamp(0.8,2.5),groups:vec![],
+                thumbs:vec![],rows:RowMotion::default(),scratch:None,reveal:Spring::default(),lift:Default::default(),tick:Instant::now(),closing:false,icons:vec![],page:0,visible:0,hot:None,drag:None,peek:None,open:false,blocked:false,engaged:false,flight:None,follow:None};
             r.collapse();
             Some(r)
         }
@@ -617,7 +591,7 @@ impl Rail {
     fn px(&self,v:f32)->i32{(self.scale*v).round() as i32}
     fn collapse(&mut self){
         if let Some(o)=self.overlay.take(){unsafe{let _=DestroyWindow(o);}}
-        self.thumbs.clear();self.scene=None;self.scroll=Scroll::default();self.badge_buf=None;self.spread=Spring::default();self.expanded=false;self.open=false;self.hot=None;self.drag=None;self.icons.clear();self.sources.clear();self.page=0;
+        self.thumbs.clear();self.visible=0;self.first=0;self.scroll=Scroll::default();self.badge_buf=None;self.spread=Spring::default();self.expanded=false;self.open=false;self.hot=None;self.drag=None;self.icons.clear();self.page=0;
         self.scratch=None;
         self.rows=RowMotion::default();self.reveal=Spring::default();self.lift=Default::default();self.closing=false;
         for t in [CLOSE,EDGE,REVEAL]{cancel(self.host,t);}
@@ -655,7 +629,10 @@ impl Rail {
     }
 
     fn pending(&self)->Option<Id>{self.flight.as_ref()?.pending.map(|v|v.0)}
-    fn base(&self)->usize{usize::from(self.engaged && self.groups.first().is_some_and(|g|self.pending()==Some(g[0].id) || !g[0].id.marked()))}
+    fn base(&self)->usize{
+        usize::from(self.engaged && self.groups.first().and_then(|g|g.first())
+            .is_some_and(|e|self.pending()==Some(e.id) || !e.id.marked()))
+    }
     fn available(&self)->usize{self.groups.len()-self.base()}
     // Keep the large host and its DWM surfaces until the return actually settles.
     fn arc(&self)->bool{self.wide() && (self.expanded || self.spread.v>0.)}
@@ -706,7 +683,7 @@ impl Rail {
         if self.room(){
             let dirty=!self.open || self.closing || self.expanded || self.hot.is_some() ||
                 self.page!=0 || self.first!=self.base() ||
-                !self.sources.iter().copied().eq(self.groups.iter().skip(self.base())
+                !self.thumbs.iter().map(|t|t.id).eq(self.groups.iter().skip(self.base())
                     .take(self.compact_count()).map(|g|g[0].id));
             if !dirty{return;}
             self.fold();self.closing=false;
@@ -796,6 +773,9 @@ impl Rail {
         if self.blocked{return;}
         self.scan();
         if self.pending().is_none() && self.groups.first().is_some_and(|g|g[0].id.0==unsafe{GetForegroundWindow()}){self.apply(false);}
+        self.unfold();
+    }
+    fn unfold(&mut self){
         self.spread=Spring::default();self.expanded=false;self.closing=false;
         self.open=true;
         self.page=0;
@@ -836,16 +816,16 @@ impl Rail {
     fn paint(&mut self){
         if !self.open {return;}
         use crate::overview::{panel,label};
-        let base=self.base();self.first=base;let count=self.groups.len()-base;
+        self.groups.retain(|g|!g.is_empty());
+        let base=self.base();self.first=base;let count=self.groups.len().saturating_sub(base);
         let max=if self.wide(){
-            if !self.flat && self.scene.is_none() && count>0{self.scene=unsafe{Scene::new(self.host)};self.flat=self.scene.is_none();}
             let end=count.saturating_sub(1) as f32;
             self.scroll.goal=self.scroll.goal.clamp(0.,end);
             self.scroll.at=self.scroll.at.clamp(0.,end);
             self.page=(self.scroll.at.round() as usize).saturating_sub(2);
             if self.arc(){LIMIT}else{self.compact_count()}
         }else{((height(self.screen)-self.px(164.))/self.pitch()).clamp(1,4) as usize};
-        self.visible=count.min(max);
+        self.visible=count.min(max).min(LIMIT);
         self.page=self.page.min(count.saturating_sub(self.visible));
         let entries=&self.groups[base+self.page..base+self.page+self.visible];
         let ids=std::array::from_fn(|i|entries.get(i).map(|g|g[0].id));
@@ -854,27 +834,10 @@ impl Rail {
         let was_moving=self.rows.start.is_some();
         self.rows.update(ids,Instant::now(),glide,&mut self.lift);
         if !was_moving && self.rows.start.is_some(){timer(self.host,REVEAL,15);}
-        if !self.sources.iter().copied().eq(entries.iter().map(|g|g[0].id)){
-            let mut i=self.sources.len();
-            while i>0 {
-                i-=1;
-                if !entries.iter().any(|g|g[0].id==self.sources[i]) {
-                    self.sources.remove(i);
-                    self.thumbs.remove(i);
-                }
-            }
-            for (i,g) in entries.iter().enumerate() {
-                if let Some(j)=self.sources.iter().position(|&id|id==g[0].id) {
-                    if i<self.sources.len() {self.sources.swap(i,j);self.thumbs.swap(i,j);}
-                } else if let Some(t)=self.scene.as_ref().and_then(|c|unsafe{c.attach(self.host,&g[0])})
-                    .or_else(||Fan::new(self.host,&g[0],self.wide())){
-                    self.sources.push(g[0].id);
-                    self.thumbs.push(t);
-                }
-            }
-        }
-        self.icons.retain(|(id,_)|entries.iter().any(|g|g[0].id==*id));
         let wide=self.wide();
+        let _probe=self.probe.begin(!entries.is_empty() && !ICONS_ONLY.get());
+        sync_previews(&mut self.thumbs,self.host,entries,wide);
+        self.icons.retain(|(id,_)|entries.iter().any(|g|g[0].id==*id));
         let side=self.px(if wide{(44.*self.unit()).clamp(36.,50.)}else{24.});
         for g in entries {
             let id=g[0].id;
@@ -900,12 +863,9 @@ impl Rail {
                     Some(out)
                 });
             }
-            if wide && pix.is_none(){
-                if let (Some(path),_)=shell::Shell::default().process_info(id.1){
-                    pix=shell::icon(&path,side as u32).filter(|p|p.width()==side as u32 && p.height()==side as u32);
-                }
-            }
-            self.icons.push((id,pix));
+            // Do not synchronously invoke a third-party shell extension on edge hover.
+            // A letter and title remain useful when the HICON is missing or expired.
+            self.icons.push((id,pix.or_else(||gfx::monogram(&g[0].title,size))));
         }
         let h=if self.arc(){self.arc_h()}else{self.pitch()*self.visible.max(1) as i32};
         let w=if self.arc(){(564.*self.arc_scale()).ceil() as i32}else{self.compact_width()};
@@ -944,12 +904,9 @@ impl Rail {
             let z=self.lift[i].v;
             let active=i+self.page==0;
             let lean=if wide{1.-0.58*z}else{1.-0.88*z};
-            let fan=self.sources.iter().position(|&id|id==e.id);
-            let projected=fan.is_some_and(|j|self.thumbs[j].plane.is_some());
-            let compact_d=(self.page+i) as f32+self.rows.offset[i]-(self.compact_count() as f32-1.)*0.5;
-            let dist=if self.arc(){compact_d+(self.distance(i)-compact_d)*self.spread.v}else{compact_d};
-            let tilt=if projected{-dist.clamp(-1.6,1.6)*(4.5+4.*self.spread.v)*self.arc_scale()*lean}else{0.};
-            let depth=if projected{(0.115+0.045*dist.abs().min(2.))*lean}else{0.};
+            // One continuous surface keeps window text sharp during the scale and slide.
+            let tilt=0.0_f32;
+            let depth=0.0_f32;
             let reveal=(self.reveal.v*(1.+0.07*i as f32)-0.07*i as f32).clamp(0.,1.);
             let reveal=if self.arc(){
                 let start=if i+self.page<self.compact_count(){1.}else{0.};
@@ -1005,15 +962,21 @@ impl Rail {
                 panel(&mut pm,rect(bx-badge/2,by-badge/2,badge,badge),8.*u,[35,46,68,a(235.)]);
                 if reveal>0.8{label(&mut pm,&g.len().to_string(),bx,by,self.px(10.),badge);}
             }
-            if let Some(t)=fan.map(|j|&mut self.thumbs[j]){
-                if let Some(plane)=&t.plane{
-                    unsafe{let _=plane.place(dest,t.source,tilt,depth,reveal);}
-                }else{
-                let live=if wide && tw>16 && th>16 {
-                    let pad=(2.*u).round().min(5.) as i32;
-                    rect(dest.left+pad,dest.top+pad,tw-2*pad,th-2*pad)
-                }else{dest};
-                t.show(live,lean,a(if active || wide{255.}else{228.+27.*z}));}
+            let live=if wide && tw>16 && th>16 {
+                let pad=(2.*u).round().min(5.) as i32;
+                rect(dest.left+pad,dest.top+pad,tw-2*pad,th-2*pad)
+            }else{dest};
+            let rendered=self.thumbs.get_mut(i).filter(|t|t.id==e.id)
+                .is_some_and(|t|t.show(live,lean,a(if active || wide{255.}else{228.+27.*z})));
+            if !rendered && reveal>0.08{
+                // Hung/closed windows, inaccessible DWM thumbnails and the
+                // icons-only compatibility setting all share the same card.
+                let mid=(dest.left+dest.right)/2;
+                let cy=(dest.top+dest.bottom)/2;
+                panel(&mut pm,dest,(th.min(tw) as f32*0.12).min(14.*u),[51,68,97,a(250.)]);
+                if reveal>0.6 && th>self.px(25.) && tw>self.px(36.){
+                    label(&mut pm,&e.title,mid,cy,self.px(if wide{12.}else{10.}),tw-self.px(12.));
+                }
             }
             if wide {
                 let y=dest.bottom-tilt.round() as i32-side*3/4;
@@ -1049,10 +1012,6 @@ impl Rail {
             b.present(o,self.area.left,self.area.top);
             self.badge_buf=Some(b);
             unsafe{if !IsWindowVisible(o).as_bool(){let _=ShowWindow(o,SW_SHOWNOACTIVATE);}}
-        }
-        if self.scene.as_ref().is_some_and(|c|unsafe{c.dev.Commit().is_err()}){
-            self.flat=true;self.thumbs.clear();self.sources.clear();self.scene=None;
-            self.paint();return;
         }
         if self.rows.start.is_some() || self.spread.speed!=0. || self.scroll.velocity!=0. || self.reveal.speed!=0. || self.lift.iter().any(|l|l.speed!=0.) {self.scratch=Some(sf);}
         unsafe{let _=ShowWindow(self.host,SW_SHOWNOACTIVATE);}
@@ -1184,6 +1143,7 @@ impl Rail {
         if !id.valid() || self.blocked || !unsafe{eligible(id.0)}{return;}
         // A modal dialog, close or external restore may have arrived during a drag.
         if self.groups.iter().flatten().any(|e|!e.id.valid()) {self.show();return;}
+        if slot>=LIMIT || slot>=self.visible{return;}
         let from=self.slot(slot);
         let to=self.return_slot();
         let offset=|r:RECT|rect(r.left,r.top+self.area.top-self.screen.top,width(r),height(r));
@@ -1219,9 +1179,9 @@ impl Rail {
             self.hot=None;self.sync_sidebar();
         }
     }
-    fn event(&mut self,msg:u32,wp:usize){
+    fn event(&mut self,msg:u32,wp:usize){ self.event_at(msg,wp,cursor()); }
+    fn event_at(&mut self,msg:u32,wp:usize,p:POINT){
         if self.blocked{return;}
-        let p=cursor();
         match msg{
             WALLPAPER if wp==SERIAL.load(Ordering::Relaxed) && crate::is_desktop(unsafe{GetForegroundWindow()})
                 && !crate::desktop_slide::active() && !crate::desktop_raised() && !crate::overview::awake()=>{
@@ -1318,7 +1278,10 @@ impl Rail {
     }
 }
 pub fn event(h:HWND,msg:u32,wp:usize){
-    RAILS.with(|v|if let Some(r)=v.borrow_mut().iter_mut().find(|r|r.host==h){r.event(msg,wp);});
+    RAILS.with(|v|{
+        let Ok(mut rails)=v.try_borrow_mut() else{return};
+        if let Some(r)=rails.iter_mut().find(|r|r.host==h){r.event(msg,wp);}
+    });
 }
 pub fn off(){
     if !enabled(){return;}
@@ -1330,13 +1293,20 @@ pub fn off(){
 }
 pub fn startup() {
     if !enabled() {toggle();}
-    let (total,visible)=RAILS.with(|v|{
+}
+/// Non-sensitive support information only. Never record window names or handles.
+fn stage_diagnostics(){
+    #[cfg(test)] if !enabled(){return;}
+    let (total,visible,displays)=RAILS.with(|v|{
         let rails=v.borrow();
         let shown=rails.iter().filter(|r|unsafe{IsWindowVisible(r.host).as_bool()}).count();
-        (rails.len(),shown)
+        let dimensions=rails.iter().map(|r|format!("{}x{}@{:.0}%",width(r.screen),height(r.screen),100.*r.scale)).collect::<Vec<_>>().join(", ");
+        (rails.len(),shown,dimensions)
     });
-    let _=std::fs::write(std::path::Path::new(&crate::config::dir()).join("stage-start.log"),
-        format!("pid={} screens={} visible={}\n",std::process::id(),total,visible));
+    let mode=if ICONS_ONLY.get(){"icons"}else{"dwm-thumbnail"};
+    let recovered=guard::recovered();
+    let text=format!("screens={total} visible={visible} renderer={mode} recovered={recovered}\ndisplays={displays}\n");
+    let _=std::fs::write(std::path::Path::new(&crate::config::dir()).join("stage-start.log"),text);
 }
 pub fn toggle(){
     if enabled(){off();return;}
@@ -1346,6 +1316,7 @@ pub fn toggle(){
     track_geometry(SIDEBAR.get() && enabled());
     RAILS.with(|v|if let Some(r)=v.borrow().first(){crate::genie::stage_edge(r.host);});
     RAILS.with(|v|for r in v.borrow().iter(){timer(r.host,START,100);});
+    stage_diagnostics();
 }
 // A work-area change (including our own taskbar reservation) is not a
 // request to disable Stage. Rebuild only after a real topology or DPI change.
@@ -1411,7 +1382,7 @@ pub fn activate_parked(h:HWND)->bool{
             if rail.pending()==Some(id){return true;}
             let previous=rail.groups.first().and_then(|g|g.first()).cloned();
             let side=rail.return_slot();
-            let from=rail.sources.iter().position(|v|*v==id).filter(|&i|rail.open && i<rail.visible)
+            let from=rail.thumbs.iter().position(|t|t.id==id).filter(|&i|rail.open && i<rail.visible)
                 .map(|i|{let mut r=rail.slot(i);let dy=rail.area.top-rail.screen.top;r.top+=dy;r.bottom+=dy;r})
                 .unwrap_or(side);
             if !select(&mut rail.groups,id,false){return false;}
@@ -1601,6 +1572,106 @@ mod tests{
             res
         }
     }
+
+    /// Exercise edge-enter, reveal and teardown without ever switching the
+    /// input desktop. No mouse movement, input injection or screen capture.
+    #[test]
+    #[ignore="private Win32 desktop with temporary test windows"]
+    fn stage_edge_regression(){
+        let _desktop=test_desktop::Desktop::isolated();
+        let display=display::Display::primary();
+        let pid=std::process::id();
+        let mut list=Vec::new();
+        unsafe{
+            for i in 0..8{
+                let bounds=rect(320+12*i,100+8*i,640,410);
+                let h=CreateWindowExW(WINDOW_EX_STYLE::default(),w!("STATIC"),w!("Stage test"),WS_OVERLAPPEDWINDOW,
+                    bounds.left,bounds.top,width(bounds),height(bounds),None,None,GetModuleHandleW(None).unwrap(),None).unwrap();
+                if i%2==0{
+                    let icon=LoadIconW(None,IDI_INFORMATION).unwrap();
+                    SendMessageW(h,WM_SETICON,WPARAM(ICON_BIG as usize),LPARAM(icon.0 as isize));
+                }
+                let _=ShowWindow(h,SW_SHOWNOACTIVATE);
+                list.push(Entry{id:Id(h,pid),bounds,app:i.to_string(),layout:None,title:format!("窗口 🪟 {i} {}", "文档 ".repeat(90))});
+            }
+        }
+        let _=crate::gfx::ui_face();
+        let mut real=Rail::new(display).unwrap();
+        let edge=POINT{x:real.area.left+1,y:(real.area.top+real.area.bottom)/2};
+        for _ in 0..12{
+            real.event_at(WM_MOUSEMOVE,0,edge);
+            real.event_at(WM_TIMER,EDGE,edge);
+            assert!(real.open,"real edge timer did not open the rail");
+            real.event_at(0x02a3,0,edge);
+            real.event_at(WM_TIMER,CLOSE,POINT{x:real.screen.right-2,..edge});
+            real.collapse();
+        }
+        drop(real);
+        let mut frames=0;
+        let mut opens=0;
+        let mut live=0;
+        let mut initial=None;
+        let cycles=std::env::var("MACDOCK_STAGE_CYCLES").ok().and_then(|v|v.parse::<usize>().ok()).unwrap_or(2).clamp(1,64);
+        for iteration in 0..cycles{
+            for (left,top,w,h,scale) in [(0,0,2560,1440,1.),(0,0,2560,1440,1.25),(0,0,2560,1600,1.5),
+                  (-1920,-90,1920,1080,1.75),(0,0,3840,2160,2.),(1920,0,1080,1920,2.5),(0,0,1280,720,3.)]{
+                let d=display::Display{rect:rect(left,top,w,h),scale,..display};
+                let mut r=Rail::new(d).unwrap();
+                for count in [0,1,4,8]{
+                    ICONS_ONLY.set(iteration%2==1);
+                    r.groups=list.iter().take(count).cloned().map(|e|vec![e]).collect();
+                    if count>0 && iteration%4>=2{r.groups[0][0].id.1=0;}
+                    r.unfold();opens+=1;
+                    r.reveal.v=1.;
+                    r.paint();frames+=2;
+                    assert_eq!(r.thumbs.len(),r.visible);
+                    assert!(r.visible<=LIMIT && r.open);
+                    if !ICONS_ONLY.get(){live+=r.thumbs.iter().filter(|t|!t.parts.is_empty()).count();}
+                    else {assert!(r.thumbs.iter().all(|t|t.parts.is_empty()));}
+                    if count>0{
+                        let s=r.slot(0);
+                        let p=POINT{x:r.area.left+(s.left+s.right)/2,y:r.area.top+(s.top+s.bottom)/2};
+                        assert_eq!(r.index(p),Some(0));
+                        r.event_at(WM_MOUSEMOVE,0,p);
+                        r.event_at(WM_MOUSEWHEEL,(-120i16 as u16 as usize)<<16,p);
+                        r.scroll.at=r.scroll.goal;r.spread.v=if r.wide(){1.}else{0.};
+                        r.paint();frames+=3;
+                        // A disappearing source, a failed registration in the
+                        // middle and an order change while the rail is moving.
+                        r.groups.reverse();
+                        r.groups[0][0].id.1=pid.wrapping_add(1);
+                        r.groups.insert(1,Vec::new());
+                        r.paint();frames+=1;
+                        for (i,t) in r.thumbs.iter().enumerate(){
+                            assert_eq!(t.id,r.groups[r.first+r.page+i][0].id);
+                            if t.id.1!=pid{assert!(t.parts.is_empty());}
+                        }
+                        r.groups.clear();
+                        r.paint();frames+=1;
+                        assert!(r.thumbs.is_empty() && r.visible==0);
+                    }
+                    r.collapse();
+                    assert!(!r.open && r.overlay.is_none() && r.scratch.is_none() && r.icons.is_empty());
+                }
+            }
+            if iteration==0{initial=Some(sample("warm"));}
+        }
+        ICONS_ONLY.set(false);
+        let before=initial.unwrap();
+        let after=sample("after repeated edge reveals");
+        assert!(after.0<=before.0+2 && after.1<=before.1+2,"resource growth {before:?} -> {after:?}");
+        // Invalidate an actual HWND after registration, not just its cached PID.
+        let mut rail=Rail::new(display).unwrap();
+        rail.groups=vec![vec![list.pop().unwrap()]];
+        rail.unfold();
+        unsafe{DestroyWindow(rail.groups[0][0].id.0).unwrap();}
+        rail.paint();assert!(rail.thumbs[0].parts.is_empty());
+        rail.block(true);assert!(!rail.open);
+        drop(rail);
+        for e in list{unsafe{DestroyWindow(e.id.0).unwrap();}}
+        println!("12 edge timer cycles, additional opens={opens}, paint passes={frames}, live thumbnails={live}");
+    }
+
     #[test]
     #[ignore="isolated stage windows on a Windows desktop"]
     fn stage_live(){
@@ -1721,11 +1792,11 @@ mod tests{
             r.apply(false);pump(50);
             r.open=true;r.reveal.v=1.;r.reset_scroll();
             r.paint();
-            println!("projected={}",r.thumbs.iter().filter(|t|t.plane.is_some()).count());
+            println!("live DWM={}",r.thumbs.iter().filter(|t|!t.parts.is_empty()).count());
             assert_eq!(r.thumbs.len(),r.visible);
             if r.wide(){assert!(r.thumbs.iter().all(|t|t.parts.len()==1));}
-            assert!(!r.sources.contains(&r.groups[0][0].id));
-            assert_eq!(r.sources[0],r.groups[1][0].id);
+            assert!(!r.thumbs.iter().any(|t|t.id==r.groups[0][0].id));
+            assert_eq!(r.thumbs[0].id,r.groups[1][0].id);
             println!("active excluded, compact {}x{}",width(r.area),height(r.area));
             sample("visible");
             r.sync_sidebar();
@@ -1767,7 +1838,7 @@ mod tests{
                     let i=r.scroll.at as usize-r.page;
                     let dest=r.slot(i);
                     assert_eq!(r.index(POINT{x:r.area.left+dest.left+16,y:r.area.top+height(r.area)/2}),Some(i));
-                    assert_eq!(r.sources[i],r.groups[r.base()+r.scroll.at as usize][0].id);
+                    assert_eq!(r.thumbs[i].id,r.groups[r.base()+r.scroll.at as usize][0].id);
                     pump(1);
                 }
                 println!("wheel round trip, focus unchanged={}",fg==GetForegroundWindow());
@@ -1845,7 +1916,7 @@ mod tests{
                 assert!(IsIconic(r.groups[1][0].id.0).as_bool());
                 if i==9 || i==79 {sample(&format!("switch {}",i+1));}
             }
-            assert!(!r.sources.contains(&r.groups[0][0].id));
+            assert!(!r.thumbs.iter().any(|t|t.id==r.groups[0][0].id));
             println!("80 switches in {:?}",now.elapsed());
             if std::env::var_os("STAGE_PREVIEW").is_some(){
                 r.scroll.at=2.;r.scroll.goal=2.;

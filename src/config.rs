@@ -68,6 +68,7 @@ pub struct Config {
     pub stage_manager: bool,
     pub quick: crate::dock::quick::Prefs,
     pub stage_sidebar: bool,
+    pub stage_icons_only: bool,
     /// macOS-style widgets on the desktop (clock, date, battery, system).
     pub desktop_widgets: bool,
     // the widget layout is its own "Widgets" object (widget_cfg.rs), written by the widget window
@@ -367,6 +368,7 @@ impl Default for Config {
             stage_manager: false,
             quick: Default::default(),
             stage_sidebar: false,
+            stage_icons_only: false,
             genie_ms: 500.0,
             magnify_speed: 1.0,
             hide_delay_ms: 350.0,
@@ -535,6 +537,7 @@ impl Config {
         b("SecondaryDocks", &mut c.secondary_docks);
         b("StageManager", &mut c.stage_manager);
         b("StageSidebar", &mut c.stage_sidebar);
+        b("StageIconsOnly",&mut c.stage_icons_only);
         b("DesktopWidgets", &mut c.desktop_widgets);
         b("AppSwitcher", &mut c.app_switcher);
         b("SwitcherThisScreen", &mut c.switcher_this_screen);
@@ -716,6 +719,7 @@ impl Config {
             m.extend(f);
         }
         // written apart: one more key in the json! above overflows the macro's recursion limit
+        m.insert("StageIconsOnly".into(), json!(self.stage_icons_only));
         m.insert("DockBottomGap".into(), json!(self.dock_gap));
         m.insert("DockPosition".into(), json!(self.dock_position));
         m.insert("MenuBarSolidWhenMaximized".into(), json!(self.menu_bar_solid));
@@ -995,12 +999,12 @@ mod tests {
         assert!(!Config::default().stage_manager);
         for on in [true,false]{
             let mut c=Config::default();
-            c.stage_manager=on; c.stage_sidebar=on;
+            c.stage_manager=on; c.stage_sidebar=on; c.stage_icons_only=on;
             let mut v=c.to_value();
             v["AppsInDock"]=Value::Bool(true);
             Config::clean_visuals(&mut v);
             let saved=Config::from_value(Some(v)).unwrap();
-            assert_eq!((saved.stage_manager,saved.stage_sidebar),(on,on));
+            assert_eq!((saved.stage_manager,saved.stage_sidebar,saved.stage_icons_only),(on,on,on));
         }
     }
     #[test]

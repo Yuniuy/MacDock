@@ -20,6 +20,7 @@ use crate::{push, Ev};
 pub enum Key {
     Stage,
     StageSidebar,
+    StageIconsOnly,
     IconSize,
     Magnify,
     AutoHide,
@@ -238,6 +239,7 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
             return changed;
         }
         Key::StageSidebar => Some(&mut c.stage_sidebar),
+        Key::StageIconsOnly => Some(&mut c.stage_icons_only),
         Key::Stage => Some(&mut c.stage_manager),
         Key::AutoHide => Some(&mut c.auto_hide),
         Key::HideMaximized => Some(&mut c.hide_maximized),
@@ -450,6 +452,7 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
             let mut group=vec![S(Stage,"Stage Manager")];
             if c.stage_manager {
                 group.push(S(StageSidebar,"Show recent apps on the left"));
+                group.push(S(StageIconsOnly,"Use icons and titles instead of live previews"));
                 group.push(Row::Note(if c.stage_sidebar{"The sidebar steps aside for overlapping windows. Scroll to browse groups."}else{"Move to the middle of the left edge to reveal window groups."}));
             }
             v.push(("Window groups",group));
@@ -801,6 +804,7 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::DockGap => c.dock_gap,
         Key::Snow => EFFECTS.iter().position(|x| *x == c.precipitation).unwrap_or(0) as f64,
         Key::StageSidebar => b(c.stage_sidebar),
+        Key::StageIconsOnly => b(c.stage_icons_only),
         Key::Stage => b(c.stage_manager),
         Key::AutoHide => b(c.auto_hide),
         Key::HideMaximized => b(c.hide_maximized),
@@ -844,10 +848,11 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 64] = [Key::DockStatus,
+const ALL: [Key; 65] = [Key::DockStatus,
     Key::RightDesktop,Key::RightOverview,Key::RightSnip,Key::RightLock,
     Key::WindowsLogo,Key::GlassStyle,Key::Transmission,Key::Blur,Key::Refraction,Key::Highlight,Key::Glow,
     Key::StageSidebar,
+    Key::StageIconsOnly,
     Key::Stage,
     Key::IconSize, Key::Magnify, Key::AutoHide, Key::Recents, Key::WindowFan, Key::Downloads, Key::Batteries, Key::Tiles, Key::Badges,
     Key::HideTaskbar, Key::MenuBar, Key::Widgets, Key::Switcher, Key::ThisScreen, Key::PerWindow, Key::AltBacktick, Key::WinSpotlight, Key::SpotlightHotkey, Key::BatteryPct, Key::AiUsage, Key::ClaudeOAuth,
@@ -1110,7 +1115,8 @@ impl Content for Settings {
         ui.text_mid(x+5.,19.,t(PANES[self.pane]),23.,700,white(250),pw);
         ui.text_mid(x+6.,47.,t(captions[self.pane]),12.5,400,(203,215,237,195),pw);
         if self.pane==0 {action(ui,9102,x+pw-244.,6.,244.,'\u{E8B5}',"Import taskbar pins",false);}
-        let mut y=if self.pane==0 {68.}else{76.};
+        let stage_options = self.pane == 2 && self.cfg.stage_manager;
+        let mut y=if self.pane==0 || stage_options {68.}else{76.};
         for (title, mut rows) in pane_groups(self.pane, &self.cfg) {
             if rows.iter().any(|row|matches!(row,Row::Switch(Key::ClaudeOAuth,_))) && self.cfg.claude_usage_oauth && !self.claude_login{
                 rows.push(Row::Note("no Claude Code login"));
@@ -1122,7 +1128,8 @@ impl Content for Settings {
                 y+=50.;
                 if !self.advanced{continue;}
             }
-            y = self.group(ui, x, y, pw, title, &rows) + if self.pane==0 {10.}else{18.};
+            let gap = if self.pane == 0 { 10. } else if stage_options && title != "Widgets" { 10. } else { 18. };
+            y = self.group(ui, x, y, pw, title, &rows) + gap;
             if matches!(rows.first(),Some(Row::Switch(Key::Widgets,_))) && self.cfg.desktop_widgets && self.started[1] {
                 action(ui,ID_WIDGETS,x,y-10.,pw,'\u{E70F}',"Edit Widgets…",false);
                 y+=48.;
@@ -1411,7 +1418,7 @@ mod tests {
         let mut c=Config::default();
         c.stage_manager=true; c.menu_bar=true; c.ai_usage=true; c.app_switcher=true;
         let mut seen=Vec::new();
-        for (page,count) in [13,9,3,6,0,4].into_iter().enumerate(){
+        for (page,count) in [13,9,4,6,0,4].into_iter().enumerate(){
             let before=seen.len();
             for (_,rows) in pane_groups(page,&c){
                 for row in rows{
@@ -1429,16 +1436,44 @@ mod tests {
             }
             assert_eq!(seen.len()-before,count);
         }
-        assert_eq!(seen.len(),35); // Win is now a segmented choice.
+        assert_eq!(seen.len(),36); // Win is now a segmented choice.
         for key in [Key::Stage,Key::MenuBar,Key::AiUsage,Key::Switcher]{
             apply(&mut c,key,0.);
         }
         for page in 0..6{
             for (_,rows) in pane_groups(page,&c){
-                assert!(!rows.iter().any(|r|matches!(r,Row::Switch(Key::StageSidebar|Key::BatteryPct|Key::AiUsage|Key::ClaudeOAuth|Key::TrayIcons|Key::MenuBarFullscreen|Key::AltBacktick|Key::PerWindow|Key::ThisScreen,_))));
+                assert!(!rows.iter().any(|r|matches!(r,Row::Switch(Key::StageSidebar|Key::StageIconsOnly|Key::BatteryPct|Key::AiUsage|Key::ClaudeOAuth|Key::TrayIcons|Key::MenuBarFullscreen|Key::AltBacktick|Key::PerWindow|Key::ThisScreen,_))));
             }
         }
     }
+    #[test]
+    #[ignore = "offscreen settings layout in all supported languages"]
+    fn stage_preview_switch_fits_with_the_widget_editor() {
+        for lang in ["en", "zh-CN", "id"] {
+            crate::i18n::set(lang);
+            for sidebar in [false, true] {
+                let mut c = Config::default();
+                c.stage_manager = true;
+                c.stage_sidebar = sidebar;
+                c.desktop_widgets = true;
+                let mut s = Settings::new(&c);
+                s.pane = 2;
+                for dpi in [1., 1.5, 2.] {
+                    let (_, spots) = crate::flyout::pointer_preview(&mut s, dpi, None, None);
+                    for id in [id_of(Key::StageIconsOnly), ID_WIDGETS, ID_OVERVIEW, ID_NOTICES] {
+                        assert!(spots.iter().any(|a| a.id == id && a.y+a.h <= TITLE_H+14.+PANE_H));
+                    }
+                    for (i,a) in spots.iter().enumerate() {
+                        for b in &spots[i+1..] {
+                            assert!(a.x+a.w<=b.x+0.01 || b.x+b.w<=a.x+0.01 || a.y+a.h<=b.y+0.01 || b.y+b.h<=a.y+0.01);
+                        }
+                    }
+                }
+            }
+        }
+        crate::i18n::set("en");
+    }
+
     #[test]
     fn precipitation_menu_matches_settings() {
         let mut c = Config::default();

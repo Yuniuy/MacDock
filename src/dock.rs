@@ -1523,6 +1523,15 @@ impl Dock {
             if self.show_status(){self.panels.update_status();}
             self.fit_icons();self.fit_window();self.panels.clear();self.drawn.clear();self.wake();
         }
+        if old.music_controls != self.cfg.music_controls {
+            self.control_press = None;
+            self.control_hover = None;
+            self.panels.inside = false;
+            self.panels.point(None);
+            self.panels.clear();
+            self.drawn.clear();
+            self.wake();
+        }
         if old.right_actions!=self.cfg.right_actions{
             self.panels.widths.get_or_insert(old.right_actions.map(|v|v as u8 as f32));
             self.control_press=None; self.drawn.clear();self.wake();
@@ -2418,7 +2427,7 @@ impl Dock {
         let cy=self.win_h-self.bottom_gap()-self.plate_h()*0.5;
         let weights=self.panels.widths.unwrap_or(self.cfg.right_actions.map(|on|on as u8 as f32));
         controls::Layout::for_dock(self.win_w,cy,self.plate_h(),free,weights,self.show_status())
-            .map(|l|l.expanded(self.panels.media.is_some()).extend(self.panels.wing()).lift(self.panels.lift()))
+            .map(|l|l.music_controls(self.cfg.music_controls).expanded(self.panels.media.is_some()).extend(self.panels.wing()).lift(self.panels.lift()))
     }
 
     fn music_clock(&mut self, active:bool) {
@@ -3459,7 +3468,7 @@ impl Dock {
         settled &= self.focus_shift == goal;
         self.plate_left = margin + self.focus_shift;
         // A temporary change in magnification must not drop the player subscription.
-        let wants_music=!self.edge().vertical() && !self.fullscreen && self.win_w>=360.;
+        let wants_music=self.cfg.music_controls && !self.edge().vertical() && !self.fullscreen && self.win_w>=360.;
         self.panels.sync(self.hwnd,wants_music);
         let animate_music=!self.cfg.reduce_motion && !self.hidden && self.hide<0.1
             && self.controls().is_some_and(|l|l.wave_visible())

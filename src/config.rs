@@ -49,6 +49,7 @@ pub struct Config {
     pub win_launchpad: bool,
     pub win_fullscreen: bool,
     pub dock_status:bool,
+    pub music_controls:bool,
     pub right_actions:[bool;4],
     /// Alt+Space opens Spotlight. On by default as it always was; off leaves the key to launchers such as Flow Launcher.
     pub spotlight_hotkey: bool,
@@ -350,6 +351,7 @@ impl Default for Config {
             win_spotlight: false,
             win_launchpad:false,win_fullscreen:false,
             dock_status:false,
+            music_controls:true,
             right_actions:[true;4],
             spotlight_hotkey: true, // as it has always been; Flow Launcher and the like can ask for the key off
             seasonal: "auto".into(),
@@ -508,6 +510,7 @@ impl Config {
         };
         b("HideTaskbar", &mut c.hide_taskbar);
         b("DockStatus",&mut c.dock_status);
+        b("MusicControls",&mut c.music_controls);
         b("MenuBar", &mut c.menu_bar);
         b("Genie", &mut c.genie);
         b("IconTiles", &mut c.icon_tiles);
@@ -717,6 +720,7 @@ impl Config {
         }
         // written apart: one more key in the json! above overflows the macro's recursion limit
         m.insert("DockBottomGap".into(), json!(self.dock_gap));
+        m.insert("MusicControls".into(), json!(self.music_controls));
         m.insert("DockPosition".into(), json!(self.dock_position));
         m.insert("MenuBarSolidWhenMaximized".into(), json!(self.menu_bar_solid));
         Value::Object(m)
@@ -893,10 +897,13 @@ mod tests {
             "QuickSwitcher":{"trigger":2,"apps":["","C:/apps/one.exe"]}}))).unwrap();
         assert!(c.win_spotlight&&!c.win_launchpad&&!c.dock_status);
         assert_eq!(c.right_actions,[true;4]);
+        assert!(c.music_controls);
+        c.music_controls=false;
         c.dock_status=true;c.right_actions=[false,true,true,false];
         let read=Config::from_value(Some(c.to_value())).unwrap();
         assert!(read.dock_status&&!read.menu_bar&&read.win_spotlight);
         assert_eq!(read.right_actions,c.right_actions);
+        assert!(!read.music_controls);
         assert_eq!(read.quick.trigger,2);
         assert_eq!(read.to_value()["QuickSwitcher"]["apps"][1],"C:/apps/one.exe");
     }

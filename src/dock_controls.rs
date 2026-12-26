@@ -67,6 +67,13 @@ impl Layout {
         if free<l.status+buttons+30.{l.weights=[0.;4];}
         Some(l)
     }
+    pub(super) fn music_controls(mut self, visible: bool) -> Self {
+        // Reuse the right-only layout used on a narrow screen. Enabling the
+        // setting must not force the player onto a screen where it won't fit.
+        self.solo |= !visible;
+        self
+    }
+
     pub(super) fn compact_status(self)->bool{self.status<100.}
     pub(super) fn segment(self,x:f64)->usize{
         if x-self.right<24.{return MENU_SEGMENT}
@@ -359,6 +366,7 @@ impl Panels {
         let mut next=[0.;2];
         if let Some(l)=layout {
             for (i,cx) in [l.free-8.,l.right].into_iter().enumerate() {
+                if i == 0 && l.solo { continue; }
                 let dist=((x-cx)/128.).hypot((y-l.cy)/(l.height*1.22));
                 let t=(1.-dist).clamp(0.,1.) as f32;
                 next[i]=t*t*(3.-2.*t);
@@ -596,7 +604,8 @@ impl Panels {
                             hwnd:windows::Win32::Foundation::HWND,dpi:f32,
                             scene:Option<(&Pixmap,f32,f32)>,generation:u64,tint:Tint)->bool {
         use windows::Win32::Foundation::RECT;
-        if self.layers[0].as_ref().is_none_or(|v|v.0.h!=((layout.height+layout.rise) as f32*dpi).round() as u32) {return false;}
+        if layout.solo && self.layers[0].is_some() { return false; }
+        if !layout.solo && self.layers[0].as_ref().is_none_or(|v|v.0.h!=((layout.height+layout.rise) as f32*dpi).round() as u32) {return false;}
         let mut dirty=[RECT::default();2];
         // Resize just the right glass. Clear the union so retracting never leaves a tail.
         let old_width=self.layers[1].as_ref().map_or(0,|layer|layer.0.w);
@@ -609,8 +618,9 @@ impl Panels {
         let stride=surface.w as usize*4;
         // Only the left group breathes. Pointer, press and reveal changes still
         // invalidate both groups, even when they fall on the same tick as a beat.
-        let count=if new_width==0 || (old_width==new_width && self.last_composite==Some(self.revision)) {1}else{2};
+        let count=if new_width==0 || (!layout.solo && old_width==new_width && self.last_composite==Some(self.revision)) {1}else{2};
         for (idx,slot) in self.layers.iter().take(count).enumerate(){
+            if idx == 0 && layout.solo { continue; }
             let Some((k,_,_,_))=slot else{return false};
             let width=if idx==1 {old_width.max(k.w)}else{k.w};
             let r=RECT{left:k.x,top:k.y,right:k.x+width as i32,bottom:k.y+k.h as i32};
@@ -623,7 +633,7 @@ impl Panels {
             }
         }
         self.composite(layout,&mut surface.pixmap(),dpi,count);
-        let ok=dirty.into_iter().take(count).all(|r|surface.present_dirty(hwnd,r));
+        let ok=dirty.into_iter().take(count).filter(|r|r.right>r.left && r.bottom>r.top).all(|r|surface.present_dirty(hwnd,r));
         self.last_composite=ok.then_some(self.revision);
         ok
     }
@@ -1572,4 +1582,24 @@ fn player_stages_snapshot() {
         p.draw(l,&mut out.as_mut(),Transform::from_scale(2.,2.).post_translate(0.,(cy-115.5)*2.),2.,Some((&bg,0.,0.)),1,None);
     }
     assert!(gfx::save_png("target/player-stages.png",690,640,out.data()));
+}
+
+#[test]
+fn hidden_music_has_no_pixels_or_hit_targets_and_keeps_right_controls() {
+    let wide = Layout::for_dock(1400., 90., 52., 400., [1.;4], false).unwrap();
+    let narrow = Layout::for_dock(900., 90., 52., 105., [1.;4], true).unwrap();
+    assert!(narrow.music_controls(true).solo);
+    let mut panels = Panels::default();
+    for enabled in [true, false, true] {
+        let l = wide.music_controls(enabled).expanded(true);
+        let mut pm = Pixmap::new(1400, 140).unwrap();
+        panels.draw(l, &mut pm.as_mut(), Transform::identity(), 1., None, 1, None);
+        let left = pm.data().chunks_exact(4).enumerate().any(|(i,p)| i % 1400 < 700 && p[3] != 0);
+        assert_eq!(left, enabled);
+        assert_eq!(l.hit(l.groups()[0].0 + 12., l.cy).is_some(), enabled);
+        assert_eq!(l.light_at(l.left + 12., l.cy).is_some(), enabled);
+        assert_eq!(l.wave_visible(), enabled);
+        assert!(l.hit(l.right + 12., l.cy).is_some());
+        assert!(panels.layers[1].is_some());
+    }
 }

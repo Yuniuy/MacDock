@@ -105,15 +105,17 @@ fn tray_menu_click_does_not_become_an_outside_click_when_the_menu_disappears() {
 pub struct TrayFly {
     opened: Instant,
     hosted: bool,
+    view: tray::TrayView,
     /// (hwnd, uid) per drawn cell, so a click finds its icon even if the list changed since
     shown: Vec<(u32, u32)>,
+    held: Option<(u32, u32)>,
     hot: Option<u32>,
     recall: Option<crate::wechat::Session>,
 }
 
 impl TrayFly {
     pub fn new() -> TrayFly {
-        TrayFly { opened: Instant::now(), hosted: false, shown: Vec::new(), hot: None, recall: None }
+        TrayFly { opened: Instant::now(), hosted: false, view: Default::default(), shown: Vec::new(), held: None, hot: None, recall: None }
     }
 
     pub fn for_wechat(session: crate::wechat::Session) -> TrayFly {
@@ -171,7 +173,7 @@ impl Content for TrayFly {
         let mut shown = Vec::new();
         let h = tray::with_icons(|icons| {
             let now = Instant::now();
-            let visible: Vec<&tray::Icon> = icons.map(|v| v.iter().filter(|i| i.visible(now)).collect()).unwrap_or_default();
+            let visible = icons.map(|v| self.view.visible(v, now)).unwrap_or_default();
             let n = visible.len();
             // header: the hovered icon's tooltip, else the title; count on the right
             let hot_tip = self.hot.and_then(|id| visible.get(id.wrapping_sub(ID_ICON) as usize)).map(|i| match i.tip.lines().next().map(str::trim).filter(|t| !t.is_empty()) { Some(t) => t.to_string(), None => i.name.clone() }).filter(|t| !t.is_empty());
@@ -243,6 +245,7 @@ impl Content for TrayFly {
 
     fn press(&mut self, id: u32, _fx: f32) {
         self.recall = None;
+        self.held = self.shown.get(id.wrapping_sub(ID_ICON) as usize).copied();
         self.dispatch(id, Input::Press);
     }
 
@@ -250,6 +253,9 @@ impl Content for TrayFly {
         if id < ID_ICON {
             return Cmd::None;
         }
+        // A withdrawal between down and up can change a shared cell's receiver.
+        let Some(receiver) = self.held.take() else { return Cmd::None };
+        if self.shown.get((id - ID_ICON) as usize) != Some(&receiver) { return Cmd::None; }
         self.dispatch(id, Input::Click);
         // a left click usually opens the app's window: get out of its way
         Cmd::Close
@@ -269,4 +275,15 @@ impl Content for TrayFly {
         });
         result
     }
+}
+
+#[test]
+fn wallpaper_replacement_does_not_receive_a_pending_mouse_up() {
+    let mut panel = TrayFly::new();
+    panel.shown.push((1, 10));
+    panel.press(ID_ICON, 0.5);
+    panel.shown[0] = (2, 11);
+    assert!(matches!(panel.click(ID_ICON, 0.5), Cmd::None));
+    panel.press(ID_ICON, 0.5);
+    assert!(matches!(panel.click(ID_ICON, 0.5), Cmd::Close));
 }

@@ -188,6 +188,47 @@ fn app_name(hwnd: u32) -> String {
     exe.map(|e| crate::shell::friendly_name(Some(&e), None, "")).unwrap_or_default()
 }
 
+/// Only coalesce entries in the flyout. The host still needs each original
+/// (HWND, uID, GUID) for modify, delete and input routing.
+#[derive(Default)]
+pub(crate) struct TrayView {
+    first: std::collections::HashMap<u32, usize>,
+    wallpaper: std::collections::HashMap<u32, bool>,
+}
+
+fn wallpaper_engine(exe: &str) -> bool {
+    let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
+    name.eq_ignore_ascii_case("wallpaper64.exe") || name.eq_ignore_ascii_case("wallpaper32.exe")
+}
+
+impl TrayView {
+    pub(crate) fn visible<'a>(&mut self, icons: &'a [Icon], now: Instant) -> Vec<&'a Icon> {
+        let mut cells: Vec<&Icon> = Vec::with_capacity(icons.len());
+        self.first.clear();
+        for icon in icons.iter().filter(|i| i.visible(now)) {
+            let pid = crate::shell::window_pid(HWND(icon.hwnd as usize as *mut _));
+            if pid != 0 {
+                let slot = *self.first.entry(pid).or_insert(cells.len());
+                // Resolve a path only when a process actually has multiple
+                // registrations, once per flyout. Unknown owners stay separate.
+                if slot < cells.len() && *self.wallpaper.entry(pid).or_insert_with(|| {
+                    crate::shell::Shell::default().process_info(pid).0.as_deref().is_some_and(wallpaper_engine)
+                }) {
+                    // Prefer a live callback to an icon in its withdrawal grace
+                    // period. Keep the first on ties so a late add cannot steal a click.
+                    let rank = |i: &Icon| (i.active(), (WM_USER..=0xffff).contains(&i.callback), i.image.is_some());
+                    if rank(icon) > rank(cells[slot]) {
+                        cells[slot] = icon;
+                    }
+                    continue;
+                }
+            }
+            cells.push(icon);
+        }
+        cells
+    }
+}
+
 /// Shell_NotifyIcon arriving as WM_COPYDATA (dwData 1): SHELLTRAYDATA { signature, message, NOTIFYICONDATA32 }.
 fn on_notify(host: &mut Host, b: &[u8]) -> bool {
     if b.len() < 8 + 24 {
@@ -415,6 +456,58 @@ fn notify_mouse(hwnd: u32, uid: u32, callback: u32, version: u32, mouse_msg: u32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wallpaper_engine_matches_only_the_main_process() {
+        assert!(wallpaper_engine(r"X:\Apps\WallPaper64.EXE"));
+        assert!(wallpaper_engine("wallpaper32.exe"));
+        for name in ["otherwallpaper64.exe", "wallpaper64.exe/service.exe", "steam.exe", "lively.exe", ""] {
+            assert!(!wallpaper_engine(name));
+        }
+    }
+
+    #[test]
+    fn wallpaper_registrations_share_a_cell_but_keep_independent_lifetimes() {
+        let make = || unsafe {
+            CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WINDOW_STYLE(0),
+                0, 0, 0, 0, HWND_MESSAGE, None, None, None).unwrap()
+        };
+        let (a, b) = (make(), make());
+        let mut host = Host { hwnd: HWND::default(), icons: Vec::new(), notify: 0 };
+        let mut data = [0u8; 296];
+        data[20] = 3;
+        data[24..28].copy_from_slice(&(WM_APP + 12).to_le_bytes());
+        let icon = unsafe { LoadIconW(None, IDI_APPLICATION).unwrap() };
+        data[28..32].copy_from_slice(&(icon.0 as usize as u32).to_le_bytes());
+        for id in 1..=3 {
+            let target = if id == 1 { a } else { b };
+            data[12..16].copy_from_slice(&(target.0 as usize as u32).to_le_bytes());
+            data[16] = id;
+            assert!(on_notify(&mut host, &data));
+        }
+        let mut view = TrayView::default();
+        let cells = |view: &mut TrayView, host: &Host| {
+            view.visible(&host.icons, Instant::now()).iter().map(|i| i.uid).collect::<Vec<_>>()
+        };
+        assert_eq!(cells(&mut view, &host), [1, 2, 3]); // ordinary multi-icon host
+        view.wallpaper.insert(std::process::id(), true); // same messages, known owner
+        assert_eq!(cells(&mut view, &host), [1]);
+        host.icons[0].callback = 0;
+        assert_eq!(cells(&mut view, &host), [2]);
+        data[16] = 2;
+        data[4] = 2; // NIM_DELETE
+        assert!(on_notify(&mut host, &data));
+        assert_eq!(cells(&mut view, &host), [3]);
+        data[16] = 3;
+        data[4] = 1;
+        data[20] = 8;
+        data[288] = 1;
+        data[292] = 1; // NIS_HIDDEN
+        assert!(on_notify(&mut host, &data));
+        assert_eq!(cells(&mut view, &host), [1]);
+        assert_eq!(host.icons.len(), 3);
+        unsafe { DestroyWindow(b).unwrap(); DestroyWindow(a).unwrap(); }
+    }
 
     #[test]
     fn recall_only_dispatches_to_the_matched_tray_receiver() {

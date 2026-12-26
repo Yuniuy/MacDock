@@ -5,6 +5,12 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
+[assembly: System.Reflection.AssemblyProduct("MacDock")]
+[assembly: System.Reflection.AssemblyTitle("MacDock IconTool")]
+[assembly: System.Reflection.AssemblyVersion("49.8.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("49.8.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("49.8.0.0")]
+
 namespace MacDockTools
 {
     public sealed class IconTool : Form

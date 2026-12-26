@@ -110,6 +110,19 @@ pub fn geometry(h:HWND,msg:u32,wp:usize)->bool{
     cancel(h,GEOMETRY);
     true
 }
+thread_local! {static LEFT_DOCK:std::cell::Cell<Option<(RECT,i32)>>=const{std::cell::Cell::new(None)};}
+fn inset(screen:RECT)->i32{
+    LEFT_DOCK.get().filter(|(s,_)|*s==screen).map_or(0,|(_,px)|px)
+}
+pub fn set_dock_inset(next:Option<(RECT,i32)>){
+    let old=LEFT_DOCK.replace(next);
+    if old==next{return;}
+    RAILS.with(|rails|for r in rails.borrow_mut().iter_mut(){
+        if [old,next].iter().flatten().any(|(s,_)|*s==r.screen){
+            if r.open {r.paint();}else{r.collapse();}
+        }
+    });
+}
 thread_local! {
     static SIDEBAR:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
     static ICONS_ONLY:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
@@ -182,7 +195,10 @@ pub fn recover(){
     }
     unsafe{let _=EnumWindows(Some(visit),LPARAM(0));}
 }
-pub fn parked(h:HWND)->bool {enabled() && unsafe{!GetPropW(h,MARK).is_invalid()}}
+pub fn parked(h:HWND)->bool {
+    let pid=unsafe{GetPropW(h,MARK)}.0 as usize;
+    pid!=0 && pid==shell::window_pid(h) as usize
+}
 #[derive(Clone)]
 struct Entry{id:Id,bounds:RECT,title:String,app:String,layout:Option<WINDOWPLACEMENT>}
 impl Entry {
@@ -299,6 +315,21 @@ impl Scroll{
     }
 }
 
+#[test]
+fn scroll_reversal_across_refresh_rates(){
+    for hz in [60,120,144,165,240] {
+        let mut s=Scroll::default();
+        let dt=1./hz as f32;
+        s.wheel(-240,5);
+        for _ in 0..hz/10 {s.step(dt,false);}
+        let prior=(s.at,s.velocity);
+        s.wheel(240,5);
+        assert_eq!(prior,(s.at,s.velocity));
+        for _ in 0..hz {s.step(dt,false);assert!((0.0..=2.0).contains(&s.at));}
+        assert_eq!((s.at,s.velocity),(0.,0.));
+        s.wheel(-120,5);assert!(!s.step(dt,true));assert_eq!(s.at,1.);
+    }
+}
 /// A failed registration still occupies its original slot. The DWM handle and
 /// source identity always move together, even if another window closes mid-frame.
 struct Fan {id:Id,parts:Vec<Thumb>,source:(i32,i32),last:Option<(RECT,u8,u8)>}
@@ -391,25 +422,64 @@ struct Still(HWND);
 impl Drop for Still{
     fn drop(&mut self){unsafe{let _=DestroyWindow(self.0);}}
 }
-impl Still{
-    unsafe fn capture(host:HWND,dest:RECT)->Option<Self>{
-        use windows::Win32::Graphics::Gdi::*;
+// Read back only the destination rectangle. Never wait on a driver or
+// transfer an HDC between threads. Dropping the receiver cancels delivery.
+struct Handoff {
+    start:Instant,
+    pixels:std::sync::mpsc::Receiver<(i32,i32,u32,u32,Vec<u8>)>,
+}
+impl Handoff {
+    unsafe fn begin(host:HWND,dest:RECT)->Option<Self>{
+        #[link(name="user32")]
+        extern "system" {
+            fn GetThreadDesktop(id:u32)->isize;
+            fn SetThreadDesktop(desktop:isize)->i32;
+        }
+        let desktop=GetThreadDesktop(windows::Win32::System::Threading::GetCurrentThreadId());
         let mut bounds=RECT::default();
         GetWindowRect(host,&mut bounds).ok()?;
         let left=dest.left.max(0);
         let top=dest.top.max(0);
         let w=dest.right.min(width(bounds))-left;
         let h=dest.bottom.min(height(bounds))-top;
-        if w<32 || h<32 || w as i64*h as i64>4_194_304{return None;}
+        if desktop==0 || w<32 || h<32 || w as i64*h as i64>4_194_304{return None;}
         let (x,y)=(bounds.left+left,bounds.top+top);
-        let mut sf=gfx::Surface::new(w as u32,h as u32)?;
-        let dc=GetDC(HWND::default());
-        if dc.is_invalid(){return None;}
-        let result=BitBlt(sf.dc(),0,0,w,h,dc,x,y,SRCCOPY|CAPTUREBLT);
-        ReleaseDC(HWND::default(),dc);
-        result.ok()?;
-        let _=GdiFlush();
-        for px in sf.bytes().chunks_exact_mut(4){px[3]=255;}
+        static READING:AtomicBool=AtomicBool::new(false);
+        struct Guard;
+        impl Drop for Guard {fn drop(&mut self){READING.store(false,Ordering::Release);}}
+        if READING.swap(true,Ordering::AcqRel){return None;}
+        let guard=Guard;
+        let (tx,pixels)=std::sync::mpsc::channel();
+        let start=Instant::now();
+        let owner=host.0 as isize;
+        std::thread::Builder::new().name("stage-handoff".into()).spawn(move||{
+            use windows::Win32::Graphics::Gdi::*;
+            let _guard=guard;
+            if SetThreadDesktop(desktop)==0{return;}
+            let _=DwmFlush();
+            if start.elapsed().as_millis()>40 || !IsWindowVisible(HWND(owner as *mut _)).as_bool(){return;}
+            let Some(mut sf)=gfx::Surface::new(w as u32,h as u32) else{return;};
+            let dc=GetDC(HWND::default());
+            if dc.is_invalid(){return;}
+            let result=BitBlt(sf.dc(),0,0,w,h,dc,x,y,SRCCOPY|CAPTUREBLT);
+            ReleaseDC(HWND::default(),dc);
+            if result.is_err(){return;}
+            let _=GdiFlush();
+            if start.elapsed().as_millis()>48{return;}
+            let mut data=sf.bytes().to_vec();
+            drop(sf);
+            for px in data.chunks_exact_mut(4){px[3]=255;}
+            let _=tx.send((x,y,w as u32,h as u32,data));
+        }).ok()?;
+        Some(Self{start,pixels})
+    }
+}
+impl Still{
+    unsafe fn present(host:HWND,(x,y,w,h,data):(i32,i32,u32,u32,Vec<u8>))->Option<Self>{
+        let mut sf=gfx::Surface::new(w,h)?;
+        sf.bytes().copy_from_slice(&data);
+        drop(data);
+        let (w,h)=(w as i32,h as i32);
         let layer=Self(CreateWindowExW(WS_EX_LAYERED|WS_EX_TOPMOST|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,
             w!("STATIC"),w!("Stage handoff"),WS_POPUP,x,y,w,h,host,None,GetModuleHandleW(None).ok()?,None).ok()?);
         sf.present(layer.0,x,y);
@@ -418,7 +488,9 @@ impl Still{
     }
 }
 struct Flight{
+    handoff:Option<Handoff>,
     host:HWND,tracks:Vec<(Thumb,Id,RECT,RECT)>,start:Instant,
+    displayed:std::cell::Cell<f32>,
     pending:Option<(Id,bool)>,landed:Option<Instant>,outgoing:Option<Id>,
     priming:bool,restoring:Option<Instant>,still:Option<Still>,arrived:bool,
 }
@@ -440,7 +512,7 @@ impl Flight{
         unsafe{let _=ShowWindow(f.host,SW_SHOWNOACTIVATE);}
         Some(f)
     }
-    fn start(s:RECT,from:RECT,to:RECT,out:Option<&Entry>,incoming:&Entry)->Option<Self>{
+    fn start(s:RECT,from:RECT,to:RECT,out:Option<&Entry>,incoming:&Entry,previous:Option<&Self>)->Option<Self>{
         if ICONS_ONLY.get() || !crate::flyout::motion() {return None;}
         unsafe{
             let mut f=Self::host(s)?;
@@ -450,23 +522,56 @@ impl Flight{
             }
             let t=Thumb::new(host,incoming)?;
             f.tracks.push((t,incoming.id,fit(from,incoming.bounds),local(incoming.bounds,s)));
+            // Rebase both tracks before the host becomes visible. The previous
+            // timer may not have drawn its next frame yet.
+            if let Some(prev)=previous {f.resume(prev);}
+            f.start=Instant::now();
             f.step();
             let _=ShowWindow(host,SW_SHOWNOACTIVATE);
             Some(f)
         }
     }
+    // Rapid switches stay on the same monitor. Keep the existing DWM host
+    // alive and rebase from the last displayed frame, not from wall time.
+    fn redirect(&mut self,screen:RECT,from:RECT,to:RECT,out:Option<&Entry>,incoming:&Entry)->bool {
+        if !crate::flyout::motion() || self.still.is_some() || self.landed.is_some() {return false;}
+        let mut bounds=RECT::default();
+        if unsafe{GetWindowRect(self.host,&mut bounds)}.is_err() || bounds!=screen {return false;}
+        let current=|id:Id,default:RECT|self.tracks.iter().find(|v|v.1==id)
+            .map_or(default,|v|tween(v.2,v.3,self.displayed.get()));
+        let mut next=Vec::with_capacity(2);
+        let outgoing=out.and_then(|e|{
+            let thumb=Thumb::new(self.host,e)?;
+            next.push((thumb,e.id,current(e.id,local(e.bounds,screen)),fit(to,e.bounds)));
+            Some(e.id)
+        });
+        let Some(thumb)=Thumb::new(self.host,incoming) else{return false;};
+        next.push((thumb,incoming.id,current(incoming.id,fit(from,incoming.bounds)),local(incoming.bounds,screen)));
+        let old=std::mem::replace(&mut self.tracks,next);
+        self.outgoing=outgoing;
+        self.start=Instant::now();
+        self.arrived=false;
+        self.handoff=None;
+        self.restoring=None;
+        self.pending=None;
+        self.priming=false;
+        self.step();
+        drop(old);
+        true
+    }
     fn host(s:RECT)->Option<Self>{
         unsafe{
             let host=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP|WS_EX_LAYERED|WS_EX_TOPMOST|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,
                 w!("STATIC"),w!("Stage motion"),WS_POPUP,s.left,s.top,width(s),height(s),None,None,GetModuleHandleW(None).ok()?,None).ok()?;
-            let f=Self{host,tracks:Vec::new(),start:Instant::now(),pending:None,landed:None,outgoing:None,priming:false,restoring:None,still:None,arrived:false};
+            let f=Self{host,handoff:None,tracks:Vec::new(),start:Instant::now(),displayed:Default::default(),pending:None,landed:None,outgoing:None,priming:false,restoring:None,still:None,arrived:false};
             SetLayeredWindowAttributes(host,COLORREF(0),255,LWA_ALPHA).ok()?;
             Some(f)
         }
     }
     fn progress(&self)->f32{(self.start.elapsed().as_secs_f32()/TRAVEL).min(1.)}
     fn step(&self)->bool{
-        let t=self.progress();
+        let t=if self.priming{0.}else{self.progress()};
+        self.displayed.set(t);
         let fade=self.landed.map_or(1.,|at|{
             let hold=if self.still.is_some(){0.056}else{0.024};
             let t=((at.elapsed().as_secs_f32()-hold)/0.072).clamp(0.,1.);
@@ -484,13 +589,12 @@ impl Flight{
         t<1. || (self.landed.is_some() && fade>0.)
     }
     fn resume(&mut self,prev:&Self){
-        let t=prev.progress();
+        let t=prev.displayed.get();
         for (_,id,start,_) in &mut self.tracks{
             if let Some((_,_,a,b))=prev.tracks.iter().find(|v|v.1==*id){
                 *start=tween(*a,*b,t);
             }
         }
-        self.step();
     }
 }
 
@@ -563,7 +667,16 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
             return LRESULT(0);
         }
         WALLPAPER|WM_MOUSEMOVE|WM_LBUTTONDOWN|WM_LBUTTONUP|WM_RBUTTONUP|WM_MOUSEWHEEL|WM_TIMER|WM_CAPTURECHANGED|0x02a3=>{
-            crate::push(crate::Ev::Stage(h,msg,wp.0));return LRESULT(0)
+            // Keep the position from delivery, even if the pointer has moved by dispatch.
+            let point=match msg {
+                WM_LBUTTONDOWN|WM_LBUTTONUP|WM_RBUTTONUP|WM_MOUSEWHEEL=>{
+                    let mut p=POINT{x:lp.0 as i16 as i32,y:(lp.0>>16) as i16 as i32};
+                    if msg!=WM_MOUSEWHEEL && !windows::Win32::Graphics::Gdi::ClientToScreen(h,&mut p).as_bool(){return LRESULT(0);}
+                    Some(p)
+                }
+                _=>None,
+            };
+            crate::push(crate::Ev::Stage(h,msg,wp.0,point));return LRESULT(0)
         }
         _=>{}
     }
@@ -595,7 +708,7 @@ impl Rail {
         self.scratch=None;
         self.rows=RowMotion::default();self.reveal=Spring::default();self.lift=Default::default();self.closing=false;
         for t in [CLOSE,EDGE,REVEAL]{cancel(self.host,t);}
-        self.area=rect(self.screen.left,self.screen.top+height(self.screen)/4,self.px(4.).max(3),height(self.screen)/2);
+        self.area=rect(self.screen.left+inset(self.screen),self.screen.top+height(self.screen)/4,self.px(4.).max(3),height(self.screen)/2);
         if self.blocked {unsafe{let _=ShowWindow(self.host,SW_HIDE);}return;}
         if let Some(mut sf)=gfx::Surface::new(width(self.area) as u32,height(self.area) as u32){
             sf.bytes().fill(1);
@@ -661,7 +774,7 @@ impl Rail {
         if !SIDEBAR.get() || self.blocked || !self.engaged || self.available()==0 ||
             crate::desktop_slide::active() || crate::overview::awake(){return false;}
         let h=self.pitch()*self.compact_count() as i32;
-        let zone=rect(self.screen.left,self.screen.top+(height(self.screen)-h)/2,
+        let zone=rect(self.screen.left+inset(self.screen),self.screen.top+(height(self.screen)-h)/2,
             self.compact_width()+self.px(8.),h);
         let obstructs=|hwnd:HWND|unsafe{
             let mut b=RECT::default();
@@ -716,29 +829,29 @@ impl Rail {
     fn index_before_expand(&self,p:POINT)->usize{
         self.hot.unwrap_or_else(||((p.y-self.area.top).max(0)/self.pitch()) as usize)
     }
+    fn visibility(&self,i:usize,id:Id)->f32{
+        let mut alpha=(self.reveal.v*(1.+0.07*i as f32)-0.07*i as f32).clamp(0.,1.)*self.rows.opacity[i];
+        if self.arc(){
+            let start=if i+self.page<self.compact_count(){1.}else{0.};
+            let end=((2.5-self.distance(i).abs())*2.).clamp(0.,1.);
+            alpha*=start+(end-start)*self.spread.v;
+        }
+        if let Some(f)=self.flight.as_ref().filter(|f|f.outgoing==Some(id)){
+            alpha*=((f.displayed.get()-0.68)/0.26).clamp(0.,1.);
+        }
+        alpha
+    }
     fn index(&self,p:POINT)->Option<usize>{
         if !contains(self.area,p){return None;}
-        if self.wide(){
-            if !self.arc(){
-                if self.rows.start.is_some(){
-                    let y=p.y-self.area.top;
-                    return (0..self.visible).filter_map(|i|{
-                        let r=self.slot(i);
-                        let delta=(y-(r.top+r.bottom)/2).abs();
-                        (self.rows.opacity[i]>0.15 && delta<=self.pitch()/2).then_some((delta,i))
-                    }).min().map(|(_,i)|i);
-                }
-                let i=((p.y-self.area.top)/self.pitch()) as usize;
-                return (i<self.visible).then_some(i);
-            }
-            return (0..self.visible).find(|&i|{
-                let r=self.slot(i);
-                self.distance(i).abs()<=2.35 && p.y>=self.area.top+r.top && p.y<self.area.top+r.bottom &&
-                p.x>=self.area.left+r.left-self.px(16.) && p.x<=self.area.left+r.right
-            });
-        }
-        let i=(p.y-self.area.top)/self.pitch();
-        (i>=0 && (i as usize)<self.visible).then_some(i as usize)
+        let x=p.x-self.area.left;
+        let y=p.y-self.area.top;
+        (0..self.visible).filter_map(|i|{
+            let id=self.rows.ids[i]?;
+            let r=self.slot(i);
+            if self.visibility(i,id)<0.15 || x<r.left-self.px(20.) || x>r.right+self.px(5.) ||
+                y<r.top-self.px(4.) || y>r.bottom+self.px(18.) {return None;}
+            Some(((y-(r.top+r.bottom)/2).abs(),i))
+        }).min().map(|(_,i)|i)
     }
     fn slot(&self,i:usize)->RECT {
         let z=self.lift[i].v;
@@ -791,7 +904,7 @@ impl Rail {
     fn animate(&mut self){
         if !self.open{return;}
         let elapsed=self.tick.elapsed().as_secs_f32();
-        let dt=if elapsed>0.12 {0.012}else{elapsed.clamp(0.001,0.05)};
+        let dt=if elapsed>0.12 {0.012}else{elapsed.min(0.05)};
         self.tick=Instant::now();
         let snap=!crate::flyout::motion();
         let mut more=self.reveal.step(!self.closing,dt*0.86,snap);
@@ -811,6 +924,10 @@ impl Rail {
             return;
         }
         self.paint();
+        if !self.closing && self.drag.is_none() && (self.arc()||self.rows.start.is_some()){
+            let next=self.index(cursor());
+            if self.hot!=next {self.hot=next;more=true;}
+        }
         if more || self.rows.start.is_some(){timer(self.host,REVEAL,15);}else{cancel(self.host,REVEAL);self.scratch=None;}
     }
     fn paint(&mut self){
@@ -834,14 +951,18 @@ impl Rail {
         let was_moving=self.rows.start.is_some();
         self.rows.update(ids,Instant::now(),glide,&mut self.lift);
         if !was_moving && self.rows.start.is_some(){timer(self.host,REVEAL,15);}
+        // Keep a bounded set of recently visible icons through row swaps.
+        // Do not synchronously fetch the same icon whenever a window returns.
+        if self.icons.len()>LIMIT*2 {
+            self.icons.retain(|(id,_)|entries.iter().any(|g|g[0].id==*id));
+        }
         let wide=self.wide();
         let _probe=self.probe.begin(!entries.is_empty() && !ICONS_ONLY.get());
         sync_previews(&mut self.thumbs,self.host,entries,wide);
-        self.icons.retain(|(id,_)|entries.iter().any(|g|g[0].id==*id));
         let side=self.px(if wide{(44.*self.unit()).clamp(36.,50.)}else{24.});
         for g in entries {
             let id=g[0].id;
-            if !id.valid() || self.icons.iter().any(|v|v.0==id){continue;}
+            if self.icons.iter().any(|v|v.0==id) || !id.valid(){continue;}
             let mut icon=0;
             if wide {unsafe{let _=SendMessageTimeoutW(id.0,WM_GETICON,WPARAM(ICON_BIG as usize),LPARAM(0),
                 SMTO_ABORTIFHUNG|SMTO_BLOCK,4,Some(&mut icon));}
@@ -878,7 +999,7 @@ impl Rail {
         }
         let mut badges=self.overlay.and_then(|_|self.badge_buf.take().filter(|b|b.w==badge_w as u32 && b.h==h as u32).or_else(||gfx::Surface::new(badge_w as u32,h as u32)));
         if let Some(b)=badges.as_mut(){b.bytes().fill(0);}
-        self.area=rect(self.screen.left,self.screen.top+(height(self.screen)-h)/2,w,h);
+        self.area=rect(self.screen.left+inset(self.screen),self.screen.top+(height(self.screen)-h)/2,w,h);
         let Some(mut sf)=self.scratch.take().filter(|s|s.w==w as u32 && s.h==h as u32)
             .or_else(||gfx::Surface::new(w as u32,h as u32)) else{self.collapse();return};
         if self.arc() {
@@ -907,17 +1028,7 @@ impl Rail {
             // One continuous surface keeps window text sharp during the scale and slide.
             let tilt=0.0_f32;
             let depth=0.0_f32;
-            let reveal=(self.reveal.v*(1.+0.07*i as f32)-0.07*i as f32).clamp(0.,1.);
-            let reveal=if self.arc(){
-                let start=if i+self.page<self.compact_count(){1.}else{0.};
-                let end=((2.5-self.distance(i).abs())*2.).clamp(0.,1.);
-                reveal*(start+(end-start)*self.spread.v)
-            }else{reveal};
-            let reveal=reveal*self.rows.opacity[i];
-            // The moving thumbnail owns these pixels until it reaches its slot.
-            let reveal=if let Some(f)=self.flight.as_ref().filter(|f|f.outgoing==Some(e.id)){
-                reveal*((f.progress()-0.68)/0.26).clamp(0.,1.)
-            }else{reveal};
+            let reveal=self.visibility(i,e.id);
             let a=|alpha:f32|(alpha*reveal) as u8;
             let scale=(width(r) as f32/width(e.bounds) as f32).min(height(r) as f32/height(e.bounds) as f32);
             let tw=((width(e.bounds) as f32*scale) as i32).max(if wide{44}else{BANDS as i32});
@@ -1071,7 +1182,11 @@ impl Rail {
     }
     fn park_background(&mut self){
         for g in self.groups.iter_mut().skip(1){
-            for e in g{e.remember();e.id.park();}
+            for e in g{
+                if unsafe{IsIconic(e.id.0).as_bool()}{continue;}
+                e.remember();
+                e.id.park();
+            }
         }
     }
     fn motion_tick(&mut self){
@@ -1102,17 +1217,32 @@ impl Rail {
             if f.pending.is_some() && f.outgoing.is_some() && !f.arrived{
                 // Allow the final geometry to reach the compositor first.
                 f.arrived=true;
+                if let Some((id,_))=f.pending {
+                    if id.marked() && unsafe{IsIconic(id.0).as_bool()} {
+                        if let Some((_,_,_,dest))=f.tracks.iter().find(|v|v.1==id){
+                            f.handoff=unsafe{Handoff::begin(f.host,*dest)};
+                        }
+                    }
+                }
                 timer(self.host,MOTION,16);
                 return;
+            }
+            if let Some(read)=f.handoff.take() {
+                match read.pixels.try_recv(){
+                    Ok(pixels) if read.start.elapsed().as_millis()<=64 && f.pending.is_some_and(|(id,_)|id.marked() && unsafe{IsIconic(id.0).as_bool()})=>{
+                        f.still=unsafe{Still::present(f.host,pixels)};
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) if read.start.elapsed().as_millis()<40=>{
+                        f.handoff=Some(read);
+                        timer(self.host,MOTION,10);
+                        return;
+                    }
+                    _=>{} // The live DWM thumbnail remains through the fade.
+                }
             }
             if let Some((id,focus))=f.pending.take(){
                 if id.valid() && self.groups.first().is_some_and(|g|g[0].id==id){
                     // Keep the last frame opaque through asynchronous restore.
-                    if f.arrived && id.marked() && unsafe{IsIconic(id.0).as_bool()} {
-                        if let Some((_,_,_,dest))=f.tracks.iter().find(|v|v.1==id){
-                            f.still=unsafe{Still::capture(f.host,*dest)};
-                        }
-                    }
                     f.restoring=Some(Instant::now());
                     self.apply(focus);
                     if self.open{self.paint();}
@@ -1127,7 +1257,7 @@ impl Rail {
             }
             self.flight=None;
         }else{
-            if f.outgoing.is_some() && f.pending.is_some() && f.progress()>0.68 && self.open && !self.closing {
+            if f.outgoing.is_some() && f.pending.is_some() && f.displayed.get()>0.68 && self.open && !self.closing {
                 self.paint();
             }
             timer(self.host,MOTION,12);
@@ -1137,7 +1267,7 @@ impl Rail {
         let k=if self.wide(){self.unit()}else{1.};
         let h=self.px(if self.wide(){112.*k}else{72.});
         let center=height(self.screen)/2-self.pitch()*(self.compact_count().max(1) as i32-1)/2;
-        rect(self.px(18.*k),center-h/2,self.px(if self.wide(){165.*k}else{111.}),h)
+        rect(inset(self.screen)+self.px(18.*k),center-h/2,self.px(if self.wide(){165.*k}else{111.}),h)
     }
     fn choose(&mut self,id:Id,join:bool,slot:usize){
         if !id.valid() || self.blocked || !unsafe{eligible(id.0)}{return;}
@@ -1146,7 +1276,7 @@ impl Rail {
         if slot>=LIMIT || slot>=self.visible{return;}
         let from=self.slot(slot);
         let to=self.return_slot();
-        let offset=|r:RECT|rect(r.left,r.top+self.area.top-self.screen.top,width(r),height(r));
+        let offset=|r:RECT|rect(r.left+self.area.left-self.screen.left,r.top+self.area.top-self.screen.top,width(r),height(r));
         let old=self.groups.first().map(|g|g[0].clone());
         let id=if !join && self.groups.first().is_some_and(|g|g[0].id==id && g.len()>1) {
             self.groups[0][1].id
@@ -1154,11 +1284,16 @@ impl Rail {
         let changed=!self.groups.first().is_some_and(|g|g.iter().any(|e|e.id==id));
         if !select(&mut self.groups,id,join){return;}
         self.follow=None;cancel(self.host,FOLLOW);
-        let last=self.flight.take();
+        let mut last=self.flight.take();
         cancel(self.host,MOTION);
         if changed {
-            self.flight=Flight::start(self.screen,offset(from),to,if join{None}else{old.as_ref()},&self.groups[0][0]);
-            if let (Some(f),Some(prev))=(self.flight.as_mut(),last.as_ref()){f.resume(prev);}
+            let out=if join{None}else{old.as_ref()};
+            let incoming=&self.groups[0][0];
+            self.flight=if last.as_mut().is_some_and(|f|f.redirect(self.screen,offset(from),to,out,incoming)){
+                last.take()
+            }else{
+                Flight::start(self.screen,offset(from),to,out,incoming,last.as_ref())
+            };
         }
         self.launch(true);
     }
@@ -1179,9 +1314,11 @@ impl Rail {
             self.hot=None;self.sync_sidebar();
         }
     }
-    fn event(&mut self,msg:u32,wp:usize){ self.event_at(msg,wp,cursor()); }
-    fn event_at(&mut self,msg:u32,wp:usize,p:POINT){
+    #[cfg(test)]
+    fn event(&mut self,msg:u32,wp:usize){self.event_at(msg,wp,None);}
+    fn event_at(&mut self,msg:u32,wp:usize,point:Option<POINT>){
         if self.blocked{return;}
+        let p=point.unwrap_or_else(cursor);
         match msg{
             WALLPAPER if wp==SERIAL.load(Ordering::Relaxed) && crate::is_desktop(unsafe{GetForegroundWindow()})
                 && !crate::desktop_slide::active() && !crate::desktop_raised() && !crate::overview::awake()=>{
@@ -1231,7 +1368,7 @@ impl Rail {
                 if !self.wide() && p.y>=self.area.bottom-self.px(9.) && self.page+self.visible<self.available(){self.page+=1;self.paint();return;}
                 if let Some(i)=self.index(p){
                     if self.wide(){self.scroll.goal=self.scroll.at;self.scroll.velocity=0.;}
-                    let Some(id)=self.groups.get(self.first+self.page+i).map(|g|g[0].id) else{return;};
+                    let Some(id)=self.rows.ids[i] else{return;};
                     self.drag=Some((id,p));unsafe{SetCapture(self.host);}
                 }
             }
@@ -1251,7 +1388,7 @@ impl Rail {
             WM_CAPTURECHANGED=>{self.drag=None;if self.open && !contains(self.area,p){timer(self.host,CLOSE,320);}}
             WM_RBUTTONUP if self.open && self.pending().is_none()=>{
                 if let Some(i)=self.index(p) {
-                    let Some(id)=self.groups.get(self.first+self.page+i).map(|g|g[0].id) else{return;};
+                    let Some(id)=self.rows.ids[i] else{return;};
                     if split(&mut self.groups,id){self.apply(true);self.paint();}
                 }
             }
@@ -1270,17 +1407,18 @@ impl Rail {
                     self.animate();
                     return;
                 }
-                self.page=if (wp>>16) as i16>0 {self.page.saturating_sub(1)}else{self.page+1};
-                self.paint();
+                let old=self.page;
+                self.page=if (wp>>16) as i16>0 {old.saturating_sub(1)}else{(old+1).min(self.available().saturating_sub(self.visible))};
+                if self.page!=old {self.paint();}
             }
             _=>{}
         }
     }
 }
-pub fn event(h:HWND,msg:u32,wp:usize){
+pub fn event(h:HWND,msg:u32,wp:usize,point:Option<POINT>){
     RAILS.with(|v|{
         let Ok(mut rails)=v.try_borrow_mut() else{return};
-        if let Some(r)=rails.iter_mut().find(|r|r.host==h){r.event(msg,wp);}
+        if let Some(r)=rails.iter_mut().find(|r|r.host==h){r.event_at(msg,wp,point);}
     });
 }
 pub fn off(){
@@ -1383,12 +1521,11 @@ pub fn activate_parked(h:HWND)->bool{
             let previous=rail.groups.first().and_then(|g|g.first()).cloned();
             let side=rail.return_slot();
             let from=rail.thumbs.iter().position(|t|t.id==id).filter(|&i|rail.open && i<rail.visible)
-                .map(|i|{let mut r=rail.slot(i);let dy=rail.area.top-rail.screen.top;r.top+=dy;r.bottom+=dy;r})
+                .map(|i|{let mut r=rail.slot(i);let dx=rail.area.left-rail.screen.left;r.left+=dx;r.right+=dx;let dy=rail.area.top-rail.screen.top;r.top+=dy;r.bottom+=dy;r})
                 .unwrap_or(side);
             if !select(&mut rail.groups,id,false){return false;}
             let last=rail.flight.take();
-            rail.flight=Flight::start(rail.screen,from,side,previous.as_ref(),&rail.groups[0][0]);
-            if let (Some(f),Some(prev))=(rail.flight.as_mut(),last.as_ref()){f.resume(prev);}
+            rail.flight=Flight::start(rail.screen,from,side,previous.as_ref(),&rail.groups[0][0],last.as_ref());
             rail.launch(true);
             return true;
         }
@@ -1419,7 +1556,7 @@ pub fn moved(h:HWND){
     let p=cursor();
     RAILS.with(|v|for r in v.borrow_mut().iter_mut(){
         if !r.blocked && (r.open || SIDEBAR.get()){r.sync_sidebar();}
-        if r.engaged && !r.blocked && r.pending().is_none() && contains(r.screen,p) && p.x<r.screen.left+r.px(24.)
+        if r.engaged && !r.blocked && r.pending().is_none() && contains(r.screen,p) && p.x>=r.area.left && p.x<r.area.left+r.px(24.)
             && split(&mut r.groups,Id(h,shell::window_pid(h))){
             r.apply(true);
             r.sync_sidebar();
@@ -1432,6 +1569,15 @@ pub fn moved(h:HWND){
 mod tests{
     use super::*;
     fn fake(n:usize)->Entry{Entry{id:Id(HWND(n as *mut _),n as u32),bounds:rect(80,50,800,600),app:n.to_string(),layout:None,title:n.to_string()}}
+    #[test]
+    fn left_dock_inset_is_monitor_local(){
+        let a=rect(-1920,0,1920,1080);
+        set_dock_inset(Some((a,80)));
+        assert_eq!(inset(a),80);
+        assert_eq!(inset(rect(0,0,1920,1080)),0);
+        set_dock_inset(None);
+        assert_eq!(inset(a),0);
+    }
     #[test]
     fn wallpaper_click_rejects_drag_and_hold(){
         let p=POINT{x:-200,y:34};
@@ -1599,11 +1745,11 @@ mod tests{
         let mut real=Rail::new(display).unwrap();
         let edge=POINT{x:real.area.left+1,y:(real.area.top+real.area.bottom)/2};
         for _ in 0..12{
-            real.event_at(WM_MOUSEMOVE,0,edge);
-            real.event_at(WM_TIMER,EDGE,edge);
+            real.event_at(WM_MOUSEMOVE,0,Some(edge));
+            real.event_at(WM_TIMER,EDGE,Some(edge));
             assert!(real.open,"real edge timer did not open the rail");
-            real.event_at(0x02a3,0,edge);
-            real.event_at(WM_TIMER,CLOSE,POINT{x:real.screen.right-2,..edge});
+            real.event_at(0x02a3,0,Some(edge));
+            real.event_at(WM_TIMER,CLOSE,Some(POINT{x:real.screen.right-2,..edge}));
             real.collapse();
         }
         drop(real);
@@ -1632,8 +1778,8 @@ mod tests{
                         let s=r.slot(0);
                         let p=POINT{x:r.area.left+(s.left+s.right)/2,y:r.area.top+(s.top+s.bottom)/2};
                         assert_eq!(r.index(p),Some(0));
-                        r.event_at(WM_MOUSEMOVE,0,p);
-                        r.event_at(WM_MOUSEWHEEL,(-120i16 as u16 as usize)<<16,p);
+                        r.event_at(WM_MOUSEMOVE,0,Some(p));
+                        r.event_at(WM_MOUSEWHEEL,(-120i16 as u16 as usize)<<16,Some(p));
                         r.scroll.at=r.scroll.goal;r.spread.v=if r.wide(){1.}else{0.};
                         r.paint();frames+=3;
                         // A disappearing source, a failed registration in the
@@ -1680,7 +1826,11 @@ mod tests{
             let mut list=vec![];
             let d=display::Display::primary();
             for i in 0..7{
-                let bounds=rect(d.rect.left+600+10*i,d.rect.top+110+15*i,790,570);
+                // A running second Dock may draw an unrelated genie over the sampling
+                // point. Also allow a non-overlapping arrangement for that environment.
+                let bounds=if std::env::var_os("STAGE_SEPARATE").is_some() && i!=1 {
+                    rect(d.rect.left+10*i,d.rect.top+110+15*i,390,420)
+                }else{rect(d.rect.left+600+10*i,d.rect.top+110+15*i,790,570)};
                 let h=CreateWindowExW(WINDOW_EX_STYLE(0),w!("STATIC"),w!("Stage test"),WS_OVERLAPPEDWINDOW,
                     bounds.left,bounds.top,width(bounds),height(bounds),None,None,GetModuleHandleW(None).unwrap(),None).unwrap();
                 if let Ok(icon)=LoadIconW(None,[IDI_INFORMATION,IDI_WARNING,IDI_APPLICATION,IDI_QUESTION,IDI_INFORMATION][i as usize%5]){
@@ -1753,7 +1903,22 @@ mod tests{
                     if start.elapsed().as_millis()<190{continue;}
                     let image=gfx::capture_screen(b.left+180,b.top+130,32,32).unwrap();
                     let avg=image.data().chunks_exact(4).map(|p|p[0] as u32).sum::<u32>()/1024;
-                    if !IsIconic(next.id.0).as_bool(){darkest=darkest.min(avg);}
+                    if !IsIconic(next.id.0).as_bool(){
+                        if std::env::var_os("STAGE_TRACE").is_some(){
+                            let mut layers=vec![];
+                            let mut win=GetTopWindow(None);
+                            while let Ok(h)=win{
+                                let mut bounds=RECT::default();
+                                if IsWindowVisible(h).as_bool() && GetWindowRect(h,&mut bounds).is_ok() && contains(bounds,POINT{x:b.left+180,y:b.top+130}){
+                                    layers.push(if h==next.id.0{"target".to_string()}else{crate::class_of(h)});
+                                    if h==next.id.0||layers.len()>5{break;}
+                                }
+                                win=GetWindow(h,GW_HWNDNEXT);
+                            }
+                            println!("frame={} bright={} forced={} still={} layers={layers:?}",start.elapsed().as_millis(),avg,forced,r.flight.as_ref().is_some_and(|f|f.still.is_some()));
+                        }
+                        darkest=darkest.min(avg);
+                    }
                 }
                 if std::env::var_os("STAGE_TEST_CLEAR").is_some(){
                     println!("forced blank frames={forced}, minimum displayed luminance={darkest}");
@@ -1931,7 +2096,7 @@ mod tests{
             let a=r.slot(0);
             let b=r.slot(1);
             crate::flyout::set_motion(true);
-            let f=Flight::start(d.rect,a,b,Some(&clients[0]),&clients[1]).unwrap();
+            let f=Flight::start(d.rect,a,b,Some(&clients[0]),&clients[1],None).unwrap();
             while f.step(){pump(15);}
             drop(f);
             sample("after animation");
@@ -1940,8 +2105,15 @@ mod tests{
                 let next=r.groups[1][0].clone();
                 assert!(select(&mut r.groups,next.id,false));
                 let previous=r.flight.take();
-                r.flight=Flight::start(d.rect,a,b,Some(&old),&next);
-                if let Some(prev)=previous{r.flight.as_mut().unwrap().resume(&prev);}
+                r.flight=Flight::start(d.rect,a,b,Some(&old),&next,previous.as_ref());
+                if let Some(prev)=previous{
+                    let cur=r.flight.as_ref().unwrap();
+                    for (_,id,from,_) in &cur.tracks{
+                        if let Some((_,_,start,end))=prev.tracks.iter().find(|v|v.1==*id){
+                            assert_eq!(*from,tween(*start,*end,prev.displayed.get()));
+                        }
+                    }
+                }
                 r.launch(false);
                 if turn==0{assert!(!old.id.marked() && !IsIconic(old.id.0).as_bool());}
                 pump(35);

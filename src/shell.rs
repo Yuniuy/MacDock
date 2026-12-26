@@ -66,7 +66,7 @@ pub fn item_aumid(parsing: &str) -> Option<String> {
 }
 
 /// Extract Chromium's explicitly selected profile directory from launch arguments.
-fn profile_directory(args: &str) -> Option<String> {
+pub(crate) fn profile_directory(args: &str) -> Option<String> {
     let mut args = args.trim().chars().peekable();
     while args.peek().is_some() {
         while args.peek().is_some_and(|c| c.is_whitespace()) { args.next(); }
@@ -105,26 +105,26 @@ mod profile_argument_tests {
     }
 }
 
-/// Read a shortcut's app identity and browser profile, if explicitly set in its arguments.
-pub fn shortcut_identity(parsing: &str) -> (Option<String>, Option<String>) {
+/// Preserve all launch arguments for pin comparisons, not just browser profiles.
+pub fn shortcut_identity(parsing: &str) -> Option<(Option<String>, String)> {
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 
     unsafe {
         let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) else {
-            return (None, None);
+            return None;
         };
         let w = wide(parsing);
         let Ok(persist) = link.cast::<windows::Win32::System::Com::IPersistFile>() else {
-            return (None, None);
+            return None;
         };
         if persist.Load(PCWSTR(w.as_ptr()), windows::Win32::System::Com::STGM_READ).is_err() {
-            return (None, None);
+            return None;
         }
         let aumid = link.cast::<IPropertyStore>().ok().and_then(|store| read_string(&store, &PKEY_AppUserModel_ID));
-        let mut args = [0u16; 2048];
-        let args = link.GetArguments(&mut args).ok().map(|_| from_wide(&args));
-        (aumid, args.as_deref().and_then(profile_directory))
+        let mut args = vec![0u16; 32768];
+        link.GetArguments(&mut args).ok()?;
+        Some((aumid, from_wide(&args)))
     }
 }
 
@@ -557,7 +557,9 @@ pub fn restore(h: HWND) {
         }
         #[cfg(test)]
         RESTORE_COUNTS.update(|(calls, commands)| (calls, commands + 1));
-        if !ShowWindowAsync(h, SW_RESTORE).as_bool() {
+        let mut wp=WINDOWPLACEMENT{ length:std::mem::size_of::<WINDOWPLACEMENT>() as u32,..Default::default() };
+        let maximize=GetWindowPlacement(h,&mut wp).is_ok() && wp.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0;
+        if !ShowWindowAsync(h, if maximize {SW_SHOWMAXIMIZED} else {SW_RESTORE}).as_bool() {
             let _ = PostMessageW(h, WM_SYSCOMMAND, windows::Win32::Foundation::WPARAM(SC_RESTORE as usize), LPARAM(0));
         }
     }
@@ -565,28 +567,30 @@ pub fn restore(h: HWND) {
 
 /// Puts text on the clipboard; false when the clipboard is busy.
 pub fn copy_text(s: &str) -> bool {
+    copy_text_owned(HWND::default(), s)
+}
+
+pub fn copy_text_owned(owner: HWND, s: &str) -> bool {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     use windows::Win32::System::Ole::CF_UNICODETEXT;
     let w: Vec<u16> = s.encode_utf16().chain(Some(0)).collect();
     unsafe {
-        if OpenClipboard(HWND::default()).is_err() {
-            return false;
-        }
-        let _ = EmptyClipboard();
-        let ok = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2).ok().is_some_and(|h| {
-            let p = GlobalLock(h) as *mut u16;
-            if p.is_null() {
-                return false;
-            }
+        let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2) else { return false; };
+        let p = GlobalLock(h) as *mut u16;
+        if !p.is_null() {
             std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
             let _ = GlobalUnlock(h);
-            // the clipboard owns the memory from here; on failure it is a few bytes left behind
-            SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(h.0)).is_ok()
-        });
-        let _ = CloseClipboard();
-        ok
+            if OpenClipboard(owner).is_ok() {
+                let ok = EmptyClipboard().is_ok()
+                    && SetClipboardData(CF_UNICODETEXT.0 as u32, HANDLE(h.0)).is_ok();
+                let _ = CloseClipboard();
+                if ok { return true; }
+            }
+        }
+        let _ = windows::Win32::Foundation::GlobalFree(h);
+        false
     }
 }
 

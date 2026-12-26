@@ -1,0 +1,92 @@
+name: Build signed Windows candidate (no release)
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: macdock-production-signing
+  cancel-in-progress: false
+jobs:
+  candidate:
+    if: github.repository == 'Yuniuy/MacDock' && github.ref == 'refs/heads/codex/v49.2' && vars.MACDOCK_SIGNING_ENABLED == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 180
+    environment: production-signing
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      MACDOCK_CERT_SHA256: ${{ vars.MACDOCK_CERT_SHA256 }}
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-gnu
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build IconTool and run tests before requesting signatures
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          if ($LASTEXITCODE) { throw 'Toolchain unavailable' }
+          cargo test --locked --target x86_64-pc-windows-gnu -- --test-threads=1
+          if ($LASTEXITCODE) { throw 'Tests failed' }
+          New-Item -ItemType Directory -Path target/signing/programs-in
+          ./scripts/Build-IconTool.ps1 -OutFile "$PWD/target/signing/programs-in/IconTool.exe"
+      - id: prepare
+        run: ./signing/pipeline.ps1 Prepare
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: scripts
+        with:
+          name: unsigned-scripts
+          path: target/signing/scripts-in/
+          if-no-files-found: error
+          retention-days: 1
+      - name: Request approval for exact PowerShell bytes
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: macdock-scripts
+          github-artifact-id: ${{ steps.scripts.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: target/signing/scripts-out
+      - name: Validate scripts and embed the signed updater
+        run: |
+          ./signing/pipeline.ps1 Scripts
+          $env:MACDOCK_SIGNED_UPDATER=(Resolve-Path target/signing/scripts-out/MacDock.Update.ps1).Path
+          cargo build --release --locked --features signed-updater --target x86_64-pc-windows-gnu
+          if ($LASTEXITCODE) { throw 'Build failed' }
+          Copy-Item target/x86_64-pc-windows-gnu/release/macdock.exe target/signing/programs-in/
+          ./signing/pipeline.ps1 Programs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: programs
+        with:
+          name: unsigned-programs
+          path: target/signing/programs-in/
+          if-no-files-found: error
+          retention-days: 1
+      - name: Request approval for both PE files
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: macdock-programs
+          github-artifact-id: ${{ steps.programs.outputs.artifact-id }}
+          parameters: |
+            version: "${{ steps.prepare.outputs.version }}"
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: target/signing/programs-out
+      - name: Verify Authenticode and timestamps, package, test v49.7 extraction
+        run: ./signing/pipeline.ps1 Package
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: verified-candidate
+          path: target/signing/verified/
+          if-no-files-found: error
+          retention-days: 7

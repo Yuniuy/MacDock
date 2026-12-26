@@ -72,9 +72,23 @@ pub fn check_weather_animation() {
 const TIMER_WALLPAPER: usize = 2;
 const WALL_DELAYS: [u32;3] = [140, 760, 1900];
 
+pub fn work_area_settled() {
+    if STARTED.with(|s|s.get()) {
+        let mut moving = false;
+        each(|w| moving |= w.dragging);
+        if moving { return; }
+        if layout_changed() { reload(); }
+        else { refresh_cards(); }
+    }
+}
+
 fn refresh_wallpaper() {
     gfx::forget_desktop();
-    gfx::wallpaper_probe(|| each(|w| {
+    gfx::wallpaper_probe(refresh_cards);
+}
+
+fn refresh_cards() {
+    each(|w| {
         if w.paused || w.dragging {
             // Resume/drop will rebuild at the final position.
             w.glass=None;
@@ -83,7 +97,7 @@ fn refresh_wallpaper() {
             w.shown.clear();
             w.render();
         }
-    }));
+    });
 }
 
 const TICK_MS: u32 = 5000;
@@ -156,6 +170,7 @@ pub fn reload() {
             while list.len() > groups.len() {
                 if let Some(w) = list.pop() { let _ = DestroyWindow(w.hwnd); }
             }
+            let mut occupied = Vec::with_capacity(groups.len());
             for (i, group) in groups.iter().enumerate() {
                 if i == list.len() {
                     let Some(w) = make_window(i, paused) else { break };
@@ -169,7 +184,8 @@ pub fn reload() {
                 let selected = group.iter().position(|&j| j == w.index &&
                     w.cfg.tiles.first().is_some_and(|t| t.kind == cfg.tiles[j].kind)).unwrap_or(0);
                 w.index = i;
-                w.configure(&visible);
+                w.configure(&visible, &occupied);
+                occupied.push(w.card());
                 w.deck = group.iter().map(|&j| (j,cfg.tiles[j].clone())).collect();
                 w.select_card(selected);
                 w.last_priority=None;
@@ -277,6 +293,55 @@ fn magnet_has_soft_entry_and_exact_drop() {
     }
     assert_eq!(magnet(12,12,false),0);
     assert_eq!(magnet(5,12,false),5);
+}
+
+// Only when reflowing, place the visible card, not its transparent margins.
+// Keep the user's saved origin so freeing the strip restores their layout.
+fn avoid_overlap(card: RECT, area: RECT, occupied: &[RECT], gap: i32) -> (i32, i32) {
+    let w = card.right - card.left;
+    let h = card.bottom - card.top;
+    let free = |x: i32, y: i32| occupied.iter().all(|r|
+        x + w <= r.left || x >= r.right || y + h <= r.top || y >= r.bottom);
+    if free(card.left, card.top) || w > area.right-area.left || h > area.bottom-area.top {
+        return (0,0);
+    }
+    let mut xs = vec![card.left, area.left, area.right - w];
+    let mut ys = vec![card.top, area.top, area.bottom - h];
+    for pad in [gap, 0] {
+        xs.truncate(3);
+        ys.truncate(3);
+        for r in occupied {
+            xs.extend([r.left - w - pad, r.right + pad]);
+            ys.extend([r.top - h - pad, r.bottom + pad]);
+        }
+        let mut best = None;
+        for &x in &xs {
+            if x < area.left || x + w > area.right { continue; }
+            for &y in &ys {
+                if y < area.top || y + h > area.bottom || !free(x,y) { continue; }
+                let dx = x-card.left;
+                let dy = y-card.top;
+                let score = i64::from(dx).pow(2) + i64::from(dy).pow(2);
+                if best.is_none_or(|(s,_,_)| score < s) { best = Some((score,dx,dy)); }
+            }
+        }
+        if let Some((_,dx,dy)) = best { return (dx,dy); }
+    }
+    (0,0)
+}
+
+#[test]
+fn side_strip_reflows_without_moving_an_unaffected_card() {
+    for scale in [1,2,3] {
+        let rect = |x,y,w,h| RECT{left:x*scale,top:y*scale,right:(x+w)*scale,bottom:(y+h)*scale};
+        let area=rect(-960,30,900,640);
+        let a=rect(-960,50,164,164);
+        let b=rect(-824,50,164,164);
+        assert_eq!(avoid_overlap(b,area,&[a],14*scale),(42*scale,0));
+        assert_eq!(avoid_overlap(b,area,&[rect(-1002,50,164,164)],14*scale),(0,0));
+        assert_eq!(avoid_overlap(rect(-350,50,164,164),area,&[rect(-224,50,164,164)],14*scale),(-52*scale,0));
+        assert_eq!(avoid_overlap(a,rect(-960,50,164,328),&[a],14*scale),(0,164*scale));
+    }
 }
 
 fn snap_rect(r: RECT, neighbours: &[RECT], unit: f32) -> (i32, i32) {
@@ -410,7 +475,8 @@ impl Light {
         let rows=plate.height() as usize;
         if dst.len()!=src.len() {return;}
         dst.copy_from_slice(src);
-        if self.power>0. {
+        let strength=gfx::material()[4] as f32/50.;
+        if self.power>0. && strength>0. {
             let radius=104.*u;
             let inv=1./(radius*radius);
             let r=RADIUS*u;
@@ -431,7 +497,7 @@ impl Light {
                     let offset=(j*stride+i)*4;
                     let depth=(r-len)/u;
                     let bevel=(1.-depth/13.).max(0.);
-                    let t=fall*fall*self.power;
+                    let t=(fall*fall*self.power*strength).min(1.);
                     let (nx,ny)=(qx/len.max(1.),qy/len.max(1.));
                     // Light entering the curved edge bends further than light
                     // through the flat centre. Fade the displacement at the lip.
@@ -985,10 +1051,10 @@ impl Widgets {
             self.render_from(old);
     }
 
-    fn configure(&mut self, cfg: &WidgetCfg) {
+    fn configure(&mut self, cfg: &WidgetCfg, occupied: &[RECT]) {
         self.cfg = cfg.clone();
         // Use the old grid as the default placement, but allocate only this card's surface.
-        self.layout(true);
+        self.layout(true, &[]);
         let Some(&(x, y, _, _)) = self.rects.get(self.index) else { return };
         let m = MARGIN * self.u();
         let fallback = (self.pos.0 + (x - m).round() as i32, self.pos.1 + (y - m).round() as i32);
@@ -996,12 +1062,12 @@ impl Widgets {
         self.cfg.position = "custom".into();
         self.cfg.offset = Some(tile.origin.unwrap_or(fallback));
         self.cfg.tiles = vec![tile];
-        self.place();
+        self.layout(false, occupied);
     }
 
-    fn place(&mut self) { self.layout(false); }
+    fn place(&mut self) { self.layout(false, &[]); }
 
-    fn layout(&mut self, grid: bool) {
+    fn layout(&mut self, grid: bool, occupied: &[RECT]) {
         self.stop_light();
         let origin = self.cfg.offset.filter(|_| self.cfg.position == "custom");
         let (wa, scale) = origin.map(|(x,y)| crate::display::work_at(POINT { x: x.saturating_add(48), y: y.saturating_add(48) }))
@@ -1036,6 +1102,11 @@ impl Widgets {
             (p, _) => corner(p),
         };
         if grid { return; }
+        if !occupied.is_empty() && !self.rects.is_empty() {
+            let (dx,dy) = avoid_overlap(self.card(), wa, occupied, g.round() as i32);
+            self.pos.0 += dx;
+            self.pos.1 += dy;
+        }
         unsafe {
             let after = if RAISED.with(|r| r.get()) { HWND_TOPMOST } else { HWND_BOTTOM };
             let _ = SetWindowPos(self.hwnd, after, self.pos.0, self.pos.1, w, h, SWP_NOACTIVATE);
@@ -1064,7 +1135,7 @@ impl Widgets {
         // Tint the transmitted light before refraction. Applying the veil
         // after the lens also darkens the specular reflection.
         let frost = style == "frosted";
-        gfx::blur(&mut under, match style { "clear"=>4., "frosted"=>8., _=>17. } * u);
+        gfx::blur(&mut under, gfx::frost(match style { "clear"=>4., "frosted"=>8., _=>17. } * u));
         if frost || style == "clear" {
             for p in under.data_mut().chunks_exact_mut(4) {
                 let rgb = transmitted([p[0],p[1],p[2]],frost);
@@ -2555,7 +2626,7 @@ impl Widgets {
             "system" => crate::shell::launch("taskmgr.exe"),
             "storage" => crate::shell::launch("shell:MyComputerFolder"),
             "traffic" => crate::shell::launch("ms-settings:network-status"),
-            "notes" => widget_data::edit_file(&widget_data::notes_path(), ""),
+            "notes" => crate::notes::open(),
             "tasks" => widget_data::edit_file(&widget_data::tasks_path(), widget_data::tasks_header()),
             "weather" if !tile.text.trim().is_empty() => crate::shell::launch("bingweather:"),
             "weather" | "countdown" => crate::push(crate::Ev::Settings(crate::fly_settings::Change::EditWidgets(self.index))),
@@ -2644,6 +2715,12 @@ impl Widgets {
             let zh=crate::i18n::lang()==crate::i18n::Lang::ZhCn;
             let label=|cn:&str,en:&str| Entry::named(if zh {cn}else{en});
             if matches!(page,WidgetMenu::Root) {
+                if tile.kind=="notes" {
+                    add(Entry::item("Edit Note").symbol("\u{E70F}"),Some(Act::EditNote));
+                    add(Entry::item("Copy All").symbol("\u{E8C8}"),Some(Act::CopyNote));
+                    add(Entry::item("Clear Note…").symbol("\u{E75C}"),Some(Act::ClearNote));
+                    add(Entry::Sep,None);
+                }
                 add(label("编辑小组件","Edit Widget").symbol("\u{E70F}"),Some(Act::Edit(i)));
                 add(label("调整大小","Resize").symbol("\u{E740}").gesture("›"),Some(Act::Page(WidgetMenu::Size)));
                 add(label("更多选项","More Options").symbol("\u{E712}").gesture("›"),Some(Act::Page(WidgetMenu::More)));
@@ -2689,6 +2766,9 @@ impl Widgets {
     fn apply_act(mut cfg: WidgetCfg, act: Act) {
         if matches!(act, Act::SetPos(i, _) | Act::Remove(i) | Act::Size(i, _) if i >= cfg.tiles.len()) { return; }
         match act {
+            Act::EditNote => return crate::notes::open(),
+            Act::CopyNote => return, // handled by the menu with its clipboard owner
+            Act::ClearNote => return crate::notes::clear(),
             Act::Page(_) => return,
             Act::Size(i, sz) => cfg.resize_group(i, sz),
             Act::Stack(i,j) => {
@@ -2744,6 +2824,9 @@ enum WidgetMenu {Root,Size,More}
 
 #[derive(Clone, Copy, Debug)]
 enum Act {
+    EditNote,
+    CopyNote,
+    ClearNote,
     Page(WidgetMenu),
     Stack(usize,usize),
     Detach(usize),
@@ -2918,6 +3001,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     if crate::widget_cfg::saves()!=version || with(h,|w|w.index)!=Some(index) {break;}
                     match chosen.and_then(|n|acts.get(n).copied()).flatten() {
                         Some(Act::Page(next))=>page=next,
+                        Some(Act::CopyNote)=>{crate::notes::copy_all(hwnd);break;}
                         Some(act)=>{Widgets::apply_act(cfg,act);break;}
                         None=>break,
                     }
@@ -3016,8 +3100,11 @@ mod tests {
     fn compact_widget_menu_keeps_delete_scoped_to_selected_tile() {
         let cfg=WidgetCfg{tiles:vec![crate::widget_cfg::Tile::new("clock"),crate::widget_cfg::Tile::new("notes")],..Default::default()};
         let (entries,acts)=Widgets::build_context_menu(&cfg,1,WidgetMenu::Root);
-        assert_eq!(entries.len(),5);
-        assert!(matches!(acts.as_slice(),[Some(Act::Edit(1)),Some(Act::Page(WidgetMenu::Size)),Some(Act::Page(WidgetMenu::More)),None,Some(Act::Remove(1))]));
+        let (clock,other)=Widgets::build_context_menu(&cfg,0,WidgetMenu::Root);
+        assert_eq!(clock.len(),5);
+        assert!(matches!(other[0],Some(Act::Edit(0))));
+        assert_eq!(entries.len(),9);
+        assert!(matches!(acts.as_slice(),[Some(Act::EditNote),Some(Act::CopyNote),Some(Act::ClearNote),None,Some(Act::Edit(1)),Some(Act::Page(WidgetMenu::Size)),Some(Act::Page(WidgetMenu::More)),None,Some(Act::Remove(1))]));
         assert!(matches!(entries.last(),Some(Entry::Item{danger:true,..})));
         for page in [WidgetMenu::Size,WidgetMenu::More] {
             let (_,other)=Widgets::build_context_menu(&cfg,1,page);
@@ -3379,15 +3466,15 @@ mod tests {
         let mut a = fake(cfg.clone());
         let mut b = fake(cfg.clone());
         b.index = 1;
-        a.configure(&cfg);
-        b.configure(&cfg);
+        a.configure(&cfg, &[]);
+        b.configure(&cfg, &[]);
         let before = b.pos;
         assert_ne!(a.pos, before);
         assert_eq!(a.rects.len(), 1);
         assert_eq!(b.rects.len(), 1);
         cfg.tiles[0].origin = Some((320, 240));
-        a.configure(&cfg);
-        b.configure(&cfg);
+        a.configure(&cfg, &[]);
+        b.configure(&cfg, &[]);
         assert_eq!(before, b.pos);
         assert_eq!(a.cfg.tiles[0].kind, "clock");
         assert_eq!(b.cfg.tiles[0].kind, "date");

@@ -261,11 +261,23 @@ fn moving_lens_is_local_and_preserves_coverage(){
 }
 
 /// Same sRGB light falloff and rim on every BGRA glass surface.
+// One atomic snapshot shared by the panel, widget and Dock renderers.
+static MATERIAL:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0x3232323232);
+pub fn set_material(v:[u8;5]){
+    MATERIAL.store(u64::from_le_bytes([v[0],v[1],v[2],v[3],v[4],0,0,0]),std::sync::atomic::Ordering::Relaxed);
+}
+pub fn material()->[u8;8]{MATERIAL.load(std::sync::atomic::Ordering::Relaxed).to_le_bytes()}
+pub fn frost(radius:f32)->f32{radius*(material()[1] as f32/50.).min(1.8)}
+
 pub fn glass_light(pm:&mut PixmapMut, tf:tiny_skia::Transform, rect:(f32,f32,f32,f32),
                    r:f32, center:(f32,f32), radius:f32, color:(u8,u8,u8,u8), rim:u8) {
         use tiny_skia::{FillRule,Paint,Transform,Color};
         use tiny_skia::{GradientStop,RadialGradient,Point,SpreadMode,Stroke};
         let (x,y,w,h)=rect;
+        let light=material()[4] as f32/50.;
+        if light==0. {return;}
+        let color=(color.0,color.1,color.2,(color.3 as f32*light) as u8);
+        let rim=(rim as f32*light) as u8;
         let (mx,my)=center;
         if mx<x-radius || mx>x+w+radius || my<y-radius || my>y+h+radius {return}
         let Some(path)=rrect(x,y,w,h,r) else{return};
@@ -1148,6 +1160,7 @@ pub fn soften(pm: &mut Pixmap) {
 /// transparent. The vertical passes walk whole rows with one sum per byte, so they read memory in order and
 /// vectorize; the sums are divided by a multiply. About 4x faster than one window per column (6 Dec 2026).
 pub fn blur(pm: &mut Pixmap, radius: f32) {
+    if radius<=0. {return;}
     let r = ((radius / 2.0) * 0.9).round().max(1.0) as usize;
     let (w, h) = (pm.width() as usize, pm.height() as usize);
     let data = pm.data_mut();
@@ -2106,6 +2119,9 @@ fn lens(
         [sd[i] as f32, sd[i + 1] as f32, sd[i + 2] as f32, sd[i + 3] as f32]
     };
     // well inside the rim the lens does nothing: those spans are a straight copy of the source
+    let [trans,_,bend,shine,..]=material();
+    let bend=bend as f32/50.;
+    let shine=shine as f32/50.;
     let inner = band.max(r);
     let (ix0, ix1) = (((x + inner) - x0 as f32).ceil().max(0.0) as i32, ((x + w - inner) - x0 as f32).floor().min(pw as f32) as i32);
     let (iy0, iy1) = ((y + band - y0 as f32).ceil() as i32, (y + h - band - y0 as f32).floor() as i32);
@@ -2139,9 +2155,9 @@ fn lens(
             if cov > 0.0 {
                 let ny: f32 = if top { -1.0 } else { 1.0 };
                 let e = (1.0 - depth / band).max(0.0);
-                let pull = lens_pull(band, e);
+                let pull = lens_pull(band, e)*bend;
                 let scy = origin.1 + py - ny * pull - src_at.1 - 0.5;
-                let split = dispersion(e,band);
+                let split = dispersion(e,band)*bend;
                 // A shifted channel can cross a texel boundary. Interpolate
                 // its own neighbours instead of extrapolating the green pair.
                 let rows = [scy-ny*split,scy,scy+ny*split].map(|v| {
@@ -2150,7 +2166,7 @@ fn lens(
                     (row(f as i32),row(f as i32+1),v-f)
                 });
                 let lit = (0.35 + 0.65 * (-ny * 0.85).max(0.0)).min(1.0);
-                let (gain, spec) = rim_light(depth, band, lit);
+                let (gain, spec) = rim_light(depth, band, lit); let spec=spec*shine;
 
                 for i in ix0..ix1 {
                     let sx = (offx + i).clamp(0, sw - 1) as usize * 4;
@@ -2184,14 +2200,14 @@ fn lens(
             let depth = -d; // px inside the rim
             // lens: near the rim, look further in (the wallpaper is pulled toward the edge and stretched)
             let e = (1.0 - depth / band).max(0.0);
-            let pull = lens_pull(band, e);
+            let pull = lens_pull(band, e)*bend;
             let (scx, scy) = (origin.0 + px - nx * pull - src_at.0 - 0.5, origin.1 + py - ny * pull - src_at.1 - 0.5);
             let (fx, fy) = (scx.floor(), scy.floor());
             let (tx, ty) = (scx - fx, scy - fy);
             let (ix, iy) = (fx as i32, fy as i32);
             let (a, b, c, dd) = (px_at(ix, iy), px_at(ix + 1, iy), px_at(ix, iy + 1), px_at(ix + 1, iy + 1));
             let mut col = [0f32; 4];
-            let split = dispersion(e,band);
+            let split = dispersion(e,band)*bend;
             for k in 0..3 {
                 let delta = (k as f32-1.)*split;
                 let (tx,ty)=(tx+nx*delta,ty+ny*delta);
@@ -2208,13 +2224,24 @@ fn lens(
             let key=(-ny*0.85-nx*0.15).max(0.);
             let glint=(2.*nx*ny).max(0.).powi(4);
             let lit=(0.35+0.65*key+0.57*glint).min(1.);
-            let (gain, spec) = rim_light(depth, band, lit);
+            let (gain, spec) = rim_light(depth, band, lit); let spec=spec*shine;
             let cov = (0.5 - d).clamp(0.0, 1.0); // anti-aliased edge
             let o = ((j * pw + i) * 4) as usize;
             for k in 0..3 {
                 od[o + k] = bevel(col[k], gain, spec, cov);
             }
             od[o + 3] = (255.0 * cov) as u8;
+        }
+    }
+    // Scale premultiplied pixels together. The native material skips this pass.
+    if trans!=50 {
+        let opacity=256-(trans.saturating_sub(50) as u16)*2;
+        let veil=50u16.saturating_sub(trans as u16)*4;
+        for p in od.chunks_exact_mut(4){
+            let a=p[3] as u16;
+            if veil!=0 {
+                for c in &mut p[..3]{*c=((*c as u16*(256-veil)+(a/6)*veil)>>8) as u8;}
+            } else { for c in p{*c=(*c as u16*opacity>>8) as u8;} }
         }
     }
     Some((out, x0, y0))

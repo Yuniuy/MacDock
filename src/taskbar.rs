@@ -7,7 +7,7 @@ use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetClassNameW, GetShellWindow, GetWindowThreadProcessId, IsWindowVisible, ShowWindow, ShowWindowAsync, SW_HIDE,
+    FindWindowExW, GetClassNameW, GetShellWindow, GetWindowThreadProcessId, IsWindowVisible, ShowWindowAsync, SW_HIDE,
     SW_SHOW,
 };
 
@@ -113,8 +113,7 @@ pub unsafe fn appbar_message(msg: u32, data: &mut APPBARDATA) -> usize {
     SHAppBarMessage(msg, data)
 }
 
-fn bars() -> Vec<HWND> {
-    let Some((main, shell_pid)) = explorer_taskbar() else { return Vec::new() };
+fn bars(main:HWND,shell_pid:u32) -> Vec<HWND> {
     let mut v = vec![main];
     let mut h = HWND::default();
     while let Ok(n) = unsafe { FindWindowExW(HWND::default(), h, w!("Shell_SecondaryTrayWnd"), None) } {
@@ -135,13 +134,30 @@ fn data(h: HWND, state: isize) -> APPBARDATA {
     APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: h, lParam: LPARAM(state), ..Default::default() }
 }
 
+// Keep the original bitmask across an abnormal exit, including worker panics
+// (HIDDEN and ORIGINAL belong to the main thread).
+fn marker() -> std::path::PathBuf {
+    std::path::PathBuf::from(crate::config::dir()).join("taskbar.state")
+}
+fn saved() -> Option<isize> {
+    match std::fs::read(marker()).ok()?.as_slice() {
+        [v @ 0..=3] => Some(*v as isize),
+        _ => None,
+    }
+}
+pub fn recover() {
+    if saved().is_some() { restore(true); }
+}
 pub fn hide() {
-    let Some((main, _)) = main_bar() else { return };
+    let Some((main, pid)) = main_bar() else { return };
     unsafe {
         let mut d = data(main, 0);
         let state = appbar_message(ABM_GETSTATE, &mut d) as isize;
         if !HIDDEN.get() {
-            ORIGINAL.set(state);
+            let original=saved().unwrap_or(state);
+            ORIGINAL.set(original);
+            let _=std::fs::create_dir_all(crate::config::dir());
+            let _=std::fs::write(marker(),[original as u8]);
         }
         // autohide so the taskbar stops reserving space, then hide it outright. Only send the state when it
         // differs: every ABM_SETSTATE makes Explorer re-show the bar a moment later.
@@ -150,7 +166,7 @@ pub fn hide() {
             appbar_message(ABM_SETSTATE, &mut d);
         }
         // async: a busy Explorer must not stall the dock's refresh, which calls this through keep_hidden
-        for b in bars() {
+        for b in bars(main,pid) {
             let _ = ShowWindowAsync(b, SW_HIDE);
         }
     }
@@ -160,8 +176,14 @@ pub fn hide() {
 
 /// Explorer re-shows the taskbar after restarts or display changes.
 pub fn keep_hidden() {
-    if HIDDEN.get() && bars().into_iter().any(|b| unsafe { IsWindowVisible(b) }.as_bool()) {
-        hide();
+    if HIDDEN.get(){ensure_hidden();}
+}
+pub fn ensure_hidden() {
+    if !HIDDEN.get() {hide();return;}
+    if let Some((main,pid))=main_bar() {
+        if WATCH.get().1!=pid || bars(main,pid).into_iter().any(|b| unsafe { IsWindowVisible(b) }.as_bool()) {
+            hide();
+        } else if WATCH.get().0==0 { watch(main); }
     }
 }
 
@@ -172,13 +194,25 @@ pub fn restore(force: bool) {
         return;
     }
     unwatch();
-    let Some((main, _)) = main_bar() else { return };
+    let Some((main, pid)) = main_bar() else { return };
     unsafe {
-        let mut d = data(main, if hidden { ORIGINAL.get() } else { 0 });
-        appbar_message(ABM_SETSTATE, &mut d);
-        for b in bars() {
-            let _ = ShowWindow(b, SW_SHOW);
+        let mut d = data(main, if hidden { ORIGINAL.get() } else { saved().unwrap_or(0) });
+        if appbar_message(ABM_SETSTATE, &mut d)!=0 {
+            let _=std::fs::remove_file(marker());
+        }
+        for b in bars(main,pid) {
+            let _ = ShowWindowAsync(b, SW_SHOW);
         }
     }
     HIDDEN.set(false);
+}
+
+#[test]
+fn recovery_only_accepts_known_states(){
+    std::fs::create_dir_all(crate::config::dir()).unwrap();
+    for (data,want) in [(&[0][..],Some(0)),(&[1],Some(1)),(&[3],Some(3)),(&[4],None),(&[0,1],None)]{
+        std::fs::write(marker(),data).unwrap();
+        assert_eq!(saved(),want);
+    }
+    std::fs::remove_file(marker()).unwrap();
 }

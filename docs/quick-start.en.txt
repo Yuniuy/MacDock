@@ -1,6 +1,25 @@
-MacDock V49.7.1  |  Windows 11 x64  |  Yuniuy Public Fork
+MacDock V49.8  |  Windows x64  |  Yuniuy Public Fork
 https://github.com/Yuniuy/MacDock
 ==================================================
+
+SECURITY
+V49.8 is unsigned. Smart App Control may block launch.
+Keep protection on. If blocked, stop, leave quarantined files alone and wait for a verified signed build.
+Inspect Properties > Digital Signatures. ZIP SHA-256 alone does not establish publisher identity.
+Report the Windows build, filename, hash and exact message with personal paths redacted.
+Windows 10 22H2 x64 compatibility is pending device validation. It uses wallpaper and panel snapshots.
+
+NEW CONTROLS
+• Settings → Desktop → Quick Switcher. Hold a side button or shortcut, point and release. Esc cancels.
+  Turn off Stage Manager to use it.
+• Settings → Dock imports taskbar pins, changes the edge and bottom gap, and can hide the Dock when windows maximize.
+• Settings > Dock adjusts size. Completely hide Dock also disables edge reveal. Restore it through
+  the top menu or run macdock.exe --settings from the program folder. Auto-hide is remembered.
+• Settings > Menu Bar switches the logo. Liquid Glass offers five presets and fine tuning.
+• Scroll over the Dock or Control Center icon for volume. Open Sound for output and mic level,
+  or select the battery summary to see charge levels where supported.
+• Settings > General links to GitHub. The optional inline invitation appears at most once.
+  The app counts starts and elapsed use locally.
 
 FIRST RUN
 1. Save the ZIP on your PC, right-click it, choose "Extract All", and place it
@@ -114,6 +133,6 @@ QUIT & RESTORE TASKBAR
   and delete the extracted folder. Local settings and notes live in
   %APPDATA%\MacDock-Preview-V2 — back up or remove as desired.
 
-Based on GodrezJr2/MacDock 0.8.4. V49.7.1 is this independent fork's release
+Based on GodrezJr2/MacDock 0.8.4. V49.8 is this independent fork's release
 number. Code license: LICENSE (MIT). Licenses for Inter, Plate Display, Plate
 Text, and Source Han Sans are included in the fonts folder.

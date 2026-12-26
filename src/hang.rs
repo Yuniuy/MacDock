@@ -210,6 +210,31 @@ fn append(s: &str) {
     let _ = std::fs::write(&path, format!("{keep}{s}\n"));
 }
 
+pub fn panic_report(info: &std::panic::PanicHookInfo<'_>) {
+    // No raw payload, user paths, HWNDs or command lines in crash reports.
+    let msg = info.payload_as_str().unwrap_or("");
+    let category = ["already borrowed","already mutably borrowed","index out of bounds","unwrap","overflow","assertion"]
+        .into_iter().find(|kind|msg.contains(kind)).unwrap_or("panic");
+    let (file,line)=info.location().map(|l|(l.file().rsplit(['/', '\\']).next().unwrap_or("?"),l.line())).unwrap_or(("?",0));
+    let dir=std::path::PathBuf::from(crate::config::dir());
+    let _=std::fs::create_dir_all(&dir);
+    let path=dir.join("panic.log");
+    let report=format!("{} {} Windows build {} {} {}:{} phase={} detail={} recent={:?}\n",
+        now(),crate::update::VERSION,crate::compat::build_number(),category,file,line,
+        PHASE.load(Relaxed),DETAIL.load(Relaxed),RECENT.get());
+    if std::fs::metadata(&path).is_ok_and(|m|m.len()<=8192) {
+        let _=std::fs::rename(&path,dir.join("panic.previous.log"));
+    }
+    let _=std::fs::write(path,report);
+}
+thread_local! {static RECENT: std::cell::Cell<[u8;8]>=const{std::cell::Cell::new([0;8])};}
+pub fn event(kind:u32){
+    let mut last=RECENT.get();
+    last.rotate_left(1);
+    last[7]=kind as u8;
+    RECENT.set(last);
+}
+
 fn now() -> String {
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
     format!("{}-{:02}-{:02} {:02}:{:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)

@@ -293,7 +293,7 @@ impl EditWidgets {
             fy += 40.0;
         }
         if notes {
-            button(ui, ID_NOTEPAD, x + INSET, fy, w - 2.0 * INSET, t("Open in Notepad"), false);
+            button(ui, ID_NOTEPAD, x + INSET, fy, w - 2.0 * INSET, t("Open in default editor"), false);
         }
         y += h;
         y

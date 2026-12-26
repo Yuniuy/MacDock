@@ -250,6 +250,88 @@ pub fn parse_iso(s: &str) -> Option<i64> {
 
 // ------------------------------------------------------------------ reading
 
+// Keep the hot path small. A single response_item (e.g. an inline screenshot)
+// can exceed 70 MiB. Never grow a Vec to match it or parse its body as Value.
+const LOG_CHUNK: usize = 64 * 1024;
+const MAX_METADATA: usize = 256 * 1024;
+
+#[derive(Default)]
+struct CompactRecord {
+    bytes: Vec<u8>,
+    string_start: Option<usize>,
+    escaped: bool,
+    dropping: bool,
+    overflow: bool,
+}
+
+impl CompactRecord {
+    // Only needed for oversized lines. Replace long JSON strings with "" so
+    // metadata *after* content (notably Claude message.usage) stays readable.
+    fn push(&mut self, chunk: &[u8]) {
+        for &b in chunk {
+            if self.overflow { break; }
+            if let Some(start) = self.string_start {
+                if self.escaped {
+                    self.escaped = false;
+                } else if b == b'\\' {
+                    self.escaped = true;
+                } else if b == b'"' {
+                    self.string_start = None;
+                    self.dropping = false;
+                }
+                if self.string_start.is_some() && self.bytes.len() - start >= 8192 {
+                    self.bytes.truncate(start);
+                    self.dropping = true;
+                }
+            } else if b == b'"' {
+                self.string_start = Some(self.bytes.len() + 1);
+            }
+            if !self.dropping {
+                if self.bytes.len() == MAX_METADATA { self.overflow = true; break; }
+                self.bytes.push(b);
+            }
+        }
+    }
+}
+
+// Return only the byte count through the last newline, even on short reads.
+// For large non-usage Codex records skip directly to LF with BufRead's fast path.
+fn visit_lines(mut r: impl BufRead, codex: bool, mut visit: impl FnMut(&str)) -> u64 {
+    let mut chunk = Vec::new();
+    let mut done = 0u64;
+    'lines: loop {
+        chunk.clear();
+        let Ok(n) = (&mut r).take(LOG_CHUNK as u64).read_until(b'\n', &mut chunk) else { break };
+        if n == 0 { break; }
+        if chunk.last() == Some(&b'\n') {
+            if let Ok(s) = std::str::from_utf8(&chunk) { visit(s); }
+            done += n as u64;
+            continue;
+        }
+        if n < LOG_CHUNK { break; }
+        let skip = codex && chunk.starts_with(br#"{"timestamp":""#)
+            && chunk.splitn(2, |&b| b == b',').nth(1)
+                .is_some_and(|rest| rest.starts_with(br#""type":"response_item","#)
+                    || rest.starts_with(br#""type":"compacted","#));
+        let mut record = CompactRecord::default();
+        if !skip { record.push(&chunk); }
+        let mut total = n as u64;
+        loop {
+            chunk.clear();
+            let Ok(n) = (&mut r).take(LOG_CHUNK as u64).read_until(b'\n', &mut chunk) else { break 'lines };
+            if n == 0 { break 'lines; }
+            total += n as u64;
+            if !skip { record.push(&chunk); }
+            if chunk.last() == Some(&b'\n') { break; }
+        }
+        if !skip && !record.overflow {
+            if let Ok(s) = std::str::from_utf8(&record.bytes) { visit(s); }
+        }
+        done += total;
+    }
+    done
+}
+
 #[derive(Default)]
 struct Tail {
     offset: u64,
@@ -475,29 +557,11 @@ impl State {
         if len == tail.offset || f.seek(SeekFrom::Start(tail.offset)).is_err() {
             return;
         }
-        let mut r = BufReader::with_capacity(1 << 16, (&mut f).take(len - tail.offset));
-        let mut line = Vec::new();
-        let mut done = 0u64;
         let start = tail.offset;
-        loop {
-            line.clear();
-            match r.read_until(b'\n', &mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if line.last() != Some(&b'\n') {
-                        break; // half-written; read it next pass
-                    }
-                    done += n as u64;
-                    if let Ok(s) = std::str::from_utf8(&line) {
-                        if claude {
-                            self.claude_line(s);
-                        } else {
-                            self.codex_line(s, path);
-                        }
-                    }
-                }
-            }
-        }
+        let r = BufReader::with_capacity(LOG_CHUNK, (&mut f).take(len - start));
+        let done = visit_lines(r, !claude, |s| {
+            if claude { self.claude_line(s); } else { self.codex_line(s, path); }
+        });
         if let Some(t) = self.tails.get_mut(path) {
             t.offset = start + done;
         }
@@ -639,19 +703,14 @@ impl State {
         if len == tail.offset || f.seek(SeekFrom::Start(tail.offset)).is_err() {
             return;
         }
-        let mut buf = String::new();
-        if (&mut f).take(len - tail.offset).read_to_string(&mut buf).is_err() {
-            return;
-        }
-        let done = buf.rfind('\n').map(|i| i + 1).unwrap_or(0);
-        tail.offset += done as u64;
-        for line in buf[..done].lines() {
+        let r = BufReader::with_capacity(LOG_CHUNK, (&mut f).take(len - tail.offset));
+        tail.offset += visit_lines(r, false, |line| {
             if let Ok(v) = serde_json::from_str::<Value>(line) {
                 if let (Some(id), Some(t)) = (v["id"].as_str(), v["thread_name"].as_str()) {
                     self.codex_titles.insert(id.to_string(), t.to_string());
                 }
             }
-        }
+        });
     }
 }
 
@@ -812,6 +871,59 @@ pub fn span(secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_log_preserves_metadata_and_retries_partial_lines() {
+        let mut state = State::new(None);
+        let path = Path::new("demo.jsonl");
+        let junk = "a".repeat(LOG_CHUNK * 3);
+        let first = format!(r#"{{"timestamp":"2026-12-24","type":"response_item","payload":"{junk}"}}"#);
+        let next = format!(r#"{{"type":"session_meta","payload":{{"body":"{junk}\"\\","id":"x","cwd":"C:/demo"}}}}"#);
+        let partial = format!("{first}\n{next}");
+        let n = visit_lines(partial.as_bytes(), true, |_| panic!("incomplete record"));
+        assert_eq!(n, first.len() as u64 + 1);
+        let complete = format!("{partial}\r\n");
+        let rest = &complete.as_bytes()[n as usize..];
+        assert_eq!(visit_lines(rest, true, |s| state.codex_line(s, path)), rest.len() as u64);
+        assert_eq!(state.codex_ids[path], "x");
+
+        let message = format!(r#"{{"type":"assistant","timestamp":"2026-12-24T11:07:10Z","message":{{"content":"{junk}","usage":{{"input_tokens":7,"output_tokens":6}}}}}}"#);
+        visit_lines(format!("{message}\n").as_bytes(), false, |s| state.claude_line(s));
+        assert_eq!(state.claude[0].1, 13);
+    }
+
+    #[test]
+    fn compacted_history_is_not_a_new_usage_event() {
+        let mut buf = br#"{"timestamp":"2026-12-24T11:07:10Z","type":"compacted","payload":{"data":""#.to_vec();
+        buf.resize(LOG_CHUNK * 4, b'a');
+        buf.extend_from_slice(b"\"}}\n{}\n");
+        let mut count = 0;
+        let n = visit_lines(&buf[..], true, |s| { assert_eq!(s, "{}\n"); count += 1; });
+        assert_eq!((n, count), (buf.len() as u64, 1));
+    }
+
+    #[test]
+    fn malformed_large_record_does_not_swallow_following_lines() {
+        let data = format!("{}\n{{}}\n", "x".repeat(MAX_METADATA * 2));
+        let mut count = 0;
+        let n = visit_lines(data.as_bytes(), false, |s| { assert_eq!(s, "{}\n"); count += 1; });
+        assert_eq!(count, 1);
+        assert_eq!(n, data.len() as u64);
+    }
+
+    #[test]
+    #[ignore = "isolated process peak probe with generated JSONL fixture"]
+    fn large_usage_probe() {
+        let mut state = State::new(None);
+        let path = PathBuf::from(std::env::var_os("MACDOCK_SYNTHETIC_JSONL").unwrap());
+        let start = std::time::Instant::now();
+        state.read(&path, false);
+        assert_eq!(state.codex.len(), 1);
+        assert_eq!(state.codex[0].1, 13);
+        assert_eq!(state.tails[&path].offset, std::fs::metadata(&path).unwrap().len());
+        println!("elapsed={:?}", start.elapsed());
+        std::thread::sleep(Duration::from_millis(350));
+    }
 
     #[test]
     fn menu_bar_detects_activity_even_below_one_token_per_second() {

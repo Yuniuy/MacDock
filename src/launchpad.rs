@@ -237,7 +237,7 @@ unsafe fn shell_name(it: &IShellItem, kind: windows::Win32::UI::Shell::SIGDN) ->
     s.filter(|s| !s.trim().is_empty())
 }
 
-fn enumerate() -> Vec<(String, String)> {
+pub(crate) fn registered_apps() -> Vec<(String, String)> {
     let mut out = Vec::new();
     out.push(("Dock Settings".to_string(), "macdock:settings".to_string()));
     unsafe {
@@ -256,6 +256,11 @@ fn enumerate() -> Vec<(String, String)> {
             }
         }
     }
+    out
+}
+
+fn enumerate() -> Vec<(String, String)> {
+    let mut out = registered_apps();
     out.sort_by_key(|a| a.0.to_lowercase());
     // Start may append "(1)" to a duplicate shortcut. Keep numbered
     // applications unless the unnumbered title is actually present.

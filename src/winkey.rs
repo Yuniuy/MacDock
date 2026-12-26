@@ -31,6 +31,7 @@ static COMBO: AtomicBool = AtomicBool::new(false);
 /// Call on the main thread, at start and whenever the setting changes.
 pub fn set(on: bool) {
     ON.store(on, Ordering::Relaxed);
+    if !on { HELD.store(false,Ordering::Relaxed); }
     if !on || INSTALLED.swap(true, Ordering::Relaxed) {
         return;
     }
@@ -42,7 +43,7 @@ pub fn set(on: bool) {
             return;
         };
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -91,7 +92,10 @@ unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
     let vk = k.vkCode as u16;
     let win = vk == VK_LWIN.0 || vk == VK_RWIN.0;
     let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-    if step(win, down) {
+    let tap=step(win,down);
+    if win && down && [VK_CONTROL,VK_SHIFT,VK_MENU,if vk==VK_LWIN.0{VK_RWIN}else{VK_LWIN}]
+        .iter().any(|k|GetAsyncKeyState(k.0 as i32)<0) { COMBO.store(true,Ordering::Relaxed); }
+    if tap {
         // a key between Win's press and release makes it a shortcut, so Start stays shut
         SendInput(&[key_input(0xE8, false), key_input(0xE8, true)], size_of::<INPUT>() as i32);
         let _ = PostThreadMessageW(MAIN_THREAD.load(Ordering::Relaxed), WM_HOTKEY, WPARAM(SPOTLIGHT_TAP), LPARAM(0));

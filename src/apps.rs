@@ -125,6 +125,25 @@ pub(crate) fn dock_test_binary(spec:&str)->bool {
         && leaf.as_bytes()[8..24].iter().all(u8::is_ascii_hexdigit)
 }
 
+// Input is already lowercase with Windows separators. Avoid filesystem probes
+// and avoid treating a lone "pending", "downloads" or "updates" as evidence.
+fn maintenance_executable(path: &str) -> bool {
+    let mut inside_updater = false;
+    for part in path.split('\\') {
+        if inside_updater && matches!(part, "pending" | "staging" | "staged" | "packages") {
+            return true;
+        }
+        inside_updater = part == "update" || part == "updates" || part.ends_with("updater");
+    }
+    let leaf = path.rsplit('\\').next().unwrap_or_default();
+    let stem = leaf.strip_suffix(".exe").unwrap_or(leaf);
+    stem.split(|ch: char| !ch.is_ascii_alphanumeric()).any(|word| {
+        let base = word.trim_end_matches(|ch: char| ch.is_ascii_digit());
+        matches!(base, "install" | "uninst" | "updatehelper" | "installhelper")
+            || base.ends_with("uninstall") || base.ends_with("bootstrapper")
+    }) || ["安装器", "更新器", "升级程序", "升级助手"].iter().any(|word| stem.contains(word))
+}
+
 // Recents come from AppsFolder or from a window's executable. Never follow
 // arbitrary shortcuts or touch the filesystem on the Dock refresh path.
 pub(crate) fn recent_candidate(name: &str, spec: &str) -> bool {
@@ -133,6 +152,9 @@ pub(crate) fn recent_candidate(name: &str, spec: &str) -> bool {
     let target = id.unwrap_or(&path);
     if dock_test_binary(target) || target.is_empty() || target.contains(['"', '\n', '\r', '\0']) { return false; }
     if target.ends_with(".exe") {
+        // Staged updates can have ordinary app names (e.g. Antigravity-x64).
+        // Filter only history, never the live task or the installed application.
+        if maintenance_executable(target) { return false; }
         if target.rsplit('\\').next() == Some(".exe") || target.starts_with("http:")
             || target.contains(":\\\\") || target.contains(".exe ") { return false; }
         if let Some((drive, rest)) = target.split_once(':') {
@@ -205,8 +227,8 @@ fn load_categories() -> Option<Categories> {
     }
 }
 
-// Return true only when the user chose Keep in Dock.
-pub fn manage(owner: windows::Win32::Foundation::HWND, spec: &str, current: usize) -> bool {
+// True only for the pin/unpin action. The caller owns Dock persistence.
+pub fn manage(owner: windows::Win32::Foundation::HWND, spec: &str, current: usize, pinned:bool) -> bool {
     use crate::menu::{Entry, Anchor};
     let categories = load_categories();
     let writable = categories.is_some();
@@ -215,11 +237,11 @@ pub fn manage(owner: windows::Win32::Foundation::HWND, spec: &str, current: usiz
     if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) }.is_err() { return false; }
     let (_, scale) = crate::display::cursor_work_area();
     let mut recent = load_recents();
-    let mut rows = vec![Entry::item("Keep in Dock"),
+    let mut rows = vec![Entry::item(if pinned {"Remove from Dock"} else {"Keep in Dock"}),
         Entry::item("Remove from Recently Opened").enabled(recent.iter().any(|s| s == spec)),
         Entry::Sep, Entry::item("Automatic Category").checked(!overrides.contains_key(spec))];
     rows.extend(CATS.iter().enumerate().map(|(i, c)| Entry::item(c.0).checked(i == current)));
-    match crate::menu::popup(owner, &rows, Anchor::Point(point.x, point.y), scale) {
+    match crate::menu::apps_popup(owner, &rows, Anchor::Point(point.x, point.y), scale) {
         Some(0) => return true,
         Some(1) => {
             recent.retain(|s| s != spec);
@@ -985,6 +1007,44 @@ mod tests {
             assert!(recent_candidate("",s),"{s}");
         }
         assert!(!recent_candidate("安装向导",r"shell:AppsFolder\Vendor.Client"));
+    }
+
+    #[test]
+    fn pending_updater_is_live_only() {
+        let pending = r"C:\Users\Test\AppData\Local\antigravity-updater\pending\Antigravity-x64.exe";
+        assert!(non_transient("Antigravity-x64", pending));
+        assert!(!recent_candidate("Antigravity-x64", pending));
+        assert!(!recent_candidate("", "D:/Example-UPDATER/PENDING/App.EXE"));
+        assert!(!recent_window(&serde_json::json!({
+            "Launch": r"shell:AppsFolder\Vendor.Client", "Exe": pending
+        })));
+        for installed in [
+            r"C:\Users\Test\AppData\Local\Programs\antigravity\Antigravity.exe",
+            r"D:\Apps\Antigravity-x64.exe",
+            r"D:\pending\client.exe",
+            r"D:\app-updater\pending-backup\client.exe",
+        ] {
+            assert!(recent_candidate("Antigravity", installed));
+        }
+    }
+
+    #[test]
+    fn maintenance_rules_are_vendor_independent() {
+        for path in [
+            r"C:\VendorUpdater\pending\2.0\Client.exe", "D:/app_updater/staging/x64/Player.exe",
+            r"C:\App\updates\staged\New.exe", r"D:\Updater\Packages\Client.exe",
+            "ProductUninstall64.exe", "uninst32.exe", "ClientBootstrapper.exe",
+            "Editor-Install-x64.exe", "updatehelper.exe", "某产品升级助手.exe",
+        ] {
+            assert!(!recent_candidate("", path), "{path}");
+            assert!(!recent_window(&serde_json::json!({"Launch": r"shell:AppsFolder\Vendor.Main", "Exe": path})));
+        }
+        for path in [
+            "D:/Downloads/Player-x64.exe", "D:/updates/Portable.exe", "D:/Staged/Client.exe",
+            "D:/Updater/Current/Editor.exe", "D:/Tools/InstallShieldDesigner.exe", "D:/App/Launcher.exe",
+        ] {
+            assert!(recent_candidate("", path), "{path}");
+        }
     }
 
     #[test]

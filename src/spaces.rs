@@ -76,11 +76,7 @@ impl Spaces {
     }
     pub fn read()->Option<Self>{
         unsafe{
-            #[link(name="ntdll")]
-            extern "system" {fn RtlGetVersion(info:*mut windows::Win32::System::SystemInformation::OSVERSIONINFOW)->i32;}
-            let mut info=windows::Win32::System::SystemInformation::OSVERSIONINFOW::default();
-            info.dwOSVersionInfoSize=std::mem::size_of_val(&info) as u32;
-            if RtlGetVersion(&mut info)!=0 || !(26100..27000).contains(&info.dwBuildNumber){return None;}
+            if !crate::compat::desktop().spaces {return None;}
             let shell=GUID::from_u128(0xc2f03a33_21f5_47fa_b4bb_156362a2f239);
             let service=GUID::from_u128(0xc5e0cdca_7b6e_41b2_9fc4_d93975cc467b);
             let provider:IServiceProvider=CoCreateInstance(&shell,None,CLSCTX_LOCAL_SERVER).ok()?;

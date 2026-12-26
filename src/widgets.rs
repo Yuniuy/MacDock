@@ -142,6 +142,39 @@ pub fn preserve_positions(cfg: &mut WidgetCfg) {
     });
 }
 
+// A layered card also lets the sharp desktop show through. Keep enough of
+// the filtered image, especially on dark wallpapers. Leave Clear unchanged.
+pub(crate) const FROST_RADIUS: f32 = 26.;
+fn glass_opacity(luma: u32, frost: bool) -> u32 {
+    let (floor, ceiling) = if frost { (203, 249) } else { (112, 204) };
+    floor + (luma.saturating_sub(46) * 2).min(ceiling - floor)
+}
+
+#[test]
+fn frosted_filters_more_detail_without_dimming_the_card() {
+    for luma in 0u32..=255 {
+        let clear = 112 + (luma.saturating_sub(46) * 2).min(92);
+        assert_eq!(glass_opacity(luma, false), clear);
+        assert!(glass_opacity(luma, true) > clear && glass_opacity(luma, true) < 255);
+    }
+    let contrast = |radius| {
+        let mut tile = Pixmap::new(360, 144).unwrap();
+        for (i, p) in tile.data_mut().chunks_exact_mut(4).enumerate() {
+            let v = if (i % 360) / 24 % 2 == 0 { 42 } else { 221 };
+            p.copy_from_slice(&[v, v, v, 255]);
+        }
+        gfx::blur(&mut tile, radius);
+        let scan = &tile.data()[4 * (72 * 360 + 60)..4 * (72 * 360 + 300)];
+        let pixels = scan.chunks_exact(4).map(|p| p[0]);
+        let mean = pixels.clone().map(u32::from).sum::<u32>() / 240;
+        assert!((116..=139).contains(&mean), "mean {mean}");
+        pixels.clone().max().unwrap() - pixels.min().unwrap()
+    };
+    let before = contrast(8.);
+    let after = contrast(FROST_RADIUS);
+    assert!(after < before, "contrast {before} -> {after}");
+}
+
 pub fn reload() {
     if !STARTED.with(|s| s.get()) { return; }
     let cfg = WidgetCfg::load();
@@ -1064,9 +1097,14 @@ impl Widgets {
         // Tint the transmitted light before refraction. Applying the veil
         // after the lens also darkens the specular reflection.
         let frost = style == "frosted";
-        gfx::blur(&mut under, match style { "clear"=>4., "frosted"=>8., _=>17. } * u);
+        gfx::blur(&mut under, match style { "clear"=>4., "frosted"=>FROST_RADIUS, _=>17. } * u);
         if frost || style == "clear" {
             for p in under.data_mut().chunks_exact_mut(4) {
+                // Re-normalize transparent samples at the blur boundary.
+                if frost && p[3]!=255 {
+                    let a=p[3].max(1) as u32;
+                    for ch in &mut p[..3] { *ch=(*ch as u32*255/a).min(255) as u8; }
+                }
                 let rgb = transmitted([p[0],p[1],p[2]],frost);
                 p.copy_from_slice(&[rgb[0],rgb[1],rgb[2],255]);
             }
@@ -1146,7 +1184,7 @@ impl Widgets {
                 }
                 for p in g.data_mut().chunks_exact_mut(4) {
                     let l=(p[0] as u32+6*p[1] as u32+3*p[2] as u32)/10;
-                    let opacity=(if frost {162} else {112}) + (l.saturating_sub(46)*2).min(if frost {74} else {92});
+                    let opacity = glass_opacity(l, frost);
                     for v in p { *v=((*v as u32*opacity+127)/255) as u8; }
                 }
             }

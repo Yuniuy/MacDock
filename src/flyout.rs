@@ -682,6 +682,7 @@ impl Ui<'_> {
 pub trait Content {
     /// A fixed-height panel can skip the full scratch surface and measure pass.
     fn fixed_height(&self)->Option<f32>{None}
+    fn frost_radius(&self) -> Option<f32> { None }
     fn panel_fill(&self)->(u8,u8,u8,u8){PANEL_FILL}
     fn sync_settings(&mut self,_:&crate::config::Config){}
     /// Window width in DIPs, the 13 px shadow margin on both sides included (as Flyout.cs).
@@ -1315,6 +1316,25 @@ impl Flyout {
         })
     }
 
+    // At this radius the low frequencies are all that survive. Retain one
+    // sixteenth of the source pixels, dropping the full-size capture at once.
+    fn frost_sample(bg: Pixmap, radius: f32) -> Option<Pixmap> {
+        let (w, h) = (bg.width(), bg.height());
+        let mut small = gfx::resize_area(&bg, w.div_ceil(4), h.div_ceil(4))?;
+        drop(bg);
+        gfx::blur(&mut small, radius / 4.);
+        Some(small)
+    }
+
+    fn frost_backing(bg: &Pixmap, w: u32, h: u32) -> Option<Pixmap> {
+        let mut pm = Pixmap::new(w, h)?;
+        let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
+        let ratio = Transform::from_scale(w as f32 / bg.width() as f32, (h as f32 / bg.height() as f32).max(4.));
+        pm.fill(Color::from_rgba8(48, 48, 52, 255));
+        pm.draw_pixmap(0, 0, bg.as_ref(), &paint, ratio, None);
+        Some(pm)
+    }
+
     fn glass_body(under: &Pixmap, pw: u32, ph: u32, w: f32, panel_h: f32, s: f32) -> Option<Pixmap> {
         let mut pm = Pixmap::new(pw, ph)?;
         let (gx, gy, gw, gh, r) = (MARGIN * s, MARGIN * s, w * s, panel_h * s, GLASS_R * s);
@@ -1413,6 +1433,8 @@ impl Flyout {
         self.opening_layer=None;
         use crate::menubar::Extra;
         let control=!self.kind.centred();
+        let frost=self.content.frost_radius();
+        let use_glass=control || frost.is_some();
         // Start at the visible height. A longer device list or session history
         // falls back to the original bound, with fresh hit regions.
         let hint=match self.kind {
@@ -1478,6 +1500,22 @@ impl Flyout {
             self.glass_h = panel_h;
             if self.surface.is_none() { self.born = std::time::Instant::now()-std::time::Duration::from_secs_f32(self.resume_ms/1000.); }
         }
+        // Gallery, tile editor and scrollable lists have different heights.
+        // Keep one pre-open, already blurred sample. Do not feed the panel
+        // back into itself on selection, resizing or mouse movement.
+        if let Some(radius) = frost.filter(|_| !control) {
+            if self.surface.is_none() && self.under.is_none() {
+                let height = ((room.max(160.).min(max_h) + 2. * MARGIN) * s).ceil() as u32;
+                self.under = gfx::capture_screen(x, y, pw, height)
+                    .and_then(|bg| Self::frost_sample(bg, radius * s));
+            }
+            if self.glass.as_ref().is_none_or(|p| p.width() != pw || p.height() != total_h) {
+                self.glass = self.under.as_ref().and_then(|bg| {
+                    let pm = Self::frost_backing(bg, pw, total_h)?;
+                    Self::glass_body(&pm, pw, total_h, w, panel_h, s)
+                });
+            }
+        }
         if control && self.overflow==0. && !self.full {
             if let (Some(glass),Some(layer))=(&self.glass,&foreground) {
                 if self.surface.as_ref().is_none_or(|sf|sf.w!=pw || sf.h!=total_h) {
@@ -1498,7 +1536,7 @@ impl Flyout {
             }
         }
         let Some(mut pm)=Pixmap::new(pw,total_h) else {return};
-        if let Some(lens) = self.glass.as_ref().filter(|_|control) {
+        if let Some(lens) = self.glass.as_ref().filter(|lens| use_glass && lens.width() == pw && lens.height() == total_h) {
             pm.data_mut().copy_from_slice(lens.data());
         } else {
             // shadow + panel
@@ -1743,5 +1781,23 @@ mod glass_bench {
         let t = std::time::Instant::now();
         crate::gfx::white_wash(&mut g, gy, gh, 0x20, 0x0E);
         println!("wash {:?}", t.elapsed());
+    }
+}
+
+#[test]
+fn editor_reuses_frost_at_different_heights() {
+    let mut bg = Pixmap::new(663, 903).unwrap();
+    for (i, p) in bg.data_mut().chunks_exact_mut(4).enumerate() {
+        let v = if (i % 663) / 24 % 2 == 0 { 42 } else { 221 };
+        p.copy_from_slice(&[v, v, v, 255]);
+    }
+    let sample = Flyout::frost_sample(bg, 32.).unwrap();
+    assert_eq!((sample.width(), sample.height()), (166, 226));
+    let large = Flyout::frost_backing(&sample, 663, 903).unwrap();
+    for height in [287, 640, 899] {
+        let panel = Flyout::frost_backing(&sample, 663, height).unwrap();
+        assert!(panel.data() == &large.data()[..panel.data().len()]);
+        let row = &panel.data()[4 * (663 * 130 + 120)..4 * (663 * 130 + 540)];
+        assert!(row.chunks_exact(4).all(|p| (100..=160).contains(&p[0]) && p[3] == 255));
     }
 }

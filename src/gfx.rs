@@ -1431,25 +1431,44 @@ pub fn draw_pixmap_aa(dst: &mut PixmapMut, src: &Pixmap, opacity: f32, quality: 
     dst.fill_rect(rect, &paint, t, None);
 }
 
+/// A fresh worker thread may have no COM apartment. Balance S_OK and S_FALSE
+/// after all WIC interfaces are dropped. An existing STA remains caller-owned.
+fn with_decoder(f: impl FnOnce(&IWICImagingFactory) -> Option<Pixmap>) -> Option<Pixmap> {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+    struct Uninitialize;
+    impl Drop for Uninitialize {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() }
+        }
+    }
+
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    if hr.is_err() && hr != windows::Win32::Foundation::RPC_E_CHANGED_MODE {
+        return None;
+    }
+    let _guard = if hr.is_ok() { Some(Uninitialize) } else { None };
+    let factory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()? };
+    f(&factory)
+}
+
 /// Decode an image file (PNG etc.) with WIC into premultiplied BGRA, shrunk to fit `max_px` if larger.
 pub fn image_file(path: &str, max_px: u32) -> Option<Pixmap> {
-    unsafe {
-        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+    with_decoder(|f| unsafe {
         let wp = wide(path);
         let dec = f.CreateDecoderFromFilename(PCWSTR(wp.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
-        decode(&f, &dec, max_px)
-    }
+        decode(f, &dec, max_px)
+    })
 }
 
 /// Decode an encoded image held in memory (album art).
 pub fn image_bytes(bytes: &[u8], max_px: u32) -> Option<Pixmap> {
-    unsafe {
-        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+    with_decoder(|f| unsafe {
         let st = f.CreateStream().ok()?;
         st.InitializeFromMemory(bytes).ok()?;
         let dec = f.CreateDecoderFromStream(&st, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
-        decode(&f, &dec, max_px)
-    }
+        decode(f, &dec, max_px)
+    })
 }
 
 unsafe fn decode(f: &IWICImagingFactory, dec: &IWICBitmapDecoder, max_px: u32) -> Option<Pixmap> {
@@ -1490,7 +1509,6 @@ unsafe fn decode(f: &IWICImagingFactory, dec: &IWICBitmapDecoder, max_px: u32) -
 #[cfg(test)]
 #[test]
 fn ico_selects_the_smallest_sufficient_frame_or_the_largest_available() {
-    unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
     // Each frame has a distinct colour so simply resizing the first frame cannot pass.
     let ico = include_bytes!("../tests/fixtures/icon-sizes.ico");
     for (request, size, bgra) in [
@@ -1666,6 +1684,31 @@ mod tests {
         assert!(super::wallpaper(64, 36).is_some());
     }
 
+    #[test]
+    fn image_decode_keeps_the_workers_apartment_balanced() {
+        use windows::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
+        };
+        std::thread::spawn(|| unsafe {
+            let icon = include_bytes!("../tests/fixtures/icon-sizes.ico");
+            assert!(image_bytes(icon, 16).is_some());
+            assert!(image_bytes(b"not an image", 16).is_none());
+
+            // A leaked MTA initialization would prevent starting an STA here.
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            assert!(image_bytes(icon, 16).is_some());
+            assert_eq!(CoInitializeEx(None, COINIT_MULTITHREADED), windows::Win32::Foundation::RPC_E_CHANGED_MODE);
+            CoUninitialize();
+
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+            assert!(image_bytes(icon, 16).is_some());
+            CoUninitialize();
+            // The nested call that returned S_FALSE must also have been balanced.
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            CoUninitialize();
+        }).join().unwrap();
+    }
+
     /// A snapshot written to disk must come back with the same pixels (it used to come back striped).
     #[test]
     fn png_roundtrip() {
@@ -1674,10 +1717,12 @@ mod tests {
         for (i, p) in px.chunks_mut(4).enumerate() {
             p.copy_from_slice(&[(i * 7) as u8, (i * 3) as u8, (i * 11) as u8, 255]);
         }
-        let path = format!(r"{}\target\png_roundtrip.png", env!("CARGO_MANIFEST_DIR"));
-        assert!(super::save_png(&path, w, h, &px));
-        let back = super::image_file(&path, 4096).expect("decode");
-        let _ = std::fs::remove_file(&path);
+        let path = std::env::temp_dir().join(format!("macdock-roundtrip-{}.png", std::process::id()));
+        let path = path.to_str().unwrap();
+        assert!(super::save_png(path, w, h, &px));
+        let back = super::image_file(path, 4096);
+        let _ = std::fs::remove_file(path);
+        let back = back.expect("decode");
         assert_eq!((back.width(), back.height()), (w, h));
         assert_eq!(back.data(), &px[..]);
     }

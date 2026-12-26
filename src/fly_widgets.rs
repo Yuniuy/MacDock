@@ -29,6 +29,7 @@ const ID_POS: u32 = 1630;
 const ID_RESET: u32 = 1700;
 const ID_DONE: u32 = 1701;
 const ID_NOTEPAD: u32 = 1702;
+const ID_EDIT_NOTE: u32 = 1703;
 const ID_CLOSE: u32 = 110; // the traffic lights, as in Settings
 const ID_MIN: u32 = 111;
 const ID_ZOOM: u32 = 112;
@@ -262,6 +263,9 @@ impl EditWidgets {
         let fields = Self::fields(&tile.kind);
         let notes = matches!(tile.kind.as_str(), "notes" | "tasks");
         let mut h = 64.0 + fields.len() as f32 * 58.0 + if notes { 46.0 } else { 0.0 };
+        if tile.kind == "notes" {
+            h += 38.0;
+        }
         if tile.kind == "countdown" {
             h += 40.0;
         }
@@ -291,6 +295,10 @@ impl EditWidgets {
         if tile.kind == "countdown" {
             ui.text_wrap(x + INSET, fy - 4.0, t("No date counts down to Christmas. MM-DD comes back every year."), 11.5, 400, white(0x80), w - 2.0 * INSET);
             fy += 40.0;
+        }
+        if tile.kind == "notes" {
+            button(ui, ID_EDIT_NOTE, x + INSET, fy, w - 2.0 * INSET, t("Edit Note"), true);
+            fy += 38.0;
         }
         if notes {
             button(ui, ID_NOTEPAD, x + INSET, fy, w - 2.0 * INSET, t("Open in default editor"), false);
@@ -427,6 +435,13 @@ impl Content for EditWidgets {
                 self.sel = None;
                 self.pos_changed = true;
                 true
+            }
+            ID_EDIT_NOTE => {
+                // sync() may have changed the selection between press and release.
+                if self.sel.and_then(|i| self.cfg.tiles.get(i)).is_some_and(|tile| tile.kind == "notes") {
+                    crate::notes::open();
+                }
+                false
             }
             ID_NOTEPAD => {
                 match self.sel.and_then(|i| self.cfg.tiles.get(i)).map(|t| t.kind.as_str()) {
@@ -574,6 +589,24 @@ impl EditWidgets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_note_action_is_separate_from_opening_the_file() {
+        let mut e = EditWidgets::new(0);
+        e.gallery = false;
+        e.cfg.tiles = vec![Tile::new("notes"), Tile::new("tasks")];
+        for dpi in [1., 1.5, 2.] {
+            e.sel = Some(0);
+            let (_, hits) = crate::flyout::pointer_preview(&mut e, dpi, None, None);
+            let native = hits.iter().find(|s| s.id == ID_EDIT_NOTE).unwrap();
+            let file = hits.iter().find(|s| s.id == ID_NOTEPAD).unwrap();
+            assert!(native.y + native.h <= file.y);
+            e.sel = Some(1);
+            let (_, hits) = crate::flyout::pointer_preview(&mut e, dpi, None, None);
+            assert!(hits.iter().all(|s| s.id != ID_EDIT_NOTE));
+            assert!(hits.iter().any(|s| s.id == ID_NOTEPAD));
+        }
+    }
 
     #[test]
     #[ignore]

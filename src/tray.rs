@@ -40,7 +40,11 @@ const WITHDRAW_GRACE: Duration = Duration::from_secs(1);
 
 impl Icon {
     pub fn visible(&self, now: Instant) -> bool {
-        self.image.is_some() && (self.active() || self.withdrawn_at.is_some_and(|at| now.duration_since(at) < WITHDRAW_GRACE))
+        // Some apps register the callback first and send the bitmap later (or never).
+        // Do not make passive or stale registrations into empty clickable cells.
+        let drawable = self.image.is_some() || ((WM_USER..=0xffff).contains(&self.callback) && self.hwnd != 0
+            && unsafe { IsWindow(HWND(self.hwnd as usize as *mut _)).as_bool() });
+        drawable && (self.active() || self.withdrawn_at.is_some_and(|at| now.duration_since(at) < WITHDRAW_GRACE))
     }
 
     pub fn active(&self) -> bool {
@@ -153,7 +157,7 @@ pub fn stop() {
     }
 }
 
-/// Run `f` over the visible icons (with images).
+/// Access the current registrations. The flyout filters for visible cells.
 pub fn with_icons<R>(f: impl FnOnce(Option<&mut Vec<Icon>>) -> R) -> R {
     HOST.with(|h| match h.try_borrow_mut() {
         Ok(mut h) => f(h.as_mut().map(|h| &mut h.icons)),
@@ -225,6 +229,20 @@ fn on_notify(host: &mut Host, b: &[u8]) -> bool {
                 ic.tip.clear();
             }
             if msg == 0 {
+                // A GUID may be reused after the app restarts. Do not route a
+                // placeholder through the previous process or reuse its bitmap.
+                if ic.hwnd != hwnd || ic.uid != uid {
+                    ic.hidden = false;
+                    ic.withdrawn_at = None;
+                    ic.image = None;
+                    ic.callback = 0;
+                    ic.version = 0;
+                    ic.name = app_name(hwnd);
+                    ic.tip.clear();
+                }
+                // The sender can reuse a numeric handle after re-registration.
+                // Refresh the next valid icon even if NIF_ICON arrives later.
+                ic.hicon = 0;
                 ic.hwnd = hwnd;
                 ic.uid = uid;
                 ic.guid = guid;
@@ -444,6 +462,10 @@ mod tests {
         packet[20] = 1;
         packet[24..28].copy_from_slice(&CALLBACK.to_le_bytes());
         assert!(on_notify(&mut host, &packet));
+        // Registration supplied a callback before the bitmap. It must be possible to open
+        // the app from the flyout even if there is no later NIF_ICON message.
+        assert!(host.icons[0].visible(Instant::now()));
+        assert!(host.icons[0].image.is_none());
         HOST.with(|s| *s.borrow_mut() = Some(host));
         assert!(!invoke_registered(hwnd, pid + 1));
         assert!(invoke_registered(hwnd, pid));
@@ -490,6 +512,70 @@ mod tests {
         assert!(on_notify(&mut host, &packet));
         assert_eq!(host.icons.len(), 1);
         assert!(host.icons[0].visible(Instant::now() + WITHDRAW_GRACE));
+    }
+
+    #[test]
+    fn fallback_requires_a_live_receiver_and_yields_to_a_real_icon() {
+        let hwnd = unsafe {
+            CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WINDOW_STYLE(0),
+                0, 0, 0, 0, HWND_MESSAGE, None, None, None).unwrap()
+        };
+        let mut host = Host { hwnd: HWND::default(), icons: Vec::new(), notify: 0 };
+        let mut packet = [0u8; 296];
+        packet[12..16].copy_from_slice(&(hwnd.0 as usize as u32).to_le_bytes());
+        packet[20] = 3; // message + NULL icon
+        assert!(on_notify(&mut host, &packet));
+        assert!(!host.icons[0].visible(Instant::now()));
+
+        packet[4] = 1;
+        packet[24..28].copy_from_slice(&(WM_APP + 42).to_le_bytes());
+        assert!(on_notify(&mut host, &packet));
+        assert!(host.icons[0].visible(Instant::now()));
+        packet[20] = 8;
+        packet[288] = 1;
+        packet[292] = 1;
+        assert!(on_notify(&mut host, &packet));
+        assert!(!host.icons[0].active());
+        assert!(!host.icons[0].visible(Instant::now() + WITHDRAW_GRACE));
+        packet[288] = 0;
+        assert!(on_notify(&mut host, &packet));
+        assert!(host.icons[0].visible(Instant::now()));
+
+        let icon = unsafe { LoadIconW(None, IDI_APPLICATION).unwrap() };
+        packet[20] = 2;
+        packet[28..32].copy_from_slice(&(icon.0 as usize as u32).to_le_bytes());
+        assert!(on_notify(&mut host, &packet));
+        assert_eq!(host.icons.len(), 1);
+        assert!(host.icons[0].image.is_some());
+        // Re-register the same uID before sending a recycled HICON.
+        packet[4] = 0;
+        packet[20] = 1;
+        assert!(on_notify(&mut host, &packet));
+        host.icons[0].image = Pixmap::new(1, 1);
+        packet[4] = 1;
+        packet[20] = 2;
+        assert!(on_notify(&mut host, &packet));
+        assert!(host.icons[0].image.as_ref().unwrap().width() > 1);
+        unsafe { DestroyWindow(hwnd).unwrap(); }
+        host.icons[0].image = None;
+        assert!(!host.icons[0].visible(Instant::now()));
+    }
+
+    #[test]
+    fn reusing_a_guid_does_not_reuse_a_stale_action_or_picture() {
+        let mut host = Host { hwnd: HWND::default(), icons: Vec::new(), notify: 0 };
+        let mut packet = [0u8; 960];
+        packet[20] = 0x21; // NIF_GUID | NIF_MESSAGE
+        packet[944] = 7;
+        packet[24..28].copy_from_slice(&(WM_APP + 12).to_le_bytes());
+        assert!(on_notify(&mut host, &packet));
+        host.icons[0].image = Pixmap::new(1, 1);
+        packet[16] = 2; // same GUID, new uID, no callback yet
+        packet[20] = 0x20;
+        assert!(on_notify(&mut host, &packet));
+        assert_eq!(host.icons.len(), 1);
+        assert_eq!(host.icons[0].callback, 0);
+        assert!(!host.icons[0].visible(Instant::now()));
     }
 
     #[test]

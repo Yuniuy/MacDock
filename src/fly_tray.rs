@@ -203,6 +203,16 @@ impl Content for TrayFly {
                 }
                 if let Some(img) = &ic.image {
                     ui.image(img, cx + (CELL - 20.0) / 2.0, cy + (ch - 20.0) / 2.0, 20.0, 20.0);
+                } else {
+                    // Keep the same hit target and tooltip when a real icon arrives.
+                    let initial = ic.name.chars().chain(ic.tip.chars())
+                        .find(|c| c.is_alphanumeric()).unwrap_or('?').to_ascii_uppercase();
+                    let mut utf8 = [0; 4];
+                    let label = initial.encode_utf8(&mut utf8);
+                    let (x, y) = (cx + CELL / 2.0, cy + ch / 2.0);
+                    ui.fill(x - 10.0, y - 10.0, 20.0, 20.0, 5.0, (77, 114, 210, 255));
+                    let width = ui.text_w(label, 12.0, 600).min(18.0);
+                    ui.text_mid(x - width / 2.0, y, label, 12.0, 600, white(255), 18.0);
                 }
                 shown.push((ic.hwnd, ic.uid));
             }

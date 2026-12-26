@@ -779,7 +779,7 @@ fn measure_gdi(s: &str, f: Font) -> (i32, i32) {
     }
 }
 
-unsafe fn make_font(f: Font) -> HFONT {
+pub(crate) unsafe fn make_font(f: Font) -> HFONT {
     let face = wide(f.face);
     CreateFontW(
         -f.px, 0, 0, 0, f.weight, 0, 0, 0,

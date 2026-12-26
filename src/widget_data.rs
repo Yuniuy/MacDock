@@ -28,7 +28,7 @@ pub fn set_paused(on: bool) {
     PAUSED.store(on, Ordering::Relaxed);
 }
 
-fn notify() {
+pub(crate) fn notify() {
     let h = NOTIFY.load(Ordering::Relaxed);
     if h != 0 {
         unsafe {
@@ -824,13 +824,18 @@ pub fn notes() -> (Arc<String>, u64) {
     cached(&NOTES, &notes_path())
 }
 
-/// Open a file in its editor, made first (with a first line saying what it is for) if missing.
-pub fn edit_file(path: &str, first: &str) {
-    if !std::path::Path::new(path).exists() {
-        let _ = std::fs::create_dir_all(crate::config::dir());
-        let _ = std::fs::write(path, first);
-    }
-    crate::shell::launch(path);
+pub(crate) fn write_file(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
+    let mut file = std::fs::File::create_new(&tmp)?;
+    let result = file.write_all(data).and_then(|_| file.flush());
+    drop(file);
+    let result = result.and_then(|_| std::fs::rename(&tmp, path));
+    if result.is_err() { let _ = std::fs::remove_file(tmp); }
+    result
 }
 
 pub fn tasks_header() -> &'static str {
@@ -902,8 +907,12 @@ pub fn tasks() -> (Vec<(bool, String)>, u64) {
     if list.iter().any(|t| t.0) {
         let today = local_day(SystemTime::now());
         if mtime(&path).and_then(local_day).is_some_and(|d| Some(d) != today) {
-            let _ = std::fs::write(&path, set_task(&text, None, false));
-            return tasks();
+            // On a read-only file or a clock change, unbounded recursion used to
+            // overflow the stack. Make one attempt, then show the file on disk.
+            if write_file(std::path::Path::new(&path),set_task(&text,None,false).as_bytes()).is_ok() {
+                let (updated,stamp)=cached(&TASKS,&path);
+                return (parse_tasks(&updated),stamp);
+            }
         }
     }
     (list, stamp)
@@ -913,7 +922,9 @@ pub fn toggle_task(i: usize) {
     let path = tasks_path();
     let (text, _) = cached(&TASKS, &path);
     let Some(done) = parse_tasks(&text).get(i).map(|t| t.0) else { return };
-    let _ = std::fs::write(&path, set_task(&text, Some(i), !done));
+    if write_file(std::path::Path::new(&path),set_task(&text,Some(i),!done).as_bytes()).is_ok() {
+        notify();
+    }
 }
 
 #[cfg(test)]

@@ -2555,8 +2555,8 @@ impl Widgets {
             "system" => crate::shell::launch("taskmgr.exe"),
             "storage" => crate::shell::launch("shell:MyComputerFolder"),
             "traffic" => crate::shell::launch("ms-settings:network-status"),
-            "notes" => widget_data::edit_file(&widget_data::notes_path(), ""),
-            "tasks" => widget_data::edit_file(&widget_data::tasks_path(), widget_data::tasks_header()),
+            "notes" => crate::note_editor::open(crate::note_editor::Kind::Notes),
+            "tasks" => crate::note_editor::open(crate::note_editor::Kind::Tasks),
             "weather" if !tile.text.trim().is_empty() => crate::shell::launch("bingweather:"),
             "weather" | "countdown" => crate::push(crate::Ev::Settings(crate::fly_settings::Change::EditWidgets(self.index))),
             _ => {}

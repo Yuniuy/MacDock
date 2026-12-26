@@ -287,6 +287,14 @@ pub struct Spot {
 }
 
 impl Ui<'_> {
+    /// Use the same type and colour pipeline for non-layered native controls.
+    pub(crate) fn canvas(pm:&mut Pixmap,s:f32,draw:impl FnOnce(&mut Ui)) {
+        let w=pm.width() as f32/s;
+        let mut spots=Vec::new();
+        let mut ui=Ui{pm,s,ox:0.,oy:0.,mouse:None,pressed:None,spots:&mut spots,w,fs:s,still:true};
+        draw(&mut ui);
+    }
+
     // One pointer in content coordinates lights adjacent surfaces, including across gaps.
     pub fn light(&mut self, rect:(f32,f32,f32,f32), r:f32, center:(f32,f32),
                  radius:f32, color:(u8,u8,u8,u8), rim:u8) {

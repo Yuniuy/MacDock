@@ -7,7 +7,6 @@ use crate::fly_settings::{button, button_red, slider, traffic_lights};
 use crate::flyout::{white, Cmd, Content, Ui, ACCENT};
 use crate::i18n::t;
 use crate::widget_cfg::{self, Size, Tile, WidgetCfg, ACCENTS, GLASSES, GLASS_NAMES, KINDS, POSITIONS, SCALE};
-use crate::widget_data;
 
 const W: f32 = 660.0;
 const COL_GAP: f32 = 22.0;
@@ -28,7 +27,7 @@ const ID_GLASS: u32 = 1620;
 const ID_POS: u32 = 1630;
 const ID_RESET: u32 = 1700;
 const ID_DONE: u32 = 1701;
-const ID_NOTEPAD: u32 = 1702;
+const ID_EDIT_TEXT: u32 = 1702;
 const ID_CLOSE: u32 = 110; // the traffic lights, as in Settings
 const ID_MIN: u32 = 111;
 const ID_ZOOM: u32 = 112;
@@ -293,7 +292,7 @@ impl EditWidgets {
             fy += 40.0;
         }
         if notes {
-            button(ui, ID_NOTEPAD, x + INSET, fy, w - 2.0 * INSET, t("Open in Notepad"), false);
+            button(ui, ID_EDIT_TEXT, x + INSET, fy, w - 2.0 * INSET, t(if tile.kind=="notes" {"Edit note"}else{"Edit tasks"}), false);
         }
         y += h;
         y
@@ -428,10 +427,10 @@ impl Content for EditWidgets {
                 self.pos_changed = true;
                 true
             }
-            ID_NOTEPAD => {
+            ID_EDIT_TEXT => {
                 match self.sel.and_then(|i| self.cfg.tiles.get(i)).map(|t| t.kind.as_str()) {
-                    Some("tasks") => widget_data::edit_file(&widget_data::tasks_path(), widget_data::tasks_header()),
-                    Some("notes") => widget_data::edit_file(&widget_data::notes_path(), ""),
+                    Some("tasks") => crate::note_editor::open(crate::note_editor::Kind::Tasks),
+                    Some("notes") => crate::note_editor::open(crate::note_editor::Kind::Notes),
                     _ => {}
                 }
                 false

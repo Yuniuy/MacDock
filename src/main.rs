@@ -46,6 +46,7 @@ mod desktop_slide;
 mod stage;
 mod spaces;
 mod sysctl;
+mod note_editor;
 mod taskbar;
 mod tile;
 mod tray;
@@ -938,6 +939,7 @@ mod monitor_tests {
 
 /// Start a fresh copy that waits for this one to quit (the caller then returns false to end the loop).
 fn restart()->bool {
+    if !note_editor::allow_exit() {return false;}
     let Ok(exe)=std::env::current_exe() else{return false;};
     let mut cmd=std::process::Command::new(exe);
     cmd.arg("--restart");
@@ -1235,8 +1237,11 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
             if !app.awake() && EVENTS.with(|q|q.borrow().is_empty()) {
                 // asleep: block until something happens
                 hang::mark(hang::IDLE, 0, 0);
-                if !GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
-                    break;
+                match GetMessageW(&mut msg, HWND::default(), 0, 0).0 {
+                    -1=>break,
+                    0 if note_editor::allow_exit()=>break,
+                    0=>continue,
+                    _=>{}
                 }
                 if msg.message == WM_HOTKEY {
                     if msg.wParam.0==1 || (msg.wParam.0==winkey::SPOTLIGHT_TAP && app.dock.cfg.win_spotlight) {push(Ev::Spotlight);}
@@ -1244,8 +1249,10 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                     else if notices_key && msg.wParam.0==3 {push(Ev::Notices);}
                 }
                 hang::mark(hang::DISPATCH, msg.message, msg.hwnd.0 as isize);
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+                if !note_editor::handle_key(&msg) {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
             }
             // Do not let a flood of window messages monopolize a display frame.
             // Never drop input or timer messages: resume the pump on the next frame.
@@ -1255,7 +1262,8 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
             while !EVENTS.with(|q|matches!(q.borrow().last(),Some(Ev::Genie(genie::GenieEv::Down(..)) | Ev::MinimizeStart(_))))
                 && PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
-                    break 'run;
+                    if note_editor::allow_exit() {break 'run;}
+                    continue;
                 }
                 if msg.message == WM_HOTKEY {
                     if msg.wParam.0==1 || (msg.wParam.0==winkey::SPOTLIGHT_TAP && app.dock.cfg.win_spotlight) {push(Ev::Spotlight);}
@@ -1263,8 +1271,10 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                     else if notices_key && msg.wParam.0==3 {push(Ev::Notices);}
                 }
                 hang::mark(hang::DISPATCH, msg.message, msg.hwnd.0 as isize);
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+                if !note_editor::handle_key(&msg) {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
                 if pumping.is_some_and(|t|t.elapsed().as_micros() >= 1800) { break; }
             }
             loop {
@@ -1282,7 +1292,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                         }
                     }
                     hang::mark(hang::EVENT, ev_kind(&e), 0);
-                    if !app.handle(e) {
+                    if !app.handle(e) && note_editor::allow_exit() {
                         break 'run;
                     }
                 }

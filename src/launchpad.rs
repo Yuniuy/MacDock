@@ -350,6 +350,7 @@ pub struct Launchpad {
     screen: (f32, f32),
     last_tick: Option<std::time::Instant>,
     motion: bool,
+    search_caret: Option<(f32, f32, f32)>,
     /// the search field takes the typing (clicked or typed into); `focus_t` follows it, 0 -> 1
     focus: bool,
     focus_t: f32,
@@ -385,7 +386,7 @@ impl Launchpad {
     fn empty(apps: Vec<App>, motion: bool) -> Launchpad {
         Launchpad {
             apps, query: String::new(), shown: Vec::new(), page: 0, sel: 0, wheel: 0, pos: 0.0, page_velocity: 0., swipe: None,
-            screen: (1536.0, 864.0), last_tick: None, motion, focus: false, focus_t: 0.0,
+            screen: (1536.0, 864.0), last_tick: None, motion, search_caret: None, focus: false, focus_t: 0.0,
             blink: std::time::Instant::now(), changed: None,
         }
     }
@@ -601,6 +602,10 @@ impl Launchpad {
 }
 
 impl Content for Launchpad {
+    fn search_caret(&self) -> Option<(f32, f32, f32)> {
+        self.search_caret
+    }
+
     fn animating(&self) -> bool {
         self.swipe.is_some()
             || (self.pos - self.page as f32).abs() > 0.0005
@@ -681,7 +686,7 @@ impl Content for Launchpad {
         let my = sy + SEARCH_H / 2.0;
         let caret_on = self.focus && (self.blink.elapsed().as_millis() / BLINK_MS) % 2 == 0;
         let caret = (ACCENT.0, ACCENT.1, ACCENT.2, 255);
-        if self.query.is_empty() {
+        let caret_x = if self.query.is_empty() {
             let label = t("Search");
             let lw = ui.text_w(label, 13.0, 400);
             let (centre, left) = ((w - lw - 20.0) / 2.0, sx + 10.0);
@@ -689,16 +694,16 @@ impl Content for Launchpad {
             let a = (0xB3 as f32 - 0x33 as f32 * f) as u8;
             ui.glyph(gx + 6.0, my, '\u{E721}', 11.5, white(0xB3));
             ui.text_mid(gx + 20.0, my, label, 13.0, 400, white(a), 0.0);
-            if caret_on {
-                ui.fill(gx + 19.0, my - 7.5, 1.5, 15.0, 0.0, caret);
-            }
+            gx + 19.0
         } else {
             ui.glyph(sx + 16.0, my, '\u{E721}', 11.5, white(0xB3));
             let tx = sx + 30.0;
             let end = ui.text_mid(tx, my, &self.query, 13.0, 400, white(0xF2), SEARCH_W - 44.0);
-            if caret_on {
-                ui.fill(tx + end.min(SEARCH_W - 44.0) + 1.0, my - 7.5, 1.5, 15.0, 0.0, caret);
-            }
+            tx + end.min(SEARCH_W - 44.0) + 1.0
+        };
+        self.search_caret = Some((caret_x, my - 7.5, 15.0));
+        if caret_on {
+            ui.fill(caret_x, my - 7.5, 1.5, 15.0, 0.0, caret);
         }
 
         // Settings button in top right

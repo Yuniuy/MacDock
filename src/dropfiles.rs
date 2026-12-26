@@ -28,6 +28,7 @@ use crate::dock::DockEv;
 pub enum Zone {
     Open,
     Trash,
+    Pin,
 }
 
 type Zones = Vec<(i32, i32, i32, i32, Zone)>;
@@ -39,9 +40,13 @@ pub fn set_zones(hwnd: HWND, z: Zones) {
     ZONES.with(|c| { let mut zones = c.borrow_mut(); if z.is_empty() { zones.remove(&(hwnd.0 as isize)); } else { zones.insert(hwnd.0 as isize, z); } });
 }
 
-fn effect_at(hwnd: HWND, pt: &POINTL) -> DROPEFFECT {
-    let zone = ZONES.with(|c| c.borrow().get(&(hwnd.0 as isize))?.iter().find(|r| pt.x >= r.0 && pt.x < r.2 && pt.y >= r.1 && pt.y < r.3).map(|r| r.4));
-    match zone {
+fn destination(hwnd: HWND, pt: &POINTL, pin:bool) -> Option<Zone> {
+    ZONES.with(|c| c.borrow().get(&(hwnd.0 as isize))?.iter()
+        .find(|r| (r.4==Zone::Trash || pin==(r.4==Zone::Pin)) && pt.x >= r.0 && pt.x < r.2 && pt.y >= r.1 && pt.y < r.3).map(|r|r.4))
+}
+fn effect_at(hwnd: HWND, pt: &POINTL,pin:bool) -> DROPEFFECT {
+    match destination(hwnd,pt,pin) {
+        Some(Zone::Pin) => windows::Win32::System::Ole::DROPEFFECT_LINK,
         Some(Zone::Open) => DROPEFFECT_COPY,
         Some(Zone::Trash) => DROPEFFECT_MOVE,
         None => DROPEFFECT_NONE,
@@ -73,39 +78,46 @@ fn files_of(data: &IDataObject) -> Vec<String> {
 struct Target {
     hwnd: HWND,
     has_files: std::cell::Cell<bool>,
+    pin:std::cell::Cell<bool>,
 }
 
 impl IDropTarget_Impl for Target_Impl {
     fn DragEnter(&self, data: Option<&IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
         let ok = data.is_some_and(|d| unsafe { d.QueryGetData(&hdrop_format()) }.is_ok());
         self.has_files.set(ok);
-        crate::push(crate::Ev::Dock(self.hwnd, DockEv::DragFiles(ok)));
-        unsafe { *effect = if ok { effect_at(self.hwnd, pt) } else { DROPEFFECT_NONE } };
+        // Resolve once on entry. Mixed selections remain normal file deliveries.
+        let pin=ok&&data.is_some_and(|d|{
+            let paths=files_of(d);
+            !paths.is_empty()&&paths.iter().all(|s|crate::pins::candidate(s))
+        });
+        self.pin.set(pin);
+        crate::push(crate::Ev::Dock(self.hwnd, DockEv::DragFiles(ok,pin)));
+        unsafe { *effect = if ok { effect_at(self.hwnd, pt,self.pin.get()) } else { DROPEFFECT_NONE } };
         Ok(())
     }
 
     fn DragOver(&self, _: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
         crate::push(crate::Ev::Dock(self.hwnd, DockEv::Wake));
-        unsafe { *effect = if self.has_files.get() { effect_at(self.hwnd, pt) } else { DROPEFFECT_NONE } };
+        unsafe { *effect = if self.has_files.get() { effect_at(self.hwnd, pt,self.pin.get()) } else { DROPEFFECT_NONE } };
         Ok(())
     }
 
     fn DragLeave(&self) -> Result<()> {
         self.has_files.set(false);
-        crate::push(crate::Ev::Dock(self.hwnd, DockEv::DragFiles(false)));
+        crate::push(crate::Ev::Dock(self.hwnd, DockEv::DragFiles(false,false)));
         Ok(())
     }
 
     fn Drop(&self, data: Option<&IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
-        let e = if self.has_files.get() { effect_at(self.hwnd, pt) } else { DROPEFFECT_NONE };
+        let e = if self.has_files.get() { effect_at(self.hwnd, pt,self.pin.get()) } else { DROPEFFECT_NONE };
         unsafe { *effect = e };
         self.has_files.set(false);
-        crate::push(crate::Ev::Dock(self.hwnd, DockEv::DragFiles(false)));
+        crate::push(crate::Ev::Dock(self.hwnd, DockEv::DragFiles(false,false)));
         if e != DROPEFFECT_NONE {
             if let Some(d) = data {
                 let files = files_of(d);
                 if !files.is_empty() {
-                    crate::push(crate::Ev::Dock(self.hwnd, DockEv::DropFiles(files, pt.x, pt.y)));
+                    crate::push(crate::Ev::Dock(self.hwnd, if self.pin.get() && e!=DROPEFFECT_MOVE {DockEv::PinFiles(files,pt.x,pt.y)}else{DockEv::DropFiles(files, pt.x, pt.y, e==DROPEFFECT_MOVE)}));
                 }
             }
         }
@@ -113,9 +125,21 @@ impl IDropTarget_Impl for Target_Impl {
     }
 }
 
+#[test]
+fn pin_zones_preserve_trash_and_delivery(){
+    let h=HWND::default();
+    set_zones(h,vec![(70,0,90,50,Zone::Trash),(0,0,50,50,Zone::Open),(0,0,90,50,Zone::Pin)]);
+    let p=POINTL{x:20,y:20};
+    assert!(destination(h,&p,true)==Some(Zone::Pin));
+    assert!(destination(h,&p,false)==Some(Zone::Open));
+    assert!(destination(h,&POINTL{x:80,y:20},true)==Some(Zone::Trash));
+    assert!(destination(h,&POINTL{x:55,y:20},false).is_none());
+    set_zones(h,vec![]);
+}
+
 /// Make the dock window a drop target (OleInitialize must have run on this thread).
 pub fn register(hwnd: HWND) {
-    let t: IDropTarget = Target { hwnd, has_files: std::cell::Cell::new(false) }.into();
+    let t: IDropTarget = Target { hwnd, pin:std::cell::Cell::new(false), has_files: std::cell::Cell::new(false) }.into();
     unsafe {
         let _ = RegisterDragDrop(hwnd, &t);
     }

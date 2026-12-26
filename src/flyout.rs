@@ -185,6 +185,7 @@ pub fn white(a: u8) -> (u8, u8, u8, u8) {
 }
 
 pub enum FlyEv {
+    AppDrop(i32,i32,String),
     Glass,
     Move(i32, i32),
     Leave,
@@ -197,6 +198,8 @@ pub enum FlyEv {
     Char(char),
     Key(u32),
     Deactivated,
+    MenuEscape,
+    MenuOutside,
     TrayCheck,
     Tick,
     Data,
@@ -287,6 +290,7 @@ pub struct Spot {
 }
 
 impl Ui<'_> {
+    pub fn flow_offset(&mut self,dx:f32){ self.ox+=dx; }
     // One pointer in content coordinates lights adjacent surfaces, including across gaps.
     pub fn light(&mut self, rect:(f32,f32,f32,f32), r:f32, center:(f32,f32),
                  radius:f32, color:(u8,u8,u8,u8), rim:u8) {
@@ -401,6 +405,8 @@ impl Ui<'_> {
         let tf = Transform::from_row(zoom, 0.0, 0.0, zoom, dx0 + cx - cx * zoom, dy0 + cy - cy * zoom);
         self.pm.draw_pixmap(0, 0, pm.as_ref(), &paint, tf, None);
     }
+
+    pub fn pointer(&self)->Option<(f32,f32)>{self.mouse}
 
     /// Name a clickable spot; returns whether the mouse is over it.
     pub fn hit(&mut self, id: u32, x: f32, y: f32, w: f32, h: f32) -> bool {
@@ -684,6 +690,9 @@ pub trait Content {
     fn fixed_height(&self)->Option<f32>{None}
     fn frost_radius(&self) -> Option<f32> { None }
     fn panel_fill(&self)->(u8,u8,u8,u8){PANEL_FILL}
+    fn quick_editor(&mut self,_:crate::dock::quick::editor::Editor){}
+    fn app_drop(&mut self,_:u32,_:String){}
+    fn editing_apps(&self)->bool{false}
     fn sync_settings(&mut self,_:&crate::config::Config){}
     /// Window width in DIPs, the 13 px shadow margin on both sides included (as Flyout.cs).
     fn width(&self) -> f32;
@@ -776,6 +785,24 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     match msg {
         WM_MOUSEMOVE => push(Ev::Fly(h.0 as isize, FlyEv::Move(x, y))),
         WM_MOUSELEAVE => push(Ev::Fly(h.0 as isize, FlyEv::Leave)),
+        WM_DROPFILES => {
+            use windows::Win32::UI::Shell::{HDROP,DragFinish,DragQueryFileW,DragQueryPoint};
+            let drop=HDROP(wp.0 as _);
+            let mut pt=windows::Win32::Foundation::POINT::default();
+            if DragQueryPoint(drop,&mut pt).as_bool() && DragQueryFileW(drop,u32::MAX,None)==1 {
+                let n=DragQueryFileW(drop,0,None);
+                if (1..32768).contains(&n) {
+                    let mut buf=vec![0u16;n as usize+1];
+                    if DragQueryFileW(drop,0,Some(&mut buf))==n {
+                        if let Ok(path)=String::from_utf16(&buf[..n as usize]){
+                            push(Ev::Fly(h.0 as isize,FlyEv::AppDrop(pt.x,pt.y,path)));
+                        }
+                    }
+                }
+            }
+            DragFinish(drop);
+            return LRESULT(0);
+        }
         WM_LBUTTONDOWN => {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(h);
             push(Ev::Fly(h.0 as isize, FlyEv::Down(x, y)));
@@ -903,6 +930,7 @@ pub struct Flyout {
     right_px: i32, // the anchor's right edge
     top_px: i32,
     screen_w_px: i32,
+    from_dock:bool,
     notice_area:Option<windows::Win32::Foundation::RECT>,
     pos: (i32, i32),
     mouse: Option<(f32, f32)>, // content coordinates
@@ -922,6 +950,7 @@ pub struct Flyout {
     feed: crate::backdrop::PanelFeed,
     tracking: bool,
     pub stay_open: bool,
+    menu_escape:bool,
     tray_menu: Option<crate::fly_tray::MenuWatch>,
     /// a window panel: stays open, can be dragged, minimized and zoomed to fill the screen
     window: bool,
@@ -940,6 +969,17 @@ pub struct Flyout {
     /// a panel taller than the screen scrolls: how far (DIPs), and how far it can
     scroll: f32,
     overflow: f32,
+}
+
+#[test]
+fn settings_fit_narrow_work_areas() {
+    for width in [768,1080,1366,1440,1920,2560,3840] {
+        for dpi in [1.,1.25,1.5,1.75,2.] {
+            let s=Flyout::settings_scale(768.,width,dpi);
+            assert!((768.*s).ceil()<=width as f64 && s<=dpi);
+            if width>=1920 {assert_eq!(s,dpi);}
+        }
+    }
 }
 
 impl Flyout {
@@ -962,10 +1002,27 @@ impl Flyout {
     }
     /// Open under the menu bar item whose right edge is `right_px`; `top_px` is the bar's bottom.
     pub fn open(kind: crate::menubar::Extra, content: Box<dyn Content>, right_px: i32, top_px: i32, dpi: f64) -> Flyout {
-        let notice=(kind==crate::menubar::Extra::Notifications).then(crate::display::cursor_work_area);
+        Self::open_at(kind,content,right_px,top_px,dpi,None)
+    }
+    pub fn above_dock(kind:crate::menubar::Extra,content:Box<dyn Content>,bottom:i32)->Self{
+        Self::open_at(kind,content,0,0,1.,Some(bottom))
+    }
+    fn settings_scale(width:f64,available:i32,scale:f64)->f64 {
+        // Use the same transform for text, shadows, scrolling and hit tests.
+        scale.min(((available-2).max(1) as f64)/(width+16.))
+    }
+
+    fn open_at(kind:crate::menubar::Extra,content:Box<dyn Content>,right_px:i32,top_px:i32,dpi:f64,bottom:Option<i32>)->Self{
+        let mut notice=(bottom.is_some()||kind==crate::menubar::Extra::Notifications).then(crate::display::cursor_work_area);
+        if let (Some((area,_)),Some(edge))=(&mut notice,bottom){area.bottom=area.bottom.min(edge);}
+        let settings=kind==crate::menubar::Extra::Settings && bottom.is_none();
+        if settings {notice=Some(crate::display::cursor_work_area());}
         let notice_area=notice.map(|v|v.0);
         let dpi=notice.map_or_else(||content.centered_work_area().map_or(dpi,|(_,scale)|scale),|v|v.1);
-        let top_px=notice_area.map_or(top_px,|r|r.top+(10.*dpi) as i32);
+        let (dpi,top_px)=if let Some(r)=notice_area.filter(|_|settings) {
+            let scale=Self::settings_scale(content.width() as f64,r.right-r.left,dpi);
+            (scale,r.top+(top_px.max(0) as f64).min(80.*scale) as i32)
+        } else {(dpi,notice_area.map_or(top_px,|r|r.top+(10.*dpi) as i32))};
         let window = kind.is_window();
         let prior=unsafe { GetForegroundWindow() };
         let origin=(!kind.centred() && !prior.0.is_null()).then(||(prior,crate::shell::window_pid(prior)));
@@ -973,8 +1030,8 @@ impl Flyout {
         let hwnd = create_window(window);
         let screen_w_px = unsafe { GetSystemMetrics(SM_CXSCREEN) };
         let mut f = Flyout {
-            hwnd, kind, content, notice_area, origin, dpi: dpi as f32, right_px, top_px, screen_w_px, pos: (0, 0), mouse: None, hot: None,
-            press: None, spots: Vec::new(), surface: None, stage_pm: None, opening_layer: None, glass: None, under: None, feed: Default::default(), glass_h: 0.0, tracking: false, stay_open: window, tray_menu: None, window, moved: None,
+            hwnd, kind, content, from_dock:bottom.is_some(),notice_area, origin, dpi: dpi as f32, right_px, top_px, screen_w_px, pos: (0, 0), mouse: None, hot: None,
+            press: None, spots: Vec::new(), surface: None, stage_pm: None, opening_layer: None, glass: None, under: None, feed: Default::default(), glass_h: 0.0, tracking: false, stay_open: window, menu_escape:false, tray_menu: None, window, moved: None,
             full: false, view: (dpi as f32, 0.0, 0.0), stage: false, resume_ms, born: std::time::Instant::now(), anim_timer: false, last_anim: std::time::Instant::now(),
             scroll: 0.0, overflow: 0.0,
         };
@@ -1023,6 +1080,11 @@ impl Flyout {
     }
 
     /// Bring a minimized window panel back and to the front.
+    pub fn quick_editor(&mut self,editor:crate::dock::quick::editor::Editor){
+        self.content.quick_editor(editor);
+        unsafe {windows::Win32::UI::Shell::DragAcceptFiles(self.hwnd,true);}
+        self.render();
+    }
     pub fn sync_settings(&mut self,c:&crate::config::Config){self.content.sync_settings(c);self.render();}
     pub fn raise(&mut self) {
         unsafe {
@@ -1055,6 +1117,13 @@ impl Flyout {
         }
     }
 
+    #[cfg(test)]
+    pub fn app_points(&self,classic:bool)->Vec<(i32,i32)>{
+        let (s,ox,oy)=self.view;
+        self.spots.iter().filter(|a|if classic{(1..=30).contains(&a.id)}else{(100..1000).contains(&a.id)})
+            .map(|a|(((a.x+a.w/2.+ox)*s)as i32,((a.y+a.h/2.+oy)*s)as i32)).collect()
+    }
+
     fn spot_at(&self, p: (f32, f32)) -> Option<Spot> {
         // last drawn wins: rows first, buttons inside them after
         self.spots.iter().rev().find(|s| p.0 >= s.x && p.0 < s.x + s.w && p.1 >= s.y && p.1 < s.y + s.h).copied()
@@ -1066,8 +1135,13 @@ impl Flyout {
 
     /// Returns true when the flyout should close (and the Cmd to run after).
     pub fn handle(&mut self, e: FlyEv) -> Option<Cmd> {
+        if matches!(e,FlyEv::Down(..)|FlyEv::RightUp(..)|FlyEv::Wheel(_)|FlyEv::Key(0..=26|28..)|FlyEv::Char(_)){self.menu_escape=false;}
+        let editing=self.content.editing_apps();
         let mut cmd = Cmd::None;
         match e {
+            FlyEv::AppDrop(x,y,path) => {
+                if let Some(s)=self.spot_at(self.to_content(x,y)){self.content.app_drop(s.id,path);}
+            }
             FlyEv::Move(x, y) => {
                 if !self.tracking {
                     let mut t = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
@@ -1138,6 +1212,7 @@ impl Flyout {
                 }
             }
             FlyEv::RightUp(x, y) => {
+                if self.content.editing_apps() && self.press.is_some(){self.press=None;self.render();return None;}
                 if let Some(s) = self.spot_at(self.to_content(x, y)) {
                     cmd = self.content.right_click(s.id);
                 }
@@ -1154,6 +1229,9 @@ impl Flyout {
             FlyEv::Wheel(d) => self.content.wheel(d),
             FlyEv::HWheel(d) => self.content.hwheel(d),
             FlyEv::Char(c) => cmd = self.content.char(c),
+            FlyEv::MenuEscape=>{self.menu_escape=true;return None;}
+            FlyEv::MenuOutside=>return Some(Cmd::Close),
+            FlyEv::Key(0x1B) if self.menu_escape=>{self.restore_focus();return Some(Cmd::Close);}
             FlyEv::Key(0x1B) if self.full => self.set_full(false),
             FlyEv::Key(0x1B) => {
                 cmd=self.content.escape();
@@ -1161,6 +1239,12 @@ impl Flyout {
             }
             FlyEv::Key(vk) => cmd = self.content.key(vk),
             FlyEv::Deactivated => {
+                // Menu focus changes are queued while its modal pump owns the thread.
+                if self.kind==crate::menubar::Extra::Launchpad {
+                    let fg=unsafe{GetForegroundWindow()};
+                    if fg==self.hwnd || fg.0.is_null(){return None;}
+                }
+                if self.content.editing_apps(){self.press=None;}
                 if !self.stay_open && self.tray_menu.is_none() {
                     cmd = Cmd::Close;
                 }
@@ -1174,11 +1258,14 @@ impl Flyout {
                 let sf = self.surface.as_ref()?;
                 let mut pm = self.feed.frame(self.hwnd,self.pos,sf.w,sf.h,self.under.as_ref())?;
                 // Keep the last complete glass until its replacement succeeds.
-                gfx::blur(&mut pm,17.*self.dpi);
+                gfx::blur(&mut pm,gfx::frost(17.)*self.dpi);
                 self.glass = Some(Self::glass_body(&pm,sf.w,sf.h,self.content.width()-2.*MARGIN,self.glass_h,self.dpi)?);
             }
             FlyEv::Tick => self.content.tick(),
             FlyEv::Data => self.content.data(),
+        }
+        if editing && !self.content.editing_apps(){
+            unsafe {windows::Win32::UI::Shell::DragAcceptFiles(self.hwnd,false);}
         }
         match cmd {
             Cmd::None => {}
@@ -1304,7 +1391,7 @@ impl Flyout {
     /// What is on screen where the window will be, blurred.
     fn glass_under(x: i32, y: i32, pw: u32, ph: u32, s: f32) -> Option<Pixmap> {
         let mut under=Self::raw_under(x,y,pw,ph)?;
-        gfx::blur(&mut under,17.*s);
+        gfx::blur(&mut under,gfx::frost(17.)*s);
         Some(under)
     }
 
@@ -1433,7 +1520,7 @@ impl Flyout {
         self.opening_layer=None;
         use crate::menubar::Extra;
         let control=!self.kind.centred();
-        let frost=self.content.frost_radius();
+        let frost = self.content.frost_radius().map(gfx::frost).filter(|r| *r > 0.);
         let use_glass=control || frost.is_some();
         // Start at the visible height. A longer device list or session history
         // falls back to the original bound, with fresh hit regions.
@@ -1471,8 +1558,10 @@ impl Flyout {
             self.right_px + (MARGIN * s) as i32 - win_w
         };
         let x = x.min(self.screen_w_px - win_w - (4.0 * s) as i32).max((8.0 * s) as i32);
-        let x=self.notice_area.map_or(x,|r|(r.right-win_w-(4.*s) as i32).max(r.left));
-        let y = self.top_px - (7.0 * s) as i32;
+        let x=self.notice_area.map_or(x,|r|if self.kind==Extra::Settings {
+            r.left+((r.right-r.left-win_w)/2).max(0)
+        }else{(r.right-win_w-(4.*s) as i32).max(r.left)});
+        let y = if self.from_dock {let r=self.notice_area.unwrap();(r.bottom-total_h as i32).max(r.top)}else{self.top_px - (7.0 * s) as i32};
         let (x, y) = self.moved.unwrap_or((x, y));
         // Capture once before showing the panel. Reuse this strip on subpages
         // so resizing never feeds a copy of the visible panel into its own lens.
@@ -1485,7 +1574,7 @@ impl Flyout {
             };
             // Store the raw pre-open image. Both opening and live frames
             // must pass through exactly one blur of the same size.
-            self.under=Self::raw_under(x,y,pw,seed_h);
+            self.under=Self::raw_under(x,y,pw,if self.from_dock{total_h}else{seed_h});
         }
         if control && (self.glass.is_none() || self.glass_h != panel_h) {
             self.glass=None;
@@ -1493,7 +1582,7 @@ impl Flyout {
                 let mut pm=Pixmap::new(pw,total_h)?;
                 pm.fill(Color::from_rgba8(48,48,52,255));
                 gfx::blit_over(&mut pm.as_mut(),bg,0,0);
-                gfx::blur(&mut pm,17.*s);
+                gfx::blur(&mut pm,gfx::frost(17.)*s);
                 Self::glass_body(&pm,pw,total_h,w,panel_h,s)
             });
             if self.kind==Extra::Calendar && !crate::backdrop::PANEL_LIVE.load(std::sync::atomic::Ordering::Relaxed) && self.glass.is_some() {self.under=None;}

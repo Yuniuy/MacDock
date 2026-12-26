@@ -23,6 +23,7 @@ pub enum Key {
     IconSize,
     Magnify,
     AutoHide,
+    HideMaximized,
     Recents,
     WindowFan,
     Downloads,
@@ -36,6 +37,9 @@ pub enum Key {
     ThisScreen,
     PerWindow,
     UpdateCheck,
+    WindowsLogo, GlassStyle, Transmission, Blur, Refraction, Highlight, Glow,
+    RightDesktop,RightOverview,RightSnip,RightLock,
+    DockStatus,
     WinSpotlight,
     /// Alt+Space opens Spotlight (main.rs registers the hotkey)
     SpotlightHotkey,
@@ -72,7 +76,7 @@ pub enum Key {
     Snow,
     /// the menu bar goes solid while a maximized window is under it
     MenuBarSolid,
-    FullscreenReveal,
+    DockHidden,
     /// 0 the fan of cards, 1 the picker (live previews)
     WindowPreview,
     WindowDots,
@@ -82,7 +86,9 @@ pub enum Key {
     AltBacktick,
 }
 
+use crate::dock::quick::editor::{self,Edit,Editor};
 pub enum Change {
+    Quick(Edit,HWND,(i32,i32)),
     /// a switch (value 0/1), a slider value or a choice; `done` is false while a slider is still being dragged
     Set(Key, f64, bool),
     ResetAnimations,
@@ -90,6 +96,7 @@ pub enum Change {
     ResetAll,
     Restart,
     OpenConfig,
+    ImportPins,
     Open,
     /// the Edit Widgets window, with this tile picked (usize::MAX: none)
     EditWidgets(usize),
@@ -105,7 +112,9 @@ const PREVIEWS: [&str; 2] = ["fan", "picker"];
 const PREVIEW_NAMES: [&str; 2] = ["Fan", "Previews"];
 const POS_NAMES: [&str; 3] = ["Left", "Bottom", "Right"];
 /// the choice rows, in the order their option ids are numbered (ID_CHOICE + 10 * row + option)
-const CHOICES: [Key; 6] = [Key::Snow, Key::LaunchpadStyle, Key::Seasonal, Key::DockTint, Key::DockTintColor, Key::WindowPreview];
+const MATERIALS:[[u8;5];5]=[[50;5],[78,27,65,48,45],[26,86,25,35,30],[68,34,78,82,70],[46,45,10,12,8]];
+const OPTICS:[Key;5]=[Key::Transmission,Key::Blur,Key::Refraction,Key::Highlight,Key::Glow];
+const CHOICES: [Key; 9] = [Key::Snow, Key::GlassStyle, Key::LaunchpadStyle, Key::Seasonal, Key::DockTint, Key::DockTintColor, Key::WindowPreview,Key::WinSpotlight,Key::DockPosition];
 const TINT_NAMES: [&str; 5] = ["None", "Auto", "Dark", "Light", "Colour"];
 const TINT_COLOR_NAMES: [&str; 6] = ["Blue", "Purple", "Pink", "Orange", "Green", "Custom…"];
 /// Tint colour option that opens the Windows colour picker (any colour)
@@ -118,6 +127,15 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
     let on = v >= 0.5;
     let before = (c.icon_size, c.magnify, c.genie_ms, c.magnify_speed, c.hide_delay_ms, c.hide_speed, c.dock_gap);
     let flag = match k {
+        Key::WindowsLogo=>Some(&mut c.windows_logo),
+        Key::GlassStyle=>{
+            let Some(&next)=MATERIALS.get(v as usize) else{return false};
+            return std::mem::replace(&mut c.glass,next)!=next;
+        }
+        Key::Transmission|Key::Blur|Key::Refraction|Key::Highlight|Key::Glow=>{
+            let n=v.round().clamp(0.,100.) as u8;
+            return std::mem::replace(&mut c.glass[OPTICS.iter().position(|&x|x==k).unwrap()],n)!=n;
+        }
         Key::IconSize => {
             c.icon_size = v.round().clamp(config::ICON_SIZE.0, config::ICON_SIZE.1);
             None
@@ -179,7 +197,7 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
             c.dock_position = p.into();
             return changed;
         }
-        Key::FullscreenReveal => Some(&mut c.fullscreen_reveal),
+        Key::DockHidden => Some(&mut c.dock_hidden),
         Key::WindowDots => Some(&mut c.window_dots),
         Key::ClickCycles => Some(&mut c.click_cycles),
         Key::MenuBarFullscreen => Some(&mut c.menu_bar_fullscreen),
@@ -222,6 +240,7 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::StageSidebar => Some(&mut c.stage_sidebar),
         Key::Stage => Some(&mut c.stage_manager),
         Key::AutoHide => Some(&mut c.auto_hide),
+        Key::HideMaximized => Some(&mut c.hide_maximized),
         Key::Recents => Some(&mut c.show_recents),
         Key::WindowFan => Some(&mut c.window_fan),
         Key::Downloads => Some(&mut c.downloads_stack),
@@ -229,6 +248,7 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::Tiles => Some(&mut c.icon_tiles),
         Key::Badges => Some(&mut c.badges),
         Key::HideTaskbar => Some(&mut c.hide_taskbar),
+        Key::DockStatus=>Some(&mut c.dock_status),
         Key::MenuBar => Some(&mut c.menu_bar),
         Key::Widgets => Some(&mut c.desktop_widgets),
         Key::Switcher => Some(&mut c.app_switcher),
@@ -236,7 +256,15 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::PerWindow => Some(&mut c.switcher_per_window),
         Key::AltBacktick => Some(&mut c.alt_backtick),
         Key::UpdateCheck => Some(&mut c.update_check),
-        Key::WinSpotlight => Some(&mut c.win_spotlight),
+        Key::RightDesktop=>Some(&mut c.right_actions[0]),
+        Key::RightOverview=>Some(&mut c.right_actions[1]),
+        Key::RightSnip=>Some(&mut c.right_actions[2]),
+        Key::RightLock=>Some(&mut c.right_actions[3]),
+        Key::WinSpotlight => {
+            let old=(c.win_launchpad,c.win_spotlight,c.win_fullscreen);
+            (c.win_launchpad,c.win_spotlight,c.win_fullscreen)=(v==1.||v==3.,v==2.,v==3.);
+            return old!=(c.win_launchpad,c.win_spotlight,c.win_fullscreen)
+        }
         Key::SpotlightHotkey => Some(&mut c.spotlight_hotkey),
         Key::BatteryPct => Some(&mut c.battery_percent),
         Key::SecondaryDocks => Some(&mut c.secondary_docks),
@@ -258,6 +286,12 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         }
         None => before != (c.icon_size, c.magnify, c.genie_ms, c.magnify_speed, c.hide_delay_ms, c.hide_speed, c.dock_gap),
     }
+}
+
+#[test]
+fn win_choice_roundtrip(){
+    let mut c=Config::default();
+    for i in [1.,2.,3.,0.]{assert!(apply(&mut c,Key::WinSpotlight,i));assert_eq!(value_of(&c,Key::WinSpotlight),i);}
 }
 
 pub fn reset_animations(c: &mut Config) {
@@ -284,7 +318,7 @@ pub fn defaults_differing(c: &Config) -> Vec<(Key, f64)> {
         for (_,rows) in pane_groups(pane,&all){
             for row in rows{
                 match row{
-                    Row::Switch(k,_)|Row::Choice(k,..)|Row::Dropdown(k)=>keys.push(k),
+                    Row::Slider(k,..)|Row::Switch(k,_)|Row::Choice(k,..)|Row::Dropdown(k)=>keys.push(k),
                     _=>{}
                 }
             }
@@ -307,6 +341,7 @@ fn restart_state(c: &Config) -> [bool; 4] {
 }
 
 enum Row {
+    Quick(u32),
     Dropdown(Key),
     /// label on the left, a popup menu of these options on the right
     Menu(Key, &'static str, &'static [&'static str]),
@@ -336,7 +371,7 @@ const ID_DOCK_POS: u32 = 115;
 
 const W: f32 = 768.0;
 const COL_GAP: f32 = 30.0;
-const SWITCH_H: f32 = 36.0;
+const SWITCH_H: f32 = 31.0;
 const SLIDER_H: f32 = 56.0;
 const CHOICE_H: f32 = 44.0;
 const GROUP_R: f32 = 16.0;
@@ -345,10 +380,10 @@ const INSET: f32 = 16.0;
 const TITLE_H: f32 = 22.0;
 
 /// Navigation order and localized titles.
-const PANES: [&str;4]=["Dock","Menu Bar","Desktop","General"];
+const PANES: [&str;6]=["Dock","Menu Bar","Desktop","General","Liquid Glass","Dock shortcuts"];
 const ID_PANE: u32 = 120; // 120 + page
 const SIDE_W: f32 = 170.0;
-/// Reserve enough space for all twelve Dock switches at the same window height.
+/// Reserve enough space for the Dock controls at the same window height.
 const PANE_H: f32 = 606.0;
 
 fn claude_login_present()->bool{
@@ -363,13 +398,21 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
     use Row::Switch as S;
     match p {
         0 => {
-            v.push(("Dock behavior",vec![
+            let mut behavior=vec![
                 S(AutoHide,"Automatically hide the dock"),
-                S(FullscreenReveal,"Reveal Dock at the edge in full screen"),
+                S(HideMaximized,"Hide Dock when a window is maximized"),
+                S(DockHidden,"Completely hide Dock"),
+                Row::Choice(DockPosition,"Screen position",&POS_NAMES),
+                Row::Slider(IconSize,"Dock size",16.,128.),
                 S(SecondaryDocks,"Bottom dock on every monitor"),
                 S(WindowFan,"Preview windows on hover"),
                 S(ClickCycles,"Click cycles through an app's windows"),
-            ]));
+            ];
+            if c.dock_position=="bottom" {
+                let (lo,hi)=config::DOCK_GAP;
+                behavior.insert(5,Row::Slider(DockGap,"Distance from bottom",lo,hi));
+            }
+            v.push(("Dock behavior",behavior));
             v.push(("Dock items",vec![
                 S(Recents,"Show recent apps"), S(Downloads,"Show Downloads stack"),
                 S(Batteries,"Show battery when a supported device connects"), S(Badges,"Notification badges"),
@@ -382,9 +425,15 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
         1 => {
             let mut bar=vec![S(MenuBar,"Menu bar")];
             if c.menu_bar {
+                bar.push(S(WindowsLogo,"Use Windows logo instead of Apple"));
                 bar.push(S(MenuBarFullscreen,"Keep menu bar over non-exclusive full screen"));
                 bar.push(S(BatteryPct,"Battery percentage"));
                 bar.push(S(TrayIcons,"Background apps button"));
+            }
+            bar.push(S(DockStatus,"Show Dock status when the menu bar is off"));
+            if !c.menu_bar && c.dock_status {
+                bar.push(Row::Note(if c.dock_hidden {"Run macdock.exe --settings to reopen settings."}
+                    else {"If space is limited, right-click a Dock icon for the system menu."}));
             }
             v.push(("Status area",bar));
             if c.menu_bar {
@@ -404,12 +453,21 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
                 group.push(Row::Note(if c.stage_sidebar{"The sidebar steps aside for overlapping windows. Scroll to browse groups."}else{"Move to the middle of the left edge to reveal window groups."}));
             }
             v.push(("Window groups",group));
+            v.push(("Quick Switcher",vec![Row::Quick(0),Row::Quick(1),Row::Note("Hold, point and release. Esc cancels. Cannot be used with Stage Manager.")]));
             v.push(("Widgets",vec![S(Widgets,"Desktop widgets")]));
             v.push(("Weather effects",vec![Row::Choice(Snow,"Mode",&EFFECT_NAMES)]));
         }
+        5=>v.push(("Quick actions",vec![
+            S(RightDesktop,"Show desktop"),S(RightOverview,"Mission Control"),
+            S(RightSnip,"Take screenshot"),S(RightLock,"Lock computer"),
+        ])),
+        4=>{
+            v.push(("Appearance",vec![Row::Choice(GlassStyle,"Style",&["Native","Clarity","Frosted","Crystal","Minimal"])]));
+            v.push(("",OPTICS.into_iter().zip(["Transparency","Background blur","Refraction","Edge highlights","Pointer light"]).map(|(k,label)|Row::Slider(k,label,0.,100.)).collect()));
+        }
         _ => {
             v.push(("",vec![Row::Dropdown(Language), S(UpdateCheck,"Automatically check GitHub for updates")]));
-            v.push(("Search",vec![S(WinSpotlight,"Windows key opens Spotlight"),S(SpotlightHotkey,"Alt+Space opens Spotlight")]));
+            v.push(("Search",vec![Row::Choice(WinSpotlight,"Windows key",&["Start menu","Apps window","Spotlight","Full-screen Launchpad"]),S(SpotlightHotkey,"Alt+Space opens Spotlight")]));
             let mut tab=vec![S(Switcher,"Mac-style Alt+Tab")];
             if c.app_switcher {
                 tab.push(S(ThisScreen,"Alt+Tab: windows on this screen only"));
@@ -441,6 +499,8 @@ fn font_name(index: usize) -> &'static str {
 }
 
 pub struct Settings {
+    editor: Option<Box<Editor>>,
+    advanced:bool,
     claude_login:bool,
     cfg: Config,
     /// the restart-only settings as this process started with them
@@ -453,7 +513,7 @@ pub struct Settings {
 
 impl Settings {
     pub fn new(cfg: &Config) -> Settings {
-        Settings { claude_login:claude_login_present(), cfg: cfg.clone(), started: restart_state(cfg), confirm_reset: false, pane: 0 }
+        Settings { editor:None,advanced:false,claude_login:claude_login_present(), cfg: cfg.clone(), started: restart_state(cfg), confirm_reset: false, pane: 0 }
     }
 
     /// The restart-only settings this process is actually running with.
@@ -482,6 +542,7 @@ impl Settings {
             }
             Key::GenieMs | Key::HideDelay => crate::i18n::fmt!("{:.2} s", "{:.2} 秒", v / 1000.0),
             Key::MagnifySpeed | Key::HideSpeed => format!("{v:.2}×"),
+            k if OPTICS.contains(&k)=>format!("{v:.0}%"),
             Key::DockTintStrength => format!("{:.0}%", v * 100.0),
             _ => String::new(),
         }
@@ -489,6 +550,9 @@ impl Settings {
 
     /// A slider's min and max as drawn; None for switches and choices.
     fn range(k: Key) -> Option<(f64, f64)> {
+        if k==Key::IconSize{return Some(config::ICON_SIZE);}
+        if k==Key::DockGap{return Some(config::DOCK_GAP);}
+        if OPTICS.contains(&k){return Some((0.,100.));}
         let mut every = Config::default();
         (every.dock_tint, every.seasonal) = ("color".into(), "on".into());
         (every.menu_bar, every.ai_usage, every.app_switcher, every.genie) = (true, true, true, true);
@@ -527,11 +591,13 @@ impl Settings {
             ui.text(x + 6.0, y, t(title), 12.5, 600, (207,220,242,211), w-12.);
             y + 22.0
         };
+        let switch_h=if self.pane==0 {28.}else{SWITCH_H};
+        let slider_h=if self.pane==0 {32.}else{SLIDER_H};
         let h: f32 = rows
             .iter()
             .map(|r| match r {
-                Row::Switch(..) => SWITCH_H,
-                Row::Slider(..) => SLIDER_H,
+                Row::Quick(_) | Row::Switch(..) => switch_h,
+                Row::Slider(..) => slider_h,
                 Row::Dropdown(_) | Row::Menu(..) | Row::Choice(..) | Row::Swatches(..) => CHOICE_H,
                 Row::Note(s) => note_h(ui, t(s), w),
             })
@@ -544,28 +610,53 @@ impl Settings {
         let n = rows.len();
         for (i, r) in rows.iter().enumerate() {
             match *r {
+                Row::Quick(row) => {
+                    let cy=ry+switch_h/2.;
+                    if ui.hit(9100+row,x+3.,ry,w-6.,switch_h) {ui.fill(x+4.,ry+2.,w-8.,switch_h-4.,12.,white(15));}
+                    let (title,value)=if row==0 {("Trigger",crate::dock::quick::label(self.cfg.quick.trigger))} else {("Eight directions","Arrange apps…")};
+                    ui.text_mid(x+INSET,cy,t(title),13.5,400,white(240),w*0.42);
+                    let tw=ui.smooth_label_width(t(value),12.5).min(w*0.50-INSET);
+                    ui.smooth_label_mid(x+w-INSET-tw-18.,cy,t(value),12.5,white(215),Some(tw+1.));
+                    ui.glyph(x+w-INSET-5.,cy,'\u{E76C}',10.,white(173));
+                    ry+=switch_h;
+                }
                 Row::Switch(k, label) => {
                     let on=self.value(k)>=0.5;
                     let id=id_of(k);
-                    let cy=ry+SWITCH_H/2.;
-                    let hover=ui.hit(id,x+3.,ry,w-6.,SWITCH_H);
-                    if hover {ui.fill(x+4.,ry+2.,w-8.,SWITCH_H-4.,12.,white(if ui.pressed==Some(id){26}else{13}));}
+                    let cy=ry+switch_h/2.;
+                    let needs_bottom=matches!(k,Key::DockStatus|Key::RightDesktop|Key::RightOverview|Key::RightSnip|Key::RightLock);
+                    let disabled=matches!(k,Key::AutoHide|Key::HideMaximized) && self.cfg.dock_hidden ||
+                        needs_bottom && (self.cfg.dock_hidden || self.cfg.dock_position!="bottom");
+                    let hover=!disabled && ui.hit(id,x+3.,ry,w-6.,switch_h);
+                    if hover {ui.fill(x+4.,ry+2.,w-8.,switch_h-4.,12.,white(if ui.pressed==Some(id){26}else{13}));}
                     let label=t(label);
-                    let note=t("restart");
-                    let nw=if needs_restart(k){ui.text_w(note,10.5,500)+14.}else{0.};
+                    let note=t(if disabled && needs_bottom {
+                        if self.cfg.dock_hidden {"Dock hidden"} else {"Bottom only"}
+                    } else {"restart"});
+                    let nw=if needs_restart(k) || disabled && needs_bottom{ui.text_w(note,10.5,500)+14.}else{0.};
                     let right=x+w-INSET-34.;
-                    ui.text_mid(x+INSET,cy,label,13.5,400,white(242),right-x-INSET-20.-nw);
+                    ui.text_mid(x+INSET,cy,label,13.5,400,white(if disabled{95}else{242}),right-x-INSET-20.-nw);
                     if nw>0. {
                         let nx=right-nw-12.;
                         ui.fill(nx,cy-8.,nw,16.,8.,white(16));
                         ui.text_mid(nx+7.,cy,note,10.5,500,(203,215,236,205),nw-10.);
                     }
-                    ui.fill(right,cy-10.,34.,20.,10.,if on{(32,136,255,255)}else{white(59)});
+                    ui.fill(right,cy-10.,34.,20.,10.,if disabled{white(22)}else if on{(32,136,255,255)}else{white(59)});
                     ui.outline(right,cy-10.,34.,20.,10.,0.7,white(39));
                     let cx=right+if on{24.}else{10.};
                     ui.circle(cx,cy+0.7,8.6,(0,0,0,48));
-                    ui.circle(cx,cy,if ui.pressed==Some(id){7.}else{8.},white(255));
-                    ry += SWITCH_H;
+                    ui.circle(cx,cy,if ui.pressed==Some(id){7.}else{8.},white(if disabled{95}else{255}));
+                    ry += switch_h;
+                }
+                Row::Slider(k,label,lo,hi) if self.pane==0 => {
+                    let cy=ry+slider_h/2.;
+                    ui.text_mid(x+INSET,cy,t(label),13.,400,white(235),172.);
+                    let val=self.label(k);
+                    let vw=ui.text_w(&val,12.,400);
+                    ui.text_mid(x+w-INSET-vw,cy,&val,12.,400,white(190),0.);
+                    let f=((self.value(k)-lo)/(hi-lo)).clamp(0.,1.) as f32;
+                    slider(ui,id_of(k),x+INSET+182.,cy-KNOB,w-2.*INSET-256.,f);
+                    ry+=slider_h;
                 }
                 Row::Slider(k, label, lo, hi) => {
                     ui.text_mid(x + INSET, ry + 17.0, t(label), 13.0, 400, white(0xEB), w - 110.0);
@@ -684,6 +775,9 @@ impl Settings {
 fn value_of(c: &Config, k: Key) -> f64 {
     let b = |x: bool| if x { 1.0 } else { 0.0 };
     match k {
+        Key::WindowsLogo=>b(c.windows_logo),
+        Key::GlassStyle=>MATERIALS.iter().position(|x|*x==c.glass).unwrap_or(5) as f64,
+        Key::Transmission|Key::Blur|Key::Refraction|Key::Highlight|Key::Glow=>c.glass[OPTICS.iter().position(|&x|x==k).unwrap()] as f64,
         Key::IconSize => c.icon_size,
         Key::Magnify => c.magnify,
         Key::GenieMs => c.genie_ms,
@@ -696,7 +790,7 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::Seasonal => SEASONS.iter().position(|l| *l == c.seasonal).unwrap_or(0) as f64,
         Key::WindowPreview => PREVIEWS.iter().position(|l| *l == c.window_preview).unwrap_or(0) as f64,
         Key::DockPosition => config::POSITIONS.iter().position(|l| *l == c.dock_position).unwrap_or(1) as f64,
-        Key::FullscreenReveal => b(c.fullscreen_reveal),
+        Key::DockHidden => b(c.dock_hidden),
         Key::WindowDots => b(c.window_dots),
         Key::ClickCycles => b(c.click_cycles),
         Key::MenuBarFullscreen => b(c.menu_bar_fullscreen),
@@ -709,6 +803,7 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::StageSidebar => b(c.stage_sidebar),
         Key::Stage => b(c.stage_manager),
         Key::AutoHide => b(c.auto_hide),
+        Key::HideMaximized => b(c.hide_maximized),
         Key::Recents => b(c.show_recents),
         Key::WindowFan => b(c.window_fan),
         Key::Downloads => b(c.downloads_stack),
@@ -716,6 +811,7 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::Tiles => b(c.icon_tiles),
         Key::Badges => b(c.badges),
         Key::HideTaskbar => b(c.hide_taskbar),
+        Key::DockStatus=>b(c.dock_status),
         Key::MenuBar => b(c.menu_bar),
         Key::Widgets => b(c.desktop_widgets),
         Key::Switcher => b(c.app_switcher),
@@ -723,7 +819,11 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::PerWindow => b(c.switcher_per_window),
         Key::AltBacktick => b(c.alt_backtick),
         Key::UpdateCheck => b(c.update_check),
-        Key::WinSpotlight => b(c.win_spotlight),
+        Key::RightDesktop=>b(c.right_actions[0]),
+        Key::RightOverview=>b(c.right_actions[1]),
+        Key::RightSnip=>b(c.right_actions[2]),
+        Key::RightLock=>b(c.right_actions[3]),
+        Key::WinSpotlight => if c.win_spotlight {2.}else if c.win_launchpad&&c.win_fullscreen{3.}else{b(c.win_launchpad)},
         Key::SpotlightHotkey => b(c.spotlight_hotkey),
         Key::BatteryPct => b(c.battery_percent),
         Key::SecondaryDocks => b(c.secondary_docks),
@@ -744,7 +844,9 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 51] = [
+const ALL: [Key; 64] = [Key::DockStatus,
+    Key::RightDesktop,Key::RightOverview,Key::RightSnip,Key::RightLock,
+    Key::WindowsLogo,Key::GlassStyle,Key::Transmission,Key::Blur,Key::Refraction,Key::Highlight,Key::Glow,
     Key::StageSidebar,
     Key::Stage,
     Key::IconSize, Key::Magnify, Key::AutoHide, Key::Recents, Key::WindowFan, Key::Downloads, Key::Batteries, Key::Tiles, Key::Badges,
@@ -752,7 +854,7 @@ const ALL: [Key; 51] = [
     Key::TrayIcons, Key::SecondaryDocks, Key::Genie, Key::GenieMs, Key::MagnifySpeed, Key::HideDelay, Key::HideSpeed, Key::ReduceMotion,
     Key::Language, Key::InterfaceFont, Key::LaunchpadStyle, Key::Seasonal, Key::Snow, Key::LiveGlass, Key::LaunchBounce, Key::BounceUntilOpened,
     Key::DockTint, Key::DockTintColor, Key::DockTintStrength, Key::DockGap, Key::DockPosition, Key::MenuBarSolid,
-    Key::FullscreenReveal, Key::WindowPreview, Key::WindowDots, Key::ClickCycles, Key::MenuBarFullscreen, Key::UpdateCheck,
+    Key::DockHidden, Key::WindowPreview, Key::WindowDots, Key::ClickCycles, Key::MenuBarFullscreen, Key::UpdateCheck, Key::HideMaximized,
 ];
 
 fn id_of(k: Key) -> u32 {
@@ -880,7 +982,7 @@ fn miniature(ui:&mut Ui,x:f32,y:f32,c:&Config,pane:usize){
             ui.outline(x+5.,y+23.+i as f32*15.,17.,12.,2.5,0.5,white(154));
         }
     }
-    if c.auto_hide {ui.fill(x+53.,y+73.,33.,2.,1.,white(182));}
+    if c.dock_hidden {} else if c.auto_hide {ui.fill(x+53.,y+73.,33.,2.,1.,white(182));}
     else{
         ui.fill(x+23.,y+58.,93.,16.,7.,white(103));
         ui.outline(x+23.,y+58.,93.,16.,7.,0.8,white(162));
@@ -909,6 +1011,21 @@ impl Content for Settings {
     fn fixed_height(&self)->Option<f32>{Some(TITLE_H+14.+PANE_H)}
     // This window has no backdrop blur. Keep desktop text out of the reading surface.
     fn panel_fill(&self)->(u8,u8,u8,u8){(26,28,34,255)}
+    fn editing_apps(&self)->bool {self.editor.is_some()}
+    fn quick_editor(&mut self,editor:Editor){self.pane=2;self.editor=Some(Box::new(editor));}
+    fn escape(&mut self)->Cmd{
+        if self.editor.take().is_some(){Cmd::None}else{Cmd::Close}
+    }
+    fn right_click(&mut self,id:u32)->Cmd{
+        if let Some(ed)=&self.editor { ed.remove(id); }
+        Cmd::None
+    }
+    fn drop_on(&mut self,a:u32,b:u32){
+        if let Some(ed)=&self.editor {ed.move_to(a,b);}
+    }
+    fn app_drop(&mut self,id:u32,path:String){
+        if let Some(ed)=&mut self.editor { ed.file(id,path); }
+    }
     fn sync_settings(&mut self,c:&Config){
         self.cfg=c.clone();
     }
@@ -985,15 +1102,27 @@ impl Content for Settings {
         // the page
         let x=SIDE_W+COL_GAP;
         let pw=cw-x;
-        let captions=["Dock behavior, apps and motion","Status items and system controls","Window groups, widgets and weather","Language, search and shortcuts"];
+        if let Some(ed)=self.editor.as_mut(){
+            ed.draw(ui,x,pw);
+            return bottom;
+        }
+        let captions=["Dock behavior, apps and motion","Status items and system controls","Window groups, widgets and weather","Language, search and shortcuts","One material across your desktop","Choose what appears on the right"];
         ui.text_mid(x+5.,19.,t(PANES[self.pane]),23.,700,white(250),pw);
         ui.text_mid(x+6.,47.,t(captions[self.pane]),12.5,400,(203,215,237,195),pw);
-        let mut y=76.;
+        if self.pane==0 {action(ui,9102,x+pw-244.,6.,244.,'\u{E8B5}',"Import taskbar pins",false);}
+        let mut y=if self.pane==0 {68.}else{76.};
         for (title, mut rows) in pane_groups(self.pane, &self.cfg) {
             if rows.iter().any(|row|matches!(row,Row::Switch(Key::ClaudeOAuth,_))) && self.cfg.claude_usage_oauth && !self.claude_login{
                 rows.push(Row::Note("no Claude Code login"));
             }
-            y = self.group(ui, x, y, pw, title, &rows) + 18.0;
+            if self.pane==4 && title.is_empty(){
+                let half=(pw-12.)/2.;
+                action(ui,117,x,y,half,'\u{E713}',if self.advanced{"Hide adjustments"}else{"Fine tune"},false);
+                action(ui,118,x+half+12.,y,half,'\u{E777}',"Restore glass",false);
+                y+=50.;
+                if !self.advanced{continue;}
+            }
+            y = self.group(ui, x, y, pw, title, &rows) + if self.pane==0 {10.}else{18.};
             if matches!(rows.first(),Some(Row::Switch(Key::Widgets,_))) && self.cfg.desktop_widgets && self.started[1] {
                 action(ui,ID_WIDGETS,x,y-10.,pw,'\u{E70F}',"Edit Widgets…",false);
                 y+=48.;
@@ -1011,8 +1140,9 @@ impl Content for Settings {
             3=>{
                 ui.text(x+6.,y,&format!("MacDock  {}",crate::update::VERSION),12.5,600,(207,220,242,211),pw);
                 y+=22.;
-                action(ui,ID_CHECK,x,y,pw,'\u{E895}',"Check for updates",false);
+                action(ui,ID_CHECK,x,y,bw,'\u{E895}',"Check for updates",false);
                 y+=48.;
+                action(ui,119,x+bw+12.,y-48.,bw,'\u{E735}',"Star on GitHub",false);
                 if !due{action(ui,ID_RESTART,x,y,bw,'\u{E72C}',"Restart Dock",false);}
                 let bx=if due{x}else{x+bw+12.};
                 if self.confirm_reset{
@@ -1041,6 +1171,21 @@ impl Content for Settings {
     }
 
     fn click_at(&mut self, id: u32, fx: f32, owner: HWND, anchor: (i32, i32)) -> Cmd {
+        if self.editor.is_some(){
+            if id==editor::DONE {self.editor=None;return Cmd::None;}
+            if id==editor::TAP {
+                push(Ev::Settings(Change::Quick(Edit::Tap,owner,anchor)));
+                return Cmd::None;
+            }
+            if let Some(i)=editor::index(id) {
+                push(Ev::Settings(Change::Quick(Edit::Pick(i),owner,anchor)));
+                return Cmd::None;
+            }
+        }
+        if matches!(id,9100|9101) {
+            crate::push(crate::Ev::Settings(Change::Quick(if id==9100{Edit::Trigger}else{Edit::Open},owner,anchor)));
+            return Cmd::None;
+        }
         let (key, options): (Key, Vec<&str>) = match id {
             ID_LANGUAGE => (Key::Language, LANGUAGES.iter().map(|&(_, name)| t(name)).collect()),
             ID_DOCK_POS => (Key::DockPosition, POS_NAMES.iter().copied().map(t).collect()),
@@ -1097,6 +1242,10 @@ impl Content for Settings {
         // a second click on Reset to Defaults confirms it; anything else in between cancels
         let confirming = std::mem::take(&mut self.confirm_reset);
         match id {
+            117=>self.advanced=!self.advanced,
+            118=>self.set(Key::GlassStyle,0.,true),
+            119=>crate::support::open(),
+            9102=>push(Ev::Settings(Change::ImportPins)),
             ID_RESET_ALL if !confirming => self.confirm_reset = true,
             ID_RESET_ALL => {
                 for (k, v) in defaults_differing(&self.cfg) {
@@ -1110,7 +1259,7 @@ impl Content for Settings {
             ID_ZOOM => return Cmd::Zoom,
             ID_CHECK => crate::update::check(true),
             ID_RESTART => push(Ev::Settings(Change::Restart)),
-            _ if (ID_PANE..ID_PANE + PANES.len() as u32).contains(&id) => self.pane = (id - ID_PANE) as usize,
+            _ if (ID_PANE..ID_PANE + PANES.len() as u32).contains(&id) => {self.editor=None;self.pane = (id - ID_PANE) as usize;},
             ID_OVERVIEW => crate::overview::open(),
             ID_NOTICES => push(Ev::Notices),
             ID_WIDGETS if self.cfg.desktop_widgets && self.started[1] => push(Ev::Settings(Change::EditWidgets(usize::MAX))),
@@ -1177,6 +1326,10 @@ mod tests {
         assert!(!c.secondary_docks);
         assert!(apply(&mut c, Key::SecondaryDocks, 1.0));
         assert!(c.secondary_docks);
+        assert!(!c.hide_maximized);
+        assert!(apply(&mut c, Key::HideMaximized, 1.0));
+        assert!(c.hide_maximized && !c.auto_hide);
+        assert_eq!(value_of(&c, Key::HideMaximized), 1.);
         assert!(apply(&mut c, Key::AutoHide, 1.0));
         assert!(c.auto_hide);
         assert!(!apply(&mut c, Key::AutoHide, 1.0));
@@ -1203,6 +1356,21 @@ mod tests {
     }
 
     #[test]
+    fn glass_and_size_controls_round_trip(){
+        let mut c=Config::default();
+        for n in 0..5 {
+            apply(&mut c,Key::GlassStyle,n as f64);
+            assert_eq!(c.glass,MATERIALS[n]);
+            assert_eq!(value_of(&c,Key::GlassStyle),n as f64);
+        }
+        apply(&mut c,Key::Glow,420.);
+        assert_eq!(c.glass[4],100);
+        apply(&mut c,Key::IconSize,200.);
+        assert_eq!(c.icon_size,128.);
+        assert!(Settings::slider_of(id_of(Key::IconSize)).is_some());
+        assert!(Settings::slider_of(id_of(Key::Glow)).is_some());
+    }
+    #[test]
     fn reset_all_brings_every_setting_back() {
         let mut c = Config::default();
         assert!(defaults_differing(&c).is_empty());
@@ -1212,8 +1380,8 @@ mod tests {
         apply(&mut c, Key::Language, 2.0);
         apply(&mut c, Key::ReduceMotion, 1.0);
         let diff = defaults_differing(&c);
-        assert_eq!(diff.len(), 3);
-        assert!(!diff.iter().any(|(k,_)|*k==Key::IconSize));
+        assert_eq!(diff.len(), 4);
+        assert!(diff.iter().any(|(k,_)|*k==Key::IconSize));
         for (k, v) in diff {
             apply(&mut c, k, v);
         }
@@ -1223,6 +1391,13 @@ mod tests {
 
     #[test]
     fn dock_gap_rounds_and_clamps() {
+        let shown=|c:&Config|pane_groups(0,c).iter().flat_map(|(_,rows)|rows)
+            .any(|r|matches!(r,Row::Slider(Key::DockGap,..)));
+        let mut cfg=Config::default();
+        assert!(shown(&cfg));
+        assert!(Settings::slider_of(id_of(Key::DockGap)).is_some());
+        cfg.dock_position="right".into();
+        assert!(!shown(&cfg));
         let mut c = Config::default();
         assert_eq!(c.dock_gap, 5.0, "use the calibrated bottom inset");
         assert!(apply(&mut c, Key::DockGap, 0.4));
@@ -1236,7 +1411,7 @@ mod tests {
         let mut c=Config::default();
         c.stage_manager=true; c.menu_bar=true; c.ai_usage=true; c.app_switcher=true;
         let mut seen=Vec::new();
-        for (page,count) in [12,7,3,7].into_iter().enumerate(){
+        for (page,count) in [13,9,3,6,0,4].into_iter().enumerate(){
             let before=seen.len();
             for (_,rows) in pane_groups(page,&c){
                 for row in rows{
@@ -1254,11 +1429,11 @@ mod tests {
             }
             assert_eq!(seen.len()-before,count);
         }
-        assert_eq!(seen.len(),29);
+        assert_eq!(seen.len(),35); // Win is now a segmented choice.
         for key in [Key::Stage,Key::MenuBar,Key::AiUsage,Key::Switcher]{
             apply(&mut c,key,0.);
         }
-        for page in 0..4{
+        for page in 0..6{
             for (_,rows) in pane_groups(page,&c){
                 assert!(!rows.iter().any(|r|matches!(r,Row::Switch(Key::StageSidebar|Key::BatteryPct|Key::AiUsage|Key::ClaudeOAuth|Key::TrayIcons|Key::MenuBarFullscreen|Key::AltBacktick|Key::PerWindow|Key::ThisScreen,_))));
             }
@@ -1275,7 +1450,7 @@ mod tests {
         for p in 0..PANES.len() {
             for (_,rows) in pane_groups(p,&c) {
                 for row in rows {
-                    assert!(!matches!(row,Row::Slider(..)|Row::Swatches(..)|Row::Dropdown(Key::InterfaceFont)));
+                    assert!(!matches!(row,Row::Swatches(..)|Row::Dropdown(Key::InterfaceFont)));
                 }
             }
         }
@@ -1292,12 +1467,73 @@ mod tests {
 
     /// Render the window to target/settings.png and settings_id.png (cargo test snapshot -- --ignored).
     #[test]
+    fn editor_dispatch() {
+        let mut s=Settings::new(&Config::default());
+        s.quick_editor(Editor::new(std::array::from_fn(|i|if i==7{None}else{Some((i.to_string(),None))})));
+        let event=||crate::EVENTS.with(|q|q.borrow_mut().pop());
+        s.drop_on(9150,9152);
+        assert!(matches!(event(),Some(Ev::Settings(Change::Quick(Edit::Move(0,2),_,_)))));
+        s.drop_on(9150,9157);
+        assert!(matches!(event(),Some(Ev::Settings(Change::Quick(Edit::Move(0,7),_,_)))));
+        s.drop_on(9157,9152);
+        s.drop_on(9150,editor::DONE);
+        s.drop_on(9150,9150);
+        s.right_click(9157);
+        s.app_drop(9150,"D:/not-an-app.txt".into());
+        assert!(event().is_none());
+        s.right_click(9152);
+        assert!(matches!(event(),Some(Ev::Settings(Change::Quick(Edit::Set(2,path),_,_))) if path.is_empty()));
+        s.drop_on(9153,9161);
+        assert!(matches!(event(),Some(Ev::Settings(Change::Quick(Edit::Set(3,path),_,_))) if path.is_empty()));
+        s.click_at(editor::TAP,0.,HWND::default(),(0,0));
+        assert!(matches!(event(),Some(Ev::Settings(Change::Quick(Edit::Tap,_,_)))));
+        s.click_at(9157,0.,HWND::default(),(0,0));
+        assert!(matches!(event(),Some(Ev::Settings(Change::Quick(Edit::Pick(7),_,_)))));
+        s.app_drop(9157,std::env::current_exe().unwrap().to_string_lossy().to_string());
+        assert!(matches!(event(),Some(Ev::Settings(Change::Quick(Edit::Set(7,_),_,_)))));
+        assert!(matches!(s.escape(),Cmd::None));
+        assert!(!s.editing_apps());
+        assert!(matches!(s.escape(),Cmd::Close));
+    }
+
+    #[test]
+    #[ignore]
+    fn editor_snapshot() {
+        use windows::Win32::System::Com::*;
+        let _=unsafe{CoInitializeEx(None,COINIT_APARTMENTTHREADED)};
+        crate::i18n::set("zh-CN");
+        crate::gfx::load_fonts();
+        let mut cfg=Config::default();
+        let path=std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap()).join("MacDock-Preview-V2/config.json");
+        if let Ok(text)=std::fs::read_to_string(path){
+            if let Ok(v)=serde_json::from_str::<serde_json::Value>(&text){
+                cfg.quick=crate::dock::quick::Prefs::read(v["QuickSwitcher"].clone());
+            }
+        }
+        let mut s=Settings::new(&cfg);
+        let mut d=crate::dock::Dock::new(HWND::default(),cfg,crate::display::Display::primary());
+        s.quick_editor(crate::dock::quick::editor_slots(&mut d));
+        for dpi in [1.,1.25,1.5,2.]{
+            let (_,spots)=crate::flyout::pointer_preview(&mut s,dpi,None,None);
+            assert_eq!(spots.iter().filter(|p|editor::index(p.id).is_some()).count(),8);
+            for (i,a) in spots.iter().enumerate(){
+                for b in &spots[i+1..]{
+                    assert!(a.x+a.w<=b.x+0.01 || b.x+b.w<=a.x+0.01 || a.y+a.h<=b.y+0.01 || b.y+b.h<=a.y+0.01,"overlap {} {}",a.id,b.id);
+                }
+            }
+        }
+        let (w,h,px)=crate::flyout::snapshot(&mut s,1.25);
+        assert!(crate::gfx::save_png("target/quick-editor.png",w,h,&px));
+    }
+
+    #[test]
     #[ignore]
     fn rendered_controls_dispatch() {
         let mut c=Config::default();
         c.stage_manager=true; c.menu_bar=true; c.ai_usage=true; c.app_switcher=true; c.desktop_widgets=true;
         let mut s=Settings::new(&c);
-        for page in 0..4{
+        s.advanced=true;
+        for page in 0..6{
             s.click(ID_PANE+page,0.);
             assert_eq!(s.pane,page as usize);
             let (_,spots)=crate::flyout::pointer_preview(&mut s,1.25,None,None);
@@ -1321,8 +1557,18 @@ mod tests {
                     }
                 }
             }
+            if page==0{
+                hit(9102);
+                let base=ID_CHOICE+10*CHOICES.iter().position(|&k|k==Key::DockPosition).unwrap() as u32;
+                for i in [0u32,2,1]{
+                    hit(base+i);
+                    s.click(base+i,0.);
+                    assert_eq!(s.cfg.dock_position,config::POSITIONS[i as usize]);
+                    assert!(matches!(crate::EVENTS.with(|q|q.borrow_mut().pop()),Some(Ev::Settings(Change::Set(Key::DockPosition,v,true))) if v==i as f64));
+                }
+            }
             if page==2{
-                for id in [ID_WIDGETS,ID_OVERVIEW,ID_NOTICES,ID_CHOICE,ID_CHOICE+1,ID_CHOICE+2,ID_CHOICE+3]{hit(id);}
+                for id in [9100,9101,ID_WIDGETS,ID_OVERVIEW,ID_NOTICES,ID_CHOICE,ID_CHOICE+1,ID_CHOICE+2,ID_CHOICE+3]{hit(id);}
             }
             if page==3{
                 for id in [ID_CHECK,ID_RESTART,ID_RESET_ALL,ID_LANGUAGE]{hit(id);}
@@ -1341,7 +1587,7 @@ mod tests {
             let path = format!(r"{}\target\{file}.png", env!("CARGO_MANIFEST_DIR"));
             assert!(crate::gfx::save_png(&path, w, h, &px));
             for pane in 1..PANES.len() {
-                s.pane = pane;
+                s.pane = pane; s.advanced=true;
                 let (w,h,px) = crate::flyout::snapshot(&mut s,1.25);
                 assert!(crate::gfx::save_png(&format!("{path}.{pane}.png"),w,h,&px));
             }

@@ -76,7 +76,9 @@ pub struct Gpu {
     blend: ID3D11BlendState,
     size: (u32, u32),
     msaa: Option<(ID3D11Texture2D, ID3D11RenderTargetView)>,
-    tex: Vec<(usize, ID3D11ShaderResourceView)>, // keyed by the snapshot's address, newest last
+    pub upload_ms:f64,
+    pub present_ms:f64,
+    tex: Vec<(std::sync::Weak<Pixmap>, ID3D11ShaderResourceView)>, // keyed by the snapshot's address, newest last
 }
 
 #[cfg(not(genie_embedded))]
@@ -187,7 +189,7 @@ impl Gpu {
             hwnd, dev, ctx, swap, _dcomp: dcomp, _target: target, _visual: visual, vs: vs.unwrap(), ps: ps.unwrap(),
             layout: layout.unwrap(), vbuf: vbuf.unwrap(), cbuf: cbuf.unwrap(), sampler: sampler.unwrap(), raster: raster.unwrap(),
             blend: blend.unwrap(),
-            size: (8, 8), msaa: None, tex: Vec::new(),
+            size: (8, 8), msaa: None, tex: Vec::new(), upload_ms:0.,present_ms:0.,
         })
     }
 
@@ -221,11 +223,12 @@ impl Gpu {
     /// Upload the snapshot unless it is the one already on the GPU. Mipmapped, so the shrink into the icon
     /// stays smooth instead of shimmering.
     fn texture(&mut self, img: &Arc<Pixmap>) -> windows::core::Result<ID3D11ShaderResourceView> {
-        let key = Arc::as_ptr(img) as usize;
-        if let Some((_, srv)) = self.tex.iter().find(|(k, _)| *k == key) {
+        let key = Arc::as_ptr(img);
+        if let Some((_, srv)) = self.tex.iter().find(|(k, _)| k.as_ptr() == key) {
             return Ok(srv.clone());
         }
         unsafe {
+            let started=crate::genie::diagnostics().then(std::time::Instant::now);
             let (w, h) = (img.width(), img.height());
             let mut t = None;
             self.dev.CreateTexture2D(
@@ -243,9 +246,13 @@ impl Gpu {
             self.dev.CreateShaderResourceView(&t, None, Some(&mut srv))?;
             let srv = srv.unwrap();
             self.ctx.GenerateMips(&srv);
-            self.tex.push((key, srv.clone()));
-            if self.tex.len() > 8 {
-                self.tex.remove(0);
+            if let Some(t)=started{self.upload_ms+=t.elapsed().as_secs_f64()*1000.;}
+            // Keep the active batch resident. Never rotate an over-budget tail
+            // through the cache: that would evict every hit on the next frame.
+            self.tex.retain(|(image,_)|image.strong_count()!=0);
+            let used: usize=self.tex.iter().filter_map(|(k,_)|k.upgrade()).map(|p|p.data().len()).sum();
+            if self.tex.len()<32 && (self.tex.is_empty() || used+img.data().len()<=48<<20) {
+                self.tex.push((Arc::downgrade(img), srv.clone()));
             }
             Ok(srv)
         }
@@ -263,7 +270,11 @@ impl Gpu {
     /// top-left. `alpha` fades them all.
     pub fn draw_many(&mut self, meshes: &[(&Arc<Pixmap>, &[(f64, f64, f64)], Look)], origin: (f64, f64), alpha: f32, vertical: bool) -> windows::core::Result<()> {
         let Some((msaa, rtv)) = self.msaa.clone() else { return Ok(()) };
+        if self.tex.len()>meshes.len() {
+            self.tex.retain(|(old,_)|meshes.iter().any(|(img,_,_)|old.as_ptr()==Arc::as_ptr(img)));
+        }
         // upload first: a new snapshot's mip generation runs on the same context
+        self.upload_ms=0.;
         let mut single = None;
         let mut multiple = Vec::new();
         if let [(img,_,_)] = meshes {
@@ -323,7 +334,9 @@ impl Gpu {
             }
             let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
             self.ctx.ResolveSubresource(&back, 0, &msaa, 0, FMT);
+            let started=crate::genie::diagnostics().then(std::time::Instant::now);
             self.swap.Present(0, DXGI_PRESENT(0)).ok()?;
+            if let Some(t)=started{self.present_ms=t.elapsed().as_secs_f64()*1000.;}
         }
         Ok(())
     }

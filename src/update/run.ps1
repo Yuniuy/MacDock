@@ -92,6 +92,7 @@ function Install {
     $keep=$false
     try {
         $files=StageZip $verified $pkg $stage
+        if ($script:RequirePublisher) { AssertBundle $stage }
         $script:mode='install'
         $ui.Go.IsEnabled=$false
         $ui.Later.IsEnabled=$false
@@ -102,6 +103,7 @@ function Install {
         if (!$parent.WaitForExit(20000)) {throw 'MacDock did not exit'}
         try {
             ReplaceFiles $root $stage $files {
+                if ($script:RequirePublisher) { AssertBundle $root }
                 $start=[Diagnostics.ProcessStartInfo]::new($exe)
                 $start.UseShellExecute=$false
                 $start.WorkingDirectory=$root
@@ -132,6 +134,11 @@ function BuildUI {
 # START UPDATER
 $manual=$env:MD_MANUAL -eq '1'
 $parent=[Diagnostics.Process]::GetProcessById([int]$env:MD_PARENT)
+if ($script:RequirePublisher) {
+    if ($parent.MainModule.FileName -ne $env:MD_EXE -or [IO.Path]::GetFileName($env:MD_EXE) -ne 'macdock.exe') {throw 'Unexpected parent'}
+    AssertPublisher $env:MD_EXE
+    AssertPublisher $PSCommandPath
+}
 BuildUI
 $timer=[Windows.Threading.DispatcherTimer]::new()
 $timer.Interval=[TimeSpan]::FromMilliseconds(40)

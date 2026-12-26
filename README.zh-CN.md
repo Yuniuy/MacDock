@@ -10,7 +10,7 @@
 
 把鼠标沿着程序坞扫过去，图标会依次抬起。下雪时，再扫一次就能把玻璃边缘的积雪推开。
 
-**[下载 Windows 11 x64 便携版 · V49.7.1](https://github.com/Yuniuy/MacDock/releases/download/v49.7.1/MacDock-V49.7.1-Windows-x64.zip)**　·　[版本说明与校验值](https://github.com/Yuniuy/MacDock/releases/tag/v49.7.1)　·　[中文使用说明](docs/quick-start.zh-CN.txt)　·　[问题反馈 (Issues)](https://github.com/Yuniuy/MacDock/issues)
+**[下载 Windows 11 x64 便携版 · V49.8](https://github.com/Yuniuy/MacDock/releases/download/v49.8/MacDock-V49.8-Windows-x64.zip)**　·　[版本说明与校验值](https://github.com/Yuniuy/MacDock/releases/tag/v49.8)　·　[中文使用说明](docs/quick-start.zh-CN.txt)　·　[问题反馈 (Issues)](https://github.com/Yuniuy/MacDock/issues)
 
 下载上面的 ZIP，右键选择「全部解压」，保留 `fonts` 文件夹，双击 **`macdock.exe`**。GitHub 绿色 Code 按钮下载的是源代码。想单独调某个应用的大小或换图，双击包里的 **`IconTool.exe`**。
 
@@ -19,6 +19,20 @@
 > 首次启动默认隐藏 Windows 任务栏。想恢复时，点左上角菜单里的「退出程序坞」。AI 用量统计默认关闭。程序会在本机缓存部分窗口画面，详见下方的[数据说明](#本机数据与联网)。
 
 <p align="center"><img src="docs/cover.png" alt="MacDock · Windows 桌面，从未如此优雅" width="600"></p>
+
+### Windows 11 智能应用控制与签名
+
+公开版 **v49.8** 的 `macdock.exe`、`IconTool.exe` 和两份随包 PowerShell 脚本均未签名。智能应用控制可能因无法确认可信度而阻止运行。SHA-256 只能核对下载内容，不能证明发布者身份。若 Windows 阻止运行，请保留系统防护、暂停使用被拦截的文件，记录提示原文、文件名、版本和哈希。若报告威胁，请在保护历史记录核对检测名称，勿恢复或放行。等待经验证的签名版本。反馈前遮盖用户名和路径。
+
+[签名政策与排查步骤](docs/code-signing.md) · [微软智能应用控制说明](https://support.microsoft.com/en-us/windows/security/threat-malware-protection/smart-app-control-frequently-asked-questions)
+
+## V49.8 更新
+
+在「设置 → 桌面」开启快捷应用轮盘。按住侧键，向目标应用移动后松开即可切换，按 Esc 取消。轮盘与台前调度互斥。
+
+程序坞支持左右停靠、拖入固定、任务栏导入、底部间距和最大化自动隐藏。关闭顶部菜单栏后可启用底部状态区。Windows 10 22H2 x64 尚待实机验证。
+
+[完整更新说明与安装方法](docs/release-v49.8.md)
 
 ## V49.7.1 更新
 
@@ -58,7 +72,7 @@
 - 完善中文界面和常用软件适配，支持从程序坞唤回已收进托盘的微信。
 - 调整多显示器下的程序坞布局，优化图标缓存与动画渲染。
 
-**V49.7.1** 是本分支的发布编号，Rust 包版本沿用上游的 0.8.4。本版面向 Windows 11 x64，使用 Rust、Win32 和 Direct3D 11。
+**V49.8** 是本分支的发布编号，Rust 包版本沿用上游的 0.8.4。本版面向 Windows 11 x64，使用 Rust、Win32 和 Direct3D 11。
 
 欢迎试用、反馈问题和参与改进。如果你转载本项目或制作介绍视频，希望你能附上[本分支的 GitHub 地址](https://github.com/Yuniuy/MacDock)，方便读者找到对应版本。
 

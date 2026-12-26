@@ -54,6 +54,16 @@ fn pin_path(it: &Item, target: &str) -> bool {
 }
 
 pub(super) fn covered(pins: &[Item], row: &serde_json::Value) -> bool {
+    // A running item becoming pinned is not an app exit. Its shell launch
+    // string can differ from the pinned shortcut (e.g. an App Execution Alias).
+    if let Some(id) = row["Aumid"].as_str().or_else(|| {
+        row["Launch"].as_str().and_then(|s| s.strip_prefix("shell:AppsFolder\\"))
+    }) {
+        if pins.iter().any(|i| i.pinned() && i.profile_directory.is_none()
+            && i.aumid.as_deref().is_some_and(|pin| eq_ic(pin, id))) {
+            return true;
+        }
+    }
     let exe = row["Exe"].as_str().or_else(||row["Launch"].as_str()).map(path);
     let Some(exe) = exe.filter(|s| s.contains('\\')) else { return false };
     let root = bootstrap(exe,pins.iter().flat_map(targets));

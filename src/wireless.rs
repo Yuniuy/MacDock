@@ -741,7 +741,41 @@ fn bt_connected(addr: u64) -> Option<(bool, String)> {
     None
 }
 
-fn bluetooth() -> Vec<Device> {
+// Both callers run on workers. Share even an empty scan across panel reopens.
+#[derive(Default)]
+struct BatteryScan(Option<(Instant, Vec<Device>)>);
+
+impl BatteryScan {
+    fn read(&mut self, now: Instant, scan: impl FnOnce() -> Vec<Device>) -> Vec<Device> {
+        if let Some((at, devices)) = &self.0 {
+            if now.saturating_duration_since(*at) < Duration::from_secs(10) {
+                return devices.clone();
+            }
+        }
+        let devices = scan();
+        self.0 = Some((now, devices.clone()));
+        devices
+    }
+}
+
+#[test]
+fn battery_scan_caches_empty_results_until_expiry() {
+    let now = Instant::now();
+    let mut cache = BatteryScan::default();
+    let mut scans = 0;
+    for seconds in [0, 0, 2, 4, 6, 8, 10, 12] {
+        cache.read(now + Duration::from_secs(seconds), || { scans += 1; Vec::new() });
+    }
+    assert_eq!(scans, 2);
+}
+
+pub(crate) fn bluetooth() -> Vec<Device> {
+    static CACHE: Mutex<BatteryScan> = Mutex::new(BatteryScan(None));
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.read(Instant::now(), scan_bluetooth)
+}
+
+fn scan_bluetooth() -> Vec<Device> {
     let mut out: Vec<Device> = Vec::new();
     unsafe {
         let Ok(set) = SetupDiGetClassDevsW(None, PCWSTR::null(), HWND::default(), DIGCF_PRESENT | DIGCF_ALLCLASSES) else { return out };

@@ -3,12 +3,13 @@ use crate::gfx;
 use tiny_skia::{Color,FillRule,FilterQuality,Paint,PathBuilder,Pattern,Pixmap,PixmapMut,PixmapPaint,Point,SpreadMode,Stroke,Transform};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(super) enum Button { Previous, PlayPause, Next, Desktop, Overview, Heart, Snip, Lock }
+pub(super) enum Button { Previous, PlayPause, Next, Desktop, Overview, Heart, Snip, Lock, System }
 use Button::*;
 
 impl Button {
     pub(super) fn run(self,media:Option<&crate::widget_data::Media>) {
         match self {
+            System=>{},
             Previous => crate::widget_data::music_cmd(0,media),
             PlayPause => crate::widget_data::music_cmd(1,media),
             Next => crate::widget_data::music_cmd(2,media),
@@ -40,7 +41,7 @@ impl Button {
 
 #[derive(Clone,Copy)]
 pub(super) struct Layout {
-    left:f64, right:f64, cy:f64, pitch:f64, height:f64, free:f64, room:f64, extra:f64, wing:f64, rise:f64, compact:bool,
+    left:f64, right:f64, cy:f64, pitch:f64, height:f64, free:f64, room:f64, extra:f64, wing:f64, rise:f64, compact:bool, weights:[f32;4], status:f64,solo:bool,
 }
 
 impl Layout {
@@ -50,14 +51,34 @@ impl Layout {
         let inset=((free-3.*pitch-12.)*0.32).clamp(12.,22.);
         if free<inset+3.*pitch+26. {return None;}
         let anchor=free-8.;
-        Some(Self {left:anchor-3.*pitch-12.,right:width-anchor,cy,pitch,height,free,room:free-3.*pitch-36.,extra:0.,wing:0.,rise:0.,compact:false})
+        Some(Self {left:anchor-3.*pitch-12.,right:width-anchor,cy,pitch,height,free,room:free-3.*pitch-36.,extra:0.,wing:0.,rise:0.,compact:false,weights:[1.;4],status:0.,solo:false})
     }
 
+    pub(super) fn for_dock(width:f64,cy:f64,h:f64,free:f64,weights:[f32;4],status:bool)->Option<Self>{
+        if !status{return Self::new(width,cy,h,free).map(|l|l.actions(weights))}
+        if free<88.{return None}
+        let mut l=Self::new(width,cy,h,free.max(220.))?;
+        l.solo=Self::new(width,cy,h,free).is_none();
+        l.free=free;
+        l.right=width-free+8.;
+        l.weights=weights;
+        let buttons=weights.iter().filter(|&&v|v>0.).count().min(2) as f64*l.pitch;
+        l.status=if free>=242.+buttons{212.}else{58.};
+        if free<l.status+buttons+30.{l.weights=[0.;4];}
+        Some(l)
+    }
+    pub(super) fn compact_status(self)->bool{self.status<100.}
+    pub(super) fn segment(self,x:f64)->usize{
+        if x-self.right<24.{return MENU_SEGMENT}
+        if self.compact_status(){return 0}
+        (((x-self.right-64.)/30.).floor() as i32+1).clamp(0,5) as usize
+    }
     pub fn wave_visible(self)->bool {self.extra>=118. && self.height>=43.}
 
     pub(super) fn can_expand(self)->bool {self.room>=48.}
 
     pub(super) fn expanded(mut self,available:bool)->Self {
+        if self.solo{return self}
         if !available {
             self.compact=true;
             self.left+=self.pitch*0.54;
@@ -69,8 +90,16 @@ impl Layout {
         self
     }
 
+    pub(super) fn actions(mut self,weights:[f32;4])->Self {self.weights=weights;self}
+    fn spaces(self)->[f32;4]{
+        let mut n=0;
+        self.weights.map(|v|{
+            if v>0. {n+=1;}
+            if n<=2 {v}else{v*(self.wing as f32*2.-(n-3) as f32).clamp(0.,1.)}
+        })
+    }
     pub fn extend(mut self,t:f32)->Self {
-        if self.free>=4.*self.pitch+36. {self.wing=t.clamp(0.,1.025) as f64;}
+        if self.free>=self.status+self.weights.iter().filter(|&&x|x>0.).count() as f64*self.pitch+36. {self.wing=t.clamp(0.,1.025) as f64;}
         self
     }
 
@@ -82,6 +111,15 @@ impl Layout {
         self
     }
 
+    // Reserve the bottom row for controls, including their hover and hit areas.
+    fn player_header(self)->(f32,Option<(f32,f32)>) {
+        let room=(self.cy-self.height*0.5-4.).clamp(58.,94.) as f32;
+        let scale=((room-13.)/78.).min(1.);
+        let y=self.rise as f32-9.;
+        let alpha=((y-76.*scale)/2.).clamp(0.,1.);
+        (scale,(alpha>0.).then_some((y,alpha)))
+    }
+
     fn spacing(self,idx:usize)->f64 {
         if idx==0 && self.compact {self.pitch*0.82}
         else if idx==0 && self.extra>0. {self.pitch.min(((self.pitch*3.+self.extra-2.*self.height)/3.).max(24.))}
@@ -89,7 +127,8 @@ impl Layout {
     }
 
     fn width(self,idx:usize)->f64 {
-        12.+if idx==0 {(if self.extra>0. {self.pitch}else{self.spacing(0)})*3.+self.extra}else{self.pitch*(2.+2.*self.wing)}
+        if idx==0 {12.+(if self.extra>0. {self.pitch}else{self.spacing(0)})*3.+self.extra}
+        else{let n=self.spaces().iter().sum::<f32>() as f64;if self.status>0.{self.status+12.+self.pitch*n}else{12.*n.min(1.)+self.pitch*n}}
     }
 
     pub fn over_heart(self,x:f64,y:f64)->bool {
@@ -107,6 +146,7 @@ impl Layout {
         }
         if (y-self.cy).abs()>self.height*0.5 {return None}
         for (idx,(start,_)) in self.groups().into_iter().enumerate(){
+            if idx==0 && self.solo{continue}
             let left=if idx==0 {self.left}else{start};
             let width=self.width(idx);
             if (left..=left+width).contains(&x) {
@@ -121,16 +161,25 @@ impl Layout {
     }
 
     fn groups(self)->[(f64,&'static [Button]);2] {
-        [(self.left+self.transport(),&[Previous,PlayPause,Next]),(self.right,if self.wing>0. {&[Desktop,Overview,Snip,Lock]}else{&[Desktop,Overview]})]
+        [(self.left+self.transport(),&[Previous,PlayPause,Next]),(self.right,if self.wing>0. || self.weights!=[1.;4] {&[Desktop,Overview,Snip,Lock]}else{&[Desktop,Overview]})]
     }
 
     pub(super) fn hit(self,x:f64,y:f64)->Option<Button> {
         if (y-self.cy).abs()>self.height*0.5-2. {return None;}
         for (idx,(start,buttons)) in self.groups().into_iter().enumerate() {
-            let dx=x-start-6.;
+            if idx==0 && self.solo{continue}
+            if idx==1 && self.status>0. && x>=start && x<start+self.status+6.{return Some(System)}
+            let dx=x-start-6.-if idx==1{self.status}else{0.};
             if dx>=0. {
+                if idx==1 {
+                    let mut end=0.;
+                    for (i,space) in self.spaces().into_iter().enumerate(){
+                        end+=space as f64*self.pitch;
+                        if dx<end{return buttons.get(i).copied().filter(|_|space>=0.99 && (i<2 || self.wing>=0.99 || self.weights[..i].iter().filter(|&&x|x>0.).count()<2))}
+                    }
+                    continue;
+                }
                 let i=(dx/self.spacing(idx)) as usize;
-                if idx==1 && i>=2 && self.wing<0.99 {return None;}
                 if let Some(&b)=buttons.get(i) {return Some(b);}
             }
         }
@@ -149,10 +198,13 @@ struct Key {
 #[derive(Default)]
 pub(super) struct Panels {
     layers:[Option<(Key,Pixmap,[bool;4],bool)>;2],
+    status_ink:Option<((u32,u32,bool,bool),Pixmap)>,
     caption:Option<Pixmap>,
     outgoing:Option<Pixmap>,
     detail:Option<(usize,Pixmap)>,
     pub inside:bool,
+    status:Option<(u16,u16,u16,u16,Option<(u8,bool,bool)>,Option<crate::menubar::Net>)>,
+    pub widths:Option<[f32;4]>,
     pointer:Option<(usize,f32,f32)>,
     lights:[(f32,f32,f32);2],
     edge:[f32;2],target_edge:[f32;2],
@@ -160,7 +212,7 @@ pub(super) struct Panels {
     old_accent:[u8;3],
     pending_skip:Option<(std::time::Instant,f32)>,
     caption_key:Option<(u64,u32,u32,u32,bool)>,
-    mini:Option<((u64,u32,u32,bool,u64,u64),Pixmap)>,
+    mini:Option<((u64,u32,u32,bool,u64,u64,u32),Pixmap)>,
     motion:Motion,
     pub revision:u64,
     last_composite:Option<u64>,
@@ -320,6 +372,20 @@ impl Panels {
             self.pending_skip=Some((std::time::Instant::now(),if b==Previous {-1.}else{1.}));
         }
     }
+    pub fn update_status(&mut self)->bool {
+        let t=unsafe{windows::Win32::System::SystemInformation::GetLocalTime()};
+        let now=(t.wMonth,t.wDay,t.wHour,t.wMinute,crate::menubar::power(),crate::menubar::dock_net());
+        if self.status==Some(now){return false}
+        self.status=Some(now);self.status_ink=None;self.revision=self.revision.wrapping_add(1);true
+    }
+
+    pub fn resize(&mut self,target:[bool;4],dt:f32,reduce:bool)->bool{
+        let Some(widths)=self.widths.as_mut()else{return false};
+        let mut changed=false;
+        for (x,on) in widths.iter_mut().zip(target){changed|=approach(x,on,if reduce{0.}else{(-dt*23.).exp()});}
+        if changed{self.revision=self.revision.wrapping_add(1)}else{self.widths=None}
+        changed
+    }
     pub fn wing(&self)->f32 {self.motion.wing}
     pub fn point(&mut self,p:Option<(usize,f32,f32)>) {
         if self.pointer!=p {self.pointer=p;self.revision=self.revision.wrapping_add(1);}
@@ -451,7 +517,7 @@ impl Panels {
 
     pub fn ready(&self)->bool { self.motion.controls>0.48 }
 
-    pub fn clear(&mut self) {self.caption_key=None;self.mini=None;self.layers=[None,None];self.caption=None;self.outgoing=None;self.previous=None;self.detail=None;}
+    pub fn clear(&mut self) {self.caption_key=None;self.mini=None;self.layers=[None,None];self.status_ink=None;self.caption=None;self.outgoing=None;self.previous=None;self.detail=None;}
 
     pub fn draw(&mut self, layout:Layout, pm:&mut PixmapMut, base:Transform, dpi:f32,
                 scene:Option<(&Pixmap,f32,f32)>, generation:u64,tint:Tint) {
@@ -463,6 +529,7 @@ impl Panels {
     fn prepare(&mut self,layout:Layout,base:Transform,dpi:f32,scene:Option<(&Pixmap,f32,f32)>,generation:u64,tint:Tint) {
         let h=layout.height as f32;
         for (idx,(start,_)) in layout.groups().into_iter().enumerate() {
+            if idx==0 && layout.solo {self.layers[0]=None;continue;}
             let pitch=layout.spacing(idx) as f32;
             let extra=if idx==0 {layout.extra as f32}else{0.};
             let offset=if idx==0 {layout.transport() as f32}else{0.};
@@ -471,6 +538,7 @@ impl Panels {
             let h=h+rise;
             base.map_point(&mut at);
             let w=layout.width(idx) as f32;
+            if w<1. {self.layers[idx]=None;continue;}
             let key=Key{x:at.x.round() as i32,y:at.y.round() as i32,w:(w*dpi).round() as u32,
                 h:(h*dpi).round() as u32,dpi:dpi.to_bits(),extra:extra.to_bits(),scene:generation,
                 track:if idx==0 {self.track}else{0},tint};
@@ -531,8 +599,7 @@ impl Panels {
         if self.layers[0].as_ref().is_none_or(|v|v.0.h!=((layout.height+layout.rise) as f32*dpi).round() as u32) {return false;}
         let mut dirty=[RECT::default();2];
         // Resize just the right glass. Clear the union so retracting never leaves a tail.
-        let Some((old,_,_,_))=&self.layers[1] else{return false;};
-        let old_width=old.w;
+        let old_width=self.layers[1].as_ref().map_or(0,|layer|layer.0.w);
         let new_width=(layout.width(1) as f32*dpi).round() as u32;
         if old_width!=new_width {
             if scene.is_none() {return false;}
@@ -542,7 +609,7 @@ impl Panels {
         let stride=surface.w as usize*4;
         // Only the left group breathes. Pointer, press and reveal changes still
         // invalidate both groups, even when they fall on the same tick as a beat.
-        let count=if old_width==new_width && self.last_composite==Some(self.revision) {1}else{2};
+        let count=if new_width==0 || (old_width==new_width && self.last_composite==Some(self.revision)) {1}else{2};
         for (idx,slot) in self.layers.iter().take(count).enumerate(){
             let Some((k,_,_,_))=slot else{return false};
             let width=if idx==1 {old_width.max(k.w)}else{k.w};
@@ -564,6 +631,7 @@ impl Panels {
     fn composite(&mut self,layout:Layout,pm:&mut PixmapMut,dpi:f32,count:usize){
         let h=layout.height as f32;
         for (idx,(_,buttons)) in layout.groups().into_iter().take(count).enumerate() {
+            if idx==0 && layout.solo {continue;}
             let pitch=layout.spacing(idx) as f32;
             let extra=if idx==0 {layout.extra as f32}else{0.};
             let offset=if idx==0 {layout.transport() as f32}else{0.};
@@ -584,7 +652,7 @@ impl Panels {
             if intensity>0. {
                 let (ox,oy)=(k.x as f32,k.y as f32);
                 gfx::moving_lens(pm,p,(k.x,k.y),(ox+x*dpi,oy+y*dpi),
-                    (ox,oy,k.w as f32,k.h as f32),dpi,intensity);
+                    (ox,oy,k.w as f32,k.h as f32),dpi,intensity*0.45);
                 gfx::glass_light(pm,tf,rect,radius,(x,y),88.,(213,235,255,(24.*intensity) as u8),(118.*intensity) as u8);
             }
             if pull>0. {
@@ -603,6 +671,19 @@ impl Panels {
                     h*3.75,(r,g,b,(a*0.72) as u8),amount);
             }
             shoulder(pm,(k.x,k.y,k.w as i32,k.h as i32),idx==0,pull,radius*dpi+0.8*dpi);
+            // Keep clock and symbols out of the texture sampled by the moving lens.
+            if idx==1 && layout.status>0. {
+                let compact=layout.compact_status();
+                let tag=(k.dpi,k.h,compact,*label_dark);
+                if self.status_ink.as_ref().is_none_or(|v|v.0!=tag) {
+                    self.status_ink=self.status.and_then(|(month,day,hour,min,bat,net)|{
+                        let mut ink=Pixmap::new(((if compact{64.}else{214.})*dpi).ceil() as u32,k.h)?;
+                        draw_status(&mut ink,dpi,h,*label_dark,compact,(month,day,hour,min),bat,net);
+                        Some((tag,ink))
+                    });
+                }
+                if let Some((_,ink))=&self.status_ink {gfx::blit_over(pm,ink,k.x,k.y);}
+            }
             if extra>0. {
                 if let Some(song)=&self.media {
                     let glow=m.controls;
@@ -646,24 +727,26 @@ impl Panels {
                         }
                     }
                     let (x,size)=art_box(h,m.play,glow);
-                    let side=size+(58.+3.*m.play-size)*open;
+                    let (header,timeline)=layout.player_header();
+                    let side=size+((58.+3.*m.play)*header-size)*open;
                     let art_x=x+(46.-x)*open-2.*glow*(1.-open);
-                    let center=h*0.5+(44.-h*0.5)*open;
+                    let center=h*0.5+(44.*header-h*0.5)*open;
                     let r=m.reveal;
                     let mix=r*r*(3.-2.*r);
                     if rise>0. {
                         let (pos,end)=crate::widget_data::dock_times(song).unwrap_or_default();
-                        let key=(self.track,k.w,k.dpi,*label_dark,pos/1000,end/1000);
+                        let key=(self.track,k.w,k.dpi,*label_dark,pos/1000,end/1000,header.to_bits());
                         if self.mini.as_ref().is_none_or(|v|v.0!=key) {
                             if let Some(mut text)=Pixmap::new(k.w,(84.*dpi).ceil() as u32) {
                                 let x=if song.art.is_some(){89.}else{h+6.};
                                 let width=w-x-16.;
                                 let dark=*label_dark;
-                                label(&mut text,&song.title,x*dpi,width*dpi,30.*dpi,15.*dpi,650,dark,false);
-                                label(&mut text,&song.artist,x*dpi,width*dpi,51.*dpi,12.*dpi,400,dark,false);
+                                let dy=dpi*header;
+                                label(&mut text,&song.title,x*dpi,width*dpi,30.*dy,15.*dy,650,dark,false);
+                                label(&mut text,&song.artist,x*dpi,width*dpi,51.*dy,12.*dy,400,dark,false);
                                 if end>0 {
                                     let time=|t:u64|format!("{}:{:02}",t/60000,t/1000%60);
-                                    label(&mut text,&format!("{}   /   {}",time(pos),time(end)),x*dpi,width*dpi,69.*dpi,10.*dpi,500,dark,false);
+                                    label(&mut text,&format!("{}   /   {}",time(pos),time(end)),x*dpi,width*dpi,69.*dy,10.*dy,500,dark,false);
                                 }
                                 self.mini=Some((key,text));
                             }
@@ -688,11 +771,11 @@ impl Panels {
                                 }
                             }
                         }
-                        if end>0 && rise+h>114. {
+                        if let Some((bar_y,opacity))=timeline.filter(|_|end>0) {
                             let c=if *label_dark {20}else{255};
                             for (n,a) in [(1.,60.),(pos as f32/end as f32,224.)] {
-                                if let Some(bar)=gfx::rrect(19.,rise+h-46.,((w-38.)*n).max(2.),3.,1.5) {
-                                    ink.set_color(Color::from_rgba8(c,c,c,(a*open) as u8));
+                                if let Some(bar)=gfx::rrect(19.,bar_y,((w-38.)*n).max(2.),3.,1.5) {
+                                    ink.set_color(Color::from_rgba8(c,c,c,(a*opacity) as u8));
                                     pm.fill_path(&bar,&ink,FillRule::Winding,tf,None);
                                 }
                             }
@@ -771,8 +854,8 @@ impl Panels {
             let show=if extra>0. {((m.controls-0.26)/0.74).max(0.)}else{1.};
             if show==0. {continue;}
             for (j,&b) in buttons.iter().enumerate() {
-                let show=if idx==1 && j>=2 {
-                    (layout.wing as f32*2.-(j-2) as f32).clamp(0.,1.)
+                let show=if idx==1 {
+                    layout.spaces()[j]
                 }else if extra>0. {
                     let lag=j as f32*0.1;
                     ((show-lag)/(1.-lag)).max(0.)
@@ -783,7 +866,7 @@ impl Panels {
                 let down=m.press[b as usize];
                 let cx=offset+6.+(j as f32+0.5)*pitch;
                 let cy=rise+if extra>0. && h>=43. {h*(0.60-0.10*open)}else{h*0.5};
-                let cx=if idx==1 && j>=2 {cx-pitch*0.5*(1.-show)}else{cx};
+                let cx=if idx==1 {layout.status as f32+6.+pitch*(layout.spaces()[..j].iter().sum::<f32>()+show*0.5)}else{cx};
                 let local=tf.pre_translate(cx,cy-1.7*hot+2.*down+4.*(1.-show));
                 let v=if colors[j]{23}else{255};
                 if b==Lock && m.hold>0. {
@@ -842,6 +925,107 @@ impl Panels {
 }
 
 // Leave the capsule's curved end clear, including both crossfade frames.
+pub(super) const MENU_SEGMENT:usize=6;
+
+fn draw_status(p:&mut Pixmap,d:f32,h:f32,dark:bool,compact:bool,time:(u16,u16,u16,u16),bat:Option<(u8,bool,bool)>,net:Option<crate::menubar::Net>){
+    use crate::menubar::{self,Net};
+    let (mo,day,hr,min)=time;
+    let mid=h*0.5*d;
+    let mut strokes=PathBuilder::new();
+    for offset in [-4.,0.,4.]{
+        strokes.move_to(10.*d,mid+offset*d);
+        strokes.line_to(20.*d,mid+offset*d);
+    }
+    let mut ink=Paint::default();
+    let color=if dark{18}else{255};
+    ink.set_color_rgba8(color,color,color,245);
+    if let Some(path)=strokes.finish(){
+        p.stroke_path(&path,&ink,&Stroke{width:1.55*d,line_cap:tiny_skia::LineCap::Round,..Default::default()},Transform::identity(),None);
+    }
+    label(p,&format!("{hr:02}:{min:02}"),24.*d,40.*d,mid-6.*d,12.5*d,600,dark,true);
+    label(p,&format!("{mo:02}/{day:02}"),24.*d,40.*d,mid+7.*d,10.*d,430,dark,true);
+    if compact{return}
+    let Some(mut layer)=Pixmap::new((214.*d).ceil() as u32,p.height())else{return};
+    let tf=Transform::from_scale(d,d);
+    let cy=h*0.5;
+    let mut paint=Paint::default();paint.set_color_rgba8(255,255,255,240);
+    let mut b=PathBuilder::new();
+    b.move_to(73.,cy+4.);b.line_to(85.,cy+4.);b.quad_to(84.,cy+2.,84.,cy-1.);
+    b.cubic_to(84.,cy-9.,74.,cy-9.,74.,cy-1.);b.quad_to(74.,cy+2.,73.,cy+4.);
+    b.move_to(77.,cy+6.);b.quad_to(79.,cy+8.,81.,cy+6.);
+    b.move_to(103.,cy+3.);b.line_to(109.,cy-3.);b.line_to(115.,cy+3.);
+    if let Some(path)=b.finish(){layer.stroke_path(&path,&paint,&Stroke{width:1.65,line_cap:tiny_skia::LineCap::Round,line_join:tiny_skia::LineJoin::Round,..Default::default()},tf,None);}
+    match net{
+        Some(Net::Wifi(b))=>menubar::draw_wifi(&mut layer,130.*d,mid-6.*d,18.*d,13.*d,b,false),
+        Some(Net::Wired)=>menubar::draw_wired(&mut layer,130.*d,mid,d),
+        Some(Net::WifiLimited|Net::WiredLimited)=>menubar::draw_bang(&mut layer,136.*d,mid-6.*d,13.*d),
+        _=>menubar::draw_wifi_slashed(&mut layer,130.*d,mid-6.*d,18.*d,13.*d),
+    }
+    if let Some((pct,ac,ch))=bat{menubar::draw_battery(&mut layer,157.*d,mid-6.*d,24.*d,12.*d,pct,ac,ch);}
+    else{label(&mut layer,"AC",157.*d,24.*d,mid,11.*d,600,false,true);}
+    menubar::draw_cc(&mut layer,190.*d,mid,d);
+    if dark{for px in layer.data_mut().chunks_exact_mut(4){let a=px[3]/10;px[..3].fill(a);}}
+    gfx::blit_over(&mut p.as_mut(),&layer,0,0);
+}
+
+#[test]
+fn status_is_not_refracted(){
+    let mut panels=Panels::default();
+    panels.update_status();
+    for dpi in [1.0f32,1.25,1.5,2.] {
+        for free in [360.,100.] {
+            let l=Layout::for_dock(960.,40.,58.,free,[1.;4],true).unwrap();
+            let mut frame=Pixmap::new((960.*dpi) as u32,(80.*dpi) as u32).unwrap();
+            panels.draw(l,&mut frame.as_mut(),Transform::from_scale(dpi,dpi),dpi,None,0,None);
+            let ink=panels.status_ink.as_ref().unwrap().1.clone();
+            let glass=panels.layers[1].as_ref().unwrap().1.clone();
+            let mut plain=Panels::default();
+            plain.prepare(l,Transform::from_scale(dpi,dpi),dpi,None,0,None);
+            assert_eq!(glass.data(),plain.layers[1].as_ref().unwrap().1.data());
+            assert!(ink.data().iter().any(|v|*v!=0));
+            panels.lights[1]=(74.,26.,1.);
+            frame.fill(Color::TRANSPARENT);
+            panels.composite(l,&mut frame.as_mut(),dpi,2);
+            assert_eq!(ink.data(),panels.status_ink.as_ref().unwrap().1.data());
+        }
+    }
+}
+#[test]
+fn system_strip_layout(){
+    for (free,compact) in [(96.,true),(240.,true),(360.,false)]{
+        let l=Layout::for_dock(1920.,64.,53.,free,[1.;4],true).unwrap().extend(1.);
+        assert_eq!(l.compact_status(),compact);
+        assert!(l.right+l.width(1)<=1920.);
+        assert_eq!(l.hit(l.right+15.,64.),Some(System));
+        assert_eq!(l.segment(l.right+15.),MENU_SEGMENT);
+        assert_eq!(l.segment(l.right+24.),0);
+        assert_eq!(l.hit(l.right+24.,64.),Some(System));
+        if !compact {for i in 1..=5{assert_eq!(l.segment(l.right+79.+30.*(i-1) as f64),i);}}
+    }
+}
+#[test]
+#[ignore]
+fn system_strip_preview(){
+    let mut image=Pixmap::new(900,300).unwrap();
+    image.fill(Color::from_rgba8(78,53,39,255));
+    let mut panels=Panels::default();
+    panels.update_status();
+    for (n,free) in [410.,220.,96.].into_iter().enumerate(){
+        let mut l=Layout::for_dock(750.,34.+66.*n as f64,52.,free,[1.;4],true).unwrap();
+        l.right=22.;l.solo=true;
+        panels.draw(l,&mut image.as_mut(),Transform::from_scale(1.5,1.5),1.5,None,0,None);
+    }
+    assert!(gfx::save_png("target/status-preview.png",900,300,image.data()));
+    image.fill(Color::from_rgba8(78,53,39,255));
+    for (n,x) in [None,Some(72.),Some(111.)].into_iter().enumerate(){
+        let mut l=Layout::for_dock(750.,34.+66.*n as f64,52.,410.,[1.;4],true).unwrap();
+        l.right=22.;l.solo=true;
+        panels.lights[1]=(x.unwrap_or(0.),26.,if x.is_some(){1.}else{0.});
+        panels.draw(l,&mut image.as_mut(),Transform::from_scale(1.5,1.5),1.5,None,0,None);
+    }
+    assert!(gfx::save_png("target/status-hover.png",900,300,image.data()));
+}
+
 fn art_box(h:f32,playing:f32,hover:f32)->(f32,f32) {
     (h*0.64,h*(0.68+0.02*playing+0.012*hover))
 }
@@ -933,6 +1117,7 @@ fn glyph(pm:&mut PixmapMut,tf:Transform,b:Button,ink:&Paint,t:f32) {
         }
     };
     match b {
+        System=>{},
         Desktop=>{
             rect(pm,-9.,-7.,18.,12.,2.6,true);
             for sign in [-1.,1.] {
@@ -1035,6 +1220,19 @@ fn expanded_track_keeps_hit_boxes_aligned() {
     assert_eq!(Layout::new(1280.,80.,61.,200.).unwrap().expanded(true).extra,0.);
 }
 
+#[test]
+fn hidden_groups_release_layers() {
+    let mut panels=Panels::default();
+    for (free,status,weights,expected) in [
+        (300.,false,[1.;4],[true,true]),
+        (300.,false,[0.;4],[true,false]),
+        (95.,true,[1.;4],[false,true])
+    ] {
+        let layout=Layout::for_dock(960.,40.,58.,free,weights,status).unwrap();
+        panels.prepare(layout,Transform::identity(),1.,None,0,None);
+        assert_eq!(panels.layers.each_ref().map(Option::is_some),expected);
+    }
+}
 #[test]
 fn beat_only_matches_full_controls() {
     let mut panels=Panels::default();
@@ -1230,6 +1428,18 @@ fn extra_actions_follow_visible_glass() {
 }
 
 #[test]
+fn all_right_masks_pack_and_hit(){
+    for mask in 0..16{
+        let p=Layout::new(1600.,80.,61.,360.).unwrap().actions(std::array::from_fn(|i|((mask>>i)&1) as f32)).extend(1.);
+        let mut n=0;
+        for (i,b) in [Desktop,Overview,Snip,Lock].into_iter().enumerate(){
+            if mask&(1<<i)!=0{assert_eq!(p.hit(p.right+6.+(n as f64+0.5)*p.pitch,80.),Some(b));n+=1;}
+        }
+        assert_eq!(p.width(1),if n==0{0.}else{12.+p.pitch*n as f64});
+    }
+}
+
+#[test]
 fn buttons_match_drawn_positions_and_fold_on_narrow_screens() {
     assert!(Layout::new(1280.,80.,61.,110.).is_none());
     let p=Layout::new(1920.,80.,61.,320.).unwrap();
@@ -1305,6 +1515,30 @@ fn dwell_reverses_and_rests() {
     p.media=None;
     p.advance(0.016,None,None,true);
     assert_eq!(p.lift(),0.);
+}
+
+#[test]
+fn player_progress_clears_hover_and_hit_area() {
+    for height in 43..=64 {
+        for room in 58..=94 {
+            let h=height as f64;
+            let base=Layout::new(1200.,room as f64+4.+h*0.5,h,330.).unwrap().expanded(true);
+            for i in 0..=40 {
+                let l=base.lift(i as f32/40.);
+                let (scale,bar)=l.player_header();
+                if i==40 {assert!(bar.is_some());}
+                if let Some((y,_))=bar {
+                    assert!(y>=76.*scale);
+                    let bottom=l.cy-h*0.5-l.rise+y as f64+3.;
+                    assert_eq!(l.hit(l.left+l.width(0)*0.5,bottom),None);
+                    let radius=if h>=46. {h*0.262+0.35} else {(l.spacing(0)-6.)*0.56};
+                    for dpi in [1.0_f64,1.25,1.5,1.75,2.,2.5,3.] {
+                        assert!(((l.cy-1.7-radius)*dpi).floor()-(bottom*dpi).ceil()>=4.);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

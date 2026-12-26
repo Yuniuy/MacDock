@@ -1,0 +1,10 @@
+- Choose Start, Launchpad or Spotlight for a lone Win tap — 保留原开关及系统组合键。待真实键盘验收。 test result: ok. 27 passed; 0 failed; 6 ignored; 0 measured; 345 filtered out; finished in 1.21s
+- Append Windows taskbar pins in Explorer order without changing the taskbar — 本机只读 3 项重复导入为零。未识别的 Explorer 格式跳过。 test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 377 filtered out; finished in 0.07s
+- Preview and insert dragged applications without intercepting documents or Trash — 投递分区及设置回归通过。真实资源管理器拖放待验收。 test result: ok. 51 passed; 0 failed; 7 ignored; 0 measured; 323 filtered out; finished in 8.41s
+- Keep taskbar import in the Dock header with its own command ID — 校验按钮与标签页互不重叠。 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 380 filtered out; finished in 3.79s
+- Animate and hit-test independently configurable Dock shortcuts — 四项 16 种组合及设置点击分派测试。 test result: ok. 18 passed; 0 failed; 4 ignored; 0 measured; 360 filtered out; finished in 8.63s
+- Add opt-in adaptive status controls and monitor-aware bottom flyouts — 三档状态区与中英文设置已渲染，原轮盘配置往返测试通过。 test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 382 filtered out; finished in 0.00s
+- Rebase interrupted stage transitions before presentation and follow visible cards — Live Windows harness with 80 switches and 25 reopen cycles. test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 376 filtered out; finished in 16.32s
+- Verify native insertion and cancellation with an isolated Dock — Native frame captures with test applications. test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 385 filtered out; finished in 2.84s
+- Keep music redraws local when right controls are hidden — Release hidden glass layers, check wide to compact transitions. test result: ok. 297 passed; 0 failed; 90 ignored; 0 measured; 0 filtered out; finished in 15.79s
+- 底部系统菜单共用顶部菜单命令和确认框，时钟左侧三横线、状态区右键及空隙右键均可进入。默认测试 299 通过，91 跳过，另跑状态区与双语菜单预览。未执行电源、锁屏或实际切换操作，混合 DPI 多屏仍待人工验收。

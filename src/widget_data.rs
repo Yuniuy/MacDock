@@ -820,6 +820,11 @@ fn cached(cache: &FileCache, path: &str) -> (Arc<String>, u64) {
 }
 
 /// The note's text, and a number that changes when the file does.
+pub fn notes_saved(){
+    if let Ok(mut cache)=NOTES.lock(){*cache=None;}
+    notify();
+}
+
 pub fn notes() -> (Arc<String>, u64) {
     cached(&NOTES, &notes_path())
 }

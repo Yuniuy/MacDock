@@ -9,7 +9,7 @@ use embed_manifest::manifest::DpiAwareness;
 use embed_manifest::{embed_manifest, new_manifest};
 use std::{env, fs, path::PathBuf};
 
-const PRODUCT: &str = "Dock";
+const PRODUCT: &str = "MacDock";
 const DESCRIPTION: &str = "Dock and desktop controls";
 
 const COPYRIGHT: &str = "Copyright (c) 2026 Jayson Christopher Lim. MIT License.";
@@ -50,7 +50,13 @@ fn main() {
         embed_manifest(manifest).expect("unable to embed manifest");
         return;
     }
-    let version = env::var("CARGO_PKG_VERSION").unwrap();
+    // Keep the upstream crate version independent of fork release resources.
+    println!("cargo:rerun-if-changed=src/update.rs");
+    let source = fs::read_to_string("src/update.rs").unwrap();
+    let tag = source.lines().find_map(|l|l.strip_prefix("pub const VERSION: &str = \"v")).unwrap();
+    let parts: Vec<u16> = tag.trim_end_matches("\";").split('.').map(|x|x.parse().unwrap()).collect();
+    assert!((2..=3).contains(&parts.len()));
+    let version = format!("{}.{}.{}.0", parts[0],parts[1],parts.get(2).unwrap_or(&0));
     let obj = rsrc_object(&version_info(&version), manifest.to_string().as_bytes());
     let path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("macdock-rsrc.o");
     fs::write(&path, obj).expect("unable to write resource object");

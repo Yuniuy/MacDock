@@ -235,7 +235,7 @@ fn on_notify(host: &mut Host, b: &[u8]) -> bool {
             if flags & 2 != 0 {
                 let hicon = u32_at(n, 20);
                 if hicon != ic.hicon || ic.image.is_none() {
-                    if let Some(image) = crate::gfx::icon_pixmap(HICON(hicon as usize as *mut _), 32) {
+                    if let Some(image) = crate::gfx::tray_icon(HICON(hicon as usize as *mut _)) {
                         ic.hicon = hicon;
                         ic.image = Some(image);
                     }
@@ -458,6 +458,35 @@ mod tests {
         unsafe { DestroyWindow(hwnd).unwrap(); }
         assert!(!invoke_registered(hwnd, pid));
         LAST_RESTORE.with(|slot| slot.set(None));
+    }
+
+    #[test]
+    fn tray_keeps_the_native_size_and_pixels() {
+        struct OwnedIcon(HICON);
+        impl Drop for OwnedIcon {
+            fn drop(&mut self) { unsafe { let _ = DestroyIcon(self.0); } }
+        }
+        let mut host = Host { hwnd: HWND::default(), icons: Vec::new(), notify: 0 };
+        let mut packet = [0u8; 296];
+        packet[20] = 2; // NIF_ICON
+        for size in [16, 24, 32, 48, 64] {
+            let mask = vec![0u8; ((size + 15) / 16 * 2 * size) as usize];
+            let color = [0x11u8, 0xb7, 0x48, 0xff].repeat((size * size) as usize);
+            let mono = vec![0x5Au8; mask.len()];
+            for (depth, pixels) in [(32, &color), (1, &mono)] {
+                let icon = OwnedIcon(unsafe {
+                    CreateIcon(None, size, size, 1, depth, mask.as_ptr(), pixels.as_ptr()).unwrap()
+                });
+                packet[28..32].copy_from_slice(&(icon.0.0 as usize as u32).to_le_bytes());
+                assert!(on_notify(&mut host, &packet));
+                packet[4] = 1; // modify the same notification cell
+                assert_eq!(host.icons.len(), 1);
+                let image = host.icons[0].image.as_ref().unwrap();
+                assert_eq!((image.width(), image.height()), (size as u32, size as u32));
+                let expected = crate::gfx::icon_pixmap(icon.0, size as u32).unwrap();
+                assert!(image.data() == expected.data());
+            }
+        }
     }
 
     #[test]

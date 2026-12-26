@@ -332,6 +332,8 @@ impl EditWidgets {
 }
 
 impl Content for EditWidgets {
+    fn frost_radius(&self) -> Option<f32> { Some(crate::widgets::FROST_RADIUS + 6.) }
+
     fn width(&self) -> f32 {
         W
     }

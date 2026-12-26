@@ -234,13 +234,15 @@ fn on_notify(host: &mut Host, b: &[u8]) -> bool {
                 if ic.hwnd != hwnd || ic.uid != uid {
                     ic.hidden = false;
                     ic.withdrawn_at = None;
-                    ic.hicon = 0;
                     ic.image = None;
                     ic.callback = 0;
                     ic.version = 0;
                     ic.name = app_name(hwnd);
                     ic.tip.clear();
                 }
+                // The sender can reuse a numeric handle after re-registration.
+                // Refresh the next valid icon even if NIF_ICON arrives later.
+                ic.hicon = 0;
                 ic.hwnd = hwnd;
                 ic.uid = uid;
                 ic.guid = guid;
@@ -250,7 +252,7 @@ fn on_notify(host: &mut Host, b: &[u8]) -> bool {
             }
             if flags & 2 != 0 {
                 let hicon = u32_at(n, 20);
-                if msg == 0 || hicon != ic.hicon || ic.image.is_none() {
+                if hicon != ic.hicon || ic.image.is_none() {
                     if let Some(image) = crate::gfx::icon_pixmap(HICON(hicon as usize as *mut _), 32) {
                         ic.hicon = hicon;
                         ic.image = Some(image);
@@ -481,6 +483,38 @@ mod tests {
     }
 
     #[test]
+    fn transient_updates_keep_the_icon_cell() {
+        let mut host = Host { hwnd: HWND::default(), icons: Vec::new(), notify: 0 };
+        let mut packet = [0u8; 296];
+        assert!(on_notify(&mut host, &packet)); // add
+        host.icons[0].image = Pixmap::new(1, 1);
+        packet[4] = 1; // modify with an unusable HICON
+        packet[20] = 2;
+        assert!(on_notify(&mut host, &packet));
+        assert!(host.icons[0].visible(Instant::now()));
+
+        packet[20] = 8; // NIF_STATE
+        packet[288] = 1; // NIS_HIDDEN
+        packet[292] = 1; // state mask
+        assert!(on_notify(&mut host, &packet));
+        let hidden = host.icons[0].withdrawn_at.unwrap();
+        assert!(host.icons[0].visible(hidden));
+        assert!(!host.icons[0].active());
+        assert!(!host.icons[0].visible(hidden + WITHDRAW_GRACE));
+        packet[288] = 0;
+        assert!(on_notify(&mut host, &packet));
+        assert!(host.icons[0].active());
+
+        packet[4] = 2; // delete then re-add the same cell
+        assert!(on_notify(&mut host, &packet));
+        assert!(host.icons[0].visible(Instant::now()));
+        packet[4] = 0;
+        assert!(on_notify(&mut host, &packet));
+        assert_eq!(host.icons.len(), 1);
+        assert!(host.icons[0].visible(Instant::now() + WITHDRAW_GRACE));
+    }
+
+    #[test]
     fn fallback_requires_a_live_receiver_and_yields_to_a_real_icon() {
         let hwnd = unsafe {
             CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WINDOW_STYLE(0),
@@ -513,6 +547,15 @@ mod tests {
         assert!(on_notify(&mut host, &packet));
         assert_eq!(host.icons.len(), 1);
         assert!(host.icons[0].image.is_some());
+        // Re-register the same uID before sending a recycled HICON.
+        packet[4] = 0;
+        packet[20] = 1;
+        assert!(on_notify(&mut host, &packet));
+        host.icons[0].image = Pixmap::new(1, 1);
+        packet[4] = 1;
+        packet[20] = 2;
+        assert!(on_notify(&mut host, &packet));
+        assert!(host.icons[0].image.as_ref().unwrap().width() > 1);
         unsafe { DestroyWindow(hwnd).unwrap(); }
         host.icons[0].image = None;
         assert!(!host.icons[0].visible(Instant::now()));
@@ -533,38 +576,6 @@ mod tests {
         assert_eq!(host.icons.len(), 1);
         assert_eq!(host.icons[0].callback, 0);
         assert!(!host.icons[0].visible(Instant::now()));
-    }
-
-    #[test]
-    fn transient_updates_keep_the_icon_cell() {
-        let mut host = Host { hwnd: HWND::default(), icons: Vec::new(), notify: 0 };
-        let mut packet = [0u8; 296];
-        assert!(on_notify(&mut host, &packet)); // add
-        host.icons[0].image = Pixmap::new(1, 1);
-        packet[4] = 1; // modify with an unusable HICON
-        packet[20] = 2;
-        assert!(on_notify(&mut host, &packet));
-        assert!(host.icons[0].visible(Instant::now()));
-
-        packet[20] = 8; // NIF_STATE
-        packet[288] = 1; // NIS_HIDDEN
-        packet[292] = 1; // state mask
-        assert!(on_notify(&mut host, &packet));
-        let hidden = host.icons[0].withdrawn_at.unwrap();
-        assert!(host.icons[0].visible(hidden));
-        assert!(!host.icons[0].active());
-        assert!(!host.icons[0].visible(hidden + WITHDRAW_GRACE));
-        packet[288] = 0;
-        assert!(on_notify(&mut host, &packet));
-        assert!(host.icons[0].active());
-
-        packet[4] = 2; // delete then re-add the same cell
-        assert!(on_notify(&mut host, &packet));
-        assert!(host.icons[0].visible(Instant::now()));
-        packet[4] = 0;
-        assert!(on_notify(&mut host, &packet));
-        assert_eq!(host.icons.len(), 1);
-        assert!(host.icons[0].visible(Instant::now() + WITHDRAW_GRACE));
     }
 
     #[test]

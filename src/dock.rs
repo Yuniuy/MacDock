@@ -2125,6 +2125,28 @@ impl Dock {
                 continue;
             }
             let mut it = old.remove(&key).unwrap_or_else(|| self.running_item(key, app));
+            // A profile AppID identifies a window, but is not necessarily a
+            // launchable shell target. Use the same shortcut for drawing and
+            // "Keep in Dock". Do not alter the running window's grouping key.
+            if let Some(pin) = app.exe.as_deref().zip(app.window_aumid.as_deref())
+                .and_then(|(exe, id)| crate::pins::profiles::running_link(exe, id))
+            {
+                if it.launch.as_ref() != Some(&pin.path) {
+                    if let Some(icon) = self.app_icon(&it.key, &pin.path, app.exe.as_deref()) {
+                        it.icon = Some(icon);
+                    }
+                    it.launch = Some(pin.path);
+                    it.profile_directory = Some(pin.directory);
+                    self.drawn.clear();
+                }
+            } else if it.profile_directory.take().is_some() {
+                // A previously matched pin disappeared, changed target or
+                // became ambiguous. Stop using the old shortcut immediately.
+                let original = self.running_item(it.key.clone(), app);
+                it.launch = original.launch;
+                it.icon = original.icon;
+                self.drawn.clear();
+            }
             it.wins.clear();
             it.wins.push(w);
             next.push(it);

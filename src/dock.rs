@@ -482,6 +482,8 @@ struct Item {
     attention_started: Instant,
     /// the last flash of this app's request; a flash soon after its bounces ended is the same request
     attention_last: Option<Instant>,
+    attention_pending: bool,
+    last_badge: Option<(u32, i64)>,
     dot: f64,
     /// how many running dots are drawn, eased towards the window count (1.0 ..= MAX_DOTS)
     dots: f64,
@@ -492,12 +494,43 @@ struct Item {
 }
 
 impl Item {
+    // Repeated FlashWindowEx timer pulses alone do not distinguish messages.
+    // A rising unread count or a newer toast is a separate, stronger signal.
+    fn alert(&mut self, now: Instant, new_message: bool, reduce: bool) -> bool {
+        let previous = self.attention_last.replace(now);
+        if !new_message && (self.attention || previous.is_some_and(|t|
+            now.saturating_duration_since(t) < Duration::from_millis(1800))) {
+            return false;
+        }
+        self.attention_pending = true;
+        self.attention_started = now;
+        self.attention = !reduce;
+        true
+    }
+
+    fn new_unread(&mut self, title_count: u32, latest: i64) -> bool {
+        // The first notification poll is asynchronous. Do not replay older
+        // Action Center history, even if it arrives after the window list.
+        let Some((count, at)) = self.last_badge else {
+            self.last_badge = Some((title_count, latest.max(badges::now_filetime())));
+            return false;
+        };
+        self.last_badge = Some((title_count, at.max(latest)));
+        title_count > count || latest > at
+    }
+
+    fn acknowledge(&mut self){
+        self.attention=false;
+        self.attention_pending=false;
+        self.attention_last=None;
+    }
+
     fn new(key: String, name: String, icon: Option<Rc<Pixmap>>, presence: f64) -> Item {
         Item {
             key, name, launch: None, aumid: None, profile_directory: None, exe: None, trash: false, stack: false, batteries: false, folder: false, wide: 1.0, sep_before: false, icon, sample:None, wins: Vec::new(), ring: Vec::new(),
             scale: 1.0, scale_velocity: 0., presence_velocity: 0., shift_velocity: 0., displaced: false, slot_x: 0., presence, leaving: false, x: 0.0, size: 0.0, bounce_t: 0.0,
             launching: false, launch_started: Instant::now(), wins_at_launch: 0,
-            attention: false, attention_bounce: false, attention_started: Instant::now(), attention_last: None,
+            attention: false, attention_bounce: false, attention_started: Instant::now(), attention_last: None, attention_pending:false, last_badge:None,
             dot: 0.0, dots: 1.0, dot_dark: false, badge: 0, badge_text: None,
         }
     }
@@ -1580,6 +1613,8 @@ impl Dock {
                     for it in &mut self.items {
                         it.badge = 0;
                         it.badge_text = None;
+                        it.last_badge=None;
+                        it.attention_pending=false;
                     }
                 }
             }
@@ -2341,30 +2376,43 @@ impl Dock {
         let Some(seen) = self.seen.as_mut() else { return };
         let fg = unsafe { GetForegroundWindow() };
         let mut changed = false;
+        let mut notify=false;
+        let root=unsafe{GetAncestor(fg,GA_ROOTOWNER)};
         for it in &mut self.items {
             if it.trash || it.stack || it.batteries {
                 continue;
             }
             let mut n = it.wins.iter().map(|w| badges::from_title(&w.title)).max().unwrap_or(0);
+            let front=it.wins.iter().any(|w|w.hwnd==fg || w.hwnd==root);
+            let mut latest=0;
+            let title_count = n;
             if let Some(a) = &it.aumid {
-                // the app is in front: whatever it showed has been seen
-                let front = it.wins.iter().any(|w| w.hwnd == fg);
+                // While in front, the app owns its own unread state.
                 let at = seen.at(a);
-                let mut fresh = self.toasts.iter().filter(|t| t.1 > at && eq_ic(&t.0, a)).count() as u32;
+                let mut fresh=0u32;
+                for toast in self.toasts.iter().filter(|t|t.1>at && eq_ic(&t.0,a)){
+                    latest=latest.max(toast.1);
+                    fresh+=1;
+                }
                 if front && fresh > 0 {
                     seen.mark(a);
                     fresh = 0;
                 }
                 n = n.max(fresh);
             }
+            let rising = it.new_unread(title_count, latest);
+            if front || it.wins.is_empty() {
+                if it.attention_pending{it.acknowledge();changed=true;}
+            } else if rising && !it.leaving {
+                notify|=it.alert(Instant::now(),true,self.cfg.reduce_motion);
+            }
             if n != it.badge {
                 it.badge = n;
                 changed = true;
             }
         }
-        if changed {
-            self.wake();
-        }
+        if notify {self.peek(ATTENTION_CYCLE*5.);}
+        if changed || notify {self.wake();}
     }
 
     // -------------------------------------------------------------- attention
@@ -2374,15 +2422,8 @@ impl Dock {
             return;
         }
         let Some(it) = self.items.iter_mut().find(|i| !i.leaving && i.wins.iter().any(|w| w.hwnd == h)) else { return };
-        // FlashWindowEx with a timer flashes the button about once a second until the app is opened: bounce a
-        // few times for that request, not again after every flash
-        let same = it.attention_last.is_some_and(|t| t.elapsed() < Duration::from_secs(5));
-        it.attention_last = Some(Instant::now());
-        if it.attention || same {
-            return;
-        }
-        it.attention = true;
-        it.attention_started = Instant::now();
+        // A sustained timer request counts once until a quiet gap or a genuine new message.
+        if !it.alert(Instant::now(),false,self.cfg.reduce_motion){return;}
         self.peek(ATTENTION_CYCLE * 5.0);
         self.wake();
     }
@@ -3429,14 +3470,14 @@ impl Dock {
             it.scale=scale.clamp(1.,mag.max(1.));
             it.presence = glide(it.presence, if it.leaving {0.} else {1.},
                 &mut it.presence_velocity, presence_step).clamp(0.,1.);
-            if it.attention {
+            if it.attention || it.attention_pending {
                 // stop once the user goes to the app (or its windows are gone), or after a few bounces like macOS
                 // does for a request, unless set to keep going until the app is opened (#32)
                 let timed_out = !self.cfg.attention_repeat && it.attention_started.elapsed().as_secs_f64() > ATTENTION_CYCLE * 5.0;
                 // a dialog of the app in front counts as the app (it is left out of `wins`)
-                if it.wins.is_empty() || it.wins.iter().any(|w| w.hwnd == fg || w.hwnd == fg_root) || timed_out {
-                    it.attention = false;
-                }
+                if it.wins.is_empty() || it.wins.iter().any(|w|w.hwnd==fg || w.hwnd==fg_root) {
+                    it.acknowledge();
+                } else if timed_out || self.cfg.reduce_motion { it.attention=false; }
             }
             if it.scale != target || (it.presence != if it.leaving {0.} else {1.}) || (it.launching && self.cfg.launch_bounce) || it.attention || it.bounce_t > 0.0 {
                 settled = false;
@@ -3749,7 +3790,7 @@ impl Dock {
             let pressed = self.pressed.as_deref() == Some(it.key.as_str());
             k.extend([
                 f(it.x), f(it.size), f(it.presence), f(it.dot), f(it.dots), f(it.bounce_t),
-                it.attention_bounce as u64 | (pressed as u64) << 1 | (it.badge as u64) << 2,
+                it.attention_bounce as u64 | (pressed as u64) << 1 | (it.badge as u64) << 2 | ((it.attention_pending && self.cfg.badges) as u64)<<40,
                 it.icon.as_ref().map_or(0, |i| Rc::as_ptr(i) as u64),
                 it.badge_text.as_ref().map_or(0, |t| t.1.data().as_ptr() as u64),
             ]);
@@ -4210,7 +4251,7 @@ impl Dock {
                     pm.fill_path(&c, &paint, FillRule::Winding, base, None);
                 }
             }
-            if it.badge > 0 {
+            if it.badge > 0 || (it.attention_pending && self.cfg.badges) {
                 badges_to_draw.push((idx, ix, iy, opacity));
             }
         }
@@ -4218,6 +4259,18 @@ impl Dock {
         // badges over every icon (a neighbour's corner overlaps them), under the label
         for (idx, ix, iy, op) in badges_to_draw {
             let it = &self.items[idx];
+            if it.badge==0 {
+                let radius=(it.size as f32*0.11).clamp(3.,7.);
+                let (cx,cy)=((ix+it.size*0.89) as f32,(iy+it.size*0.115) as f32);
+                for (r,c) in [(radius+1.0,(255,255,255,219)),(radius,(53,56,246,255))]{
+                    if let Some(path)=PathBuilder::from_circle(cx,cy,r){
+                        let mut paint=Paint{anti_alias:true,..Default::default()};
+                        paint.set_color(Color::from_rgba8(c.0,c.1,c.2,(c.3 as f64*op) as u8));
+                        pm.fill_path(&path,&paint,FillRule::Winding,base,None);
+                    }
+                }
+                continue;
+            }
             let Some((_, txt)) = &it.badge_text else { continue };
             let s = it.size / b; // scaled with the icon
             let h = badge_h * s;
@@ -5065,4 +5118,40 @@ mod apps_icon_tests {
         let path = format!(r"{}\target\apps_icon.png", env!("CARGO_MANIFEST_DIR"));
         assert!(crate::gfx::save_png(&path, t.width(), t.height(), t.data()));
     }
+}
+
+#[test]
+fn periodic_flash_is_not_a_new_message_but_a_new_unread_is() {
+    let mut item = Item::new("sample".into(), "Sample".into(), None, 1.);
+    let t = Instant::now();
+    assert!(item.alert(t, false, false));
+    for second in 1..=10 {
+        if second == 6 { item.attention = false; }
+        assert!(!item.alert(t + Duration::from_secs(second), false, false));
+    }
+    assert!(item.attention_pending);
+    assert!(item.alert(t + Duration::from_millis(10100), true, false));
+    assert!(item.attention);
+    item.attention = false;
+    assert!(item.alert(t + Duration::from_secs(13), false, false));
+    item.acknowledge();
+    assert!(!item.attention && !item.attention_pending);
+    assert!(item.alert(t + Duration::from_secs(14), false, true));
+    assert!(!item.attention && item.attention_pending);
+}
+
+#[test]
+fn newer_toast_counts_even_with_the_same_total() {
+    let mut item = Item::new("sample".into(), "Sample".into(), None, 1.);
+    assert!(!item.new_unread(2, 0));
+    let baseline = item.last_badge.unwrap().1;
+    assert!(!item.new_unread(2, baseline - 100));
+    assert!(item.new_unread(2, baseline + 1));
+    assert!(!item.new_unread(2, baseline + 1));
+    assert!(item.new_unread(2, baseline + 2));
+    // Clearing or a temporary loss of the notification feed must not cause replay.
+    assert!(!item.new_unread(0, 0));
+    assert!(!item.new_unread(0, baseline + 2));
+    assert!(item.new_unread(1, 0));
+    assert!(!item.new_unread(1, 0));
 }

@@ -27,13 +27,32 @@ const HOT: i32 = 742;
 const SCROLL: u32 = BEGIN + 3;
 const TAP: u32 = BEGIN + 4;
 const RAW_END: u32 = BEGIN + 5;
+const PICK: u32 = BEGIN + 6;
 use std::sync::atomic::{AtomicIsize, Ordering};
 static SCROLL_OWNER: AtomicIsize = AtomicIsize::new(0);
 static HELD: AtomicIsize = AtomicIsize::new(0);
+static PINNED: AtomicIsize = AtomicIsize::new(0);
 // The listener never waits on the UI thread. A fast return to center cancels
 // even if it happened entirely between two animation frames.
 fn is_tap(still: bool, origin: POINT, p: POINT, start: u32, end: u32) -> bool {
     still && near(origin, p) && end.wrapping_sub(start) <= 165
+}
+fn should_pin_on_release(
+    msg: u32,
+    is_side: bool,
+    already_pinned: bool,
+    selected: Option<usize>,
+    moved: bool,
+    shown: bool,
+    tap_previous: bool,
+) -> bool {
+    msg != PICK
+        && is_side
+        && !already_pinned
+        && selected.is_none()
+        && !moved
+        && shown
+        && !(msg == TAP && tap_previous)
 }
 unsafe extern "system" fn keyboard_scroll(c: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if c >= 0 && w.0 as u32 == WM_MOUSEWHEEL {
@@ -54,7 +73,10 @@ unsafe extern "system" fn keyboard_scroll(c: i32, w: WPARAM, l: LPARAM) -> LRESU
     }
     CallNextHookEx(HHOOK::default(), c, w, l)
 }
-thread_local! {static PRESS:Cell<(POINT,u32,bool)>=Cell::new((POINT::default(),0,false));}
+thread_local! {
+    static PRESS:Cell<(POINT,u32,bool)>=Cell::new((POINT::default(),0,false));
+    static EAT_BTN:Cell<u8>=const{Cell::new(0)};
+}
 fn pack(p: POINT) -> usize {
     (p.x as u32 as usize) | ((p.y as u32 as usize) << 32)
 }
@@ -523,8 +545,8 @@ fn install(d: &mut Dock, p: &Prefs) -> bool {
 }
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
-        WM_HOTKEY | WM_TIMER | BEGIN | END | SCROLL | TAP | RAW_END | CANCEL | WM_DISPLAYCHANGE
-        | WM_CANCELMODE | WM_POWERBROADCAST => {
+        WM_HOTKEY | WM_TIMER | BEGIN | END | SCROLL | TAP | RAW_END | PICK | CANCEL
+        | WM_DISPLAYCHANGE | WM_CANCELMODE | WM_POWERBROADCAST => {
             crate::push(crate::Ev::Quick(h, m, w.0));
             LRESULT(0)
         }
@@ -563,6 +585,65 @@ unsafe extern "system" fn mouse(c: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if c >= 0 {
         let (h, button, held) = SIDE.get();
         let m = w.0 as u32;
+        let eat = EAT_BTN.get();
+        if eat != 0 {
+            let e = &*(l.0 as *const MSLLHOOKSTRUCT);
+            if e.flags & LLMHF_INJECTED == 0 {
+                let bit = match m {
+                    WM_LBUTTONUP => 1,
+                    WM_RBUTTONUP => 2,
+                    WM_MBUTTONUP => 4,
+                    WM_XBUTTONUP if e.mouseData >> 16 == button => 8,
+                    _ => 0,
+                };
+                if bit != 0 && eat & bit != 0 {
+                    EAT_BTN.set(eat & !bit);
+                    return LRESULT(1);
+                }
+            }
+        }
+        let pinned = !held && PINNED.load(Ordering::Acquire) == h && h != 0;
+        if pinned {
+            let e = &*(l.0 as *const MSLLHOOKSTRUCT);
+            if e.flags & LLMHF_INJECTED == 0 {
+                let post =
+                    |msg| PostMessageW(HWND(h as _), msg, WPARAM(pack(e.pt)), LPARAM(0)).is_ok();
+                if m == WM_MOUSEWHEEL && SCROLL_OWNER.load(Ordering::Relaxed) == h {
+                    let delta = (e.mouseData >> 16) as i16;
+                    if PostMessageW(HWND(h as _), SCROLL, WPARAM(delta as usize), LPARAM(0)).is_ok()
+                    {
+                        return LRESULT(1);
+                    }
+                }
+                match m {
+                    WM_LBUTTONDOWN => {
+                        if post(PICK) {
+                            EAT_BTN.set(eat | 1);
+                            return LRESULT(1);
+                        }
+                    }
+                    WM_RBUTTONDOWN => {
+                        if post(CANCEL) {
+                            EAT_BTN.set(eat | 2);
+                            return LRESULT(1);
+                        }
+                    }
+                    WM_MBUTTONDOWN => {
+                        if post(CANCEL) {
+                            EAT_BTN.set(eat | 4);
+                            return LRESULT(1);
+                        }
+                    }
+                    WM_XBUTTONDOWN if e.mouseData >> 16 == button => {
+                        if post(CANCEL) {
+                            EAT_BTN.set(eat | 8);
+                            return LRESULT(1);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         if held || m == WM_XBUTTONDOWN {
             let e = &*(l.0 as *const MSLLHOOKSTRUCT);
             if e.flags & LLMHF_INJECTED == 0 {
@@ -788,6 +869,7 @@ struct Gesture {
     source: HWND,
     start: Instant,
     fade: Option<Instant>,
+    pinned: bool,
     selected: Option<usize>,
     last: Instant,
     weights: [f32; 8],
@@ -880,6 +962,7 @@ impl Wheel {
         }
     }
     fn hide(&mut self) {
+        PINNED.store(0, Ordering::Release);
         if let Some(mut g) = self.gesture.take() {
             SCROLL_OWNER.store(0, Ordering::Relaxed);
             unsafe {
@@ -941,7 +1024,6 @@ impl Wheel {
             .ok()?
         };
         ACTIVE.set((self.h.0 as isize, binding(self.trigger).1));
-        let now = Instant::now();
         ABORT.set(false);
         let moved = (center.x, center.y) != (origin.x, origin.y);
         if moved && self.side.is_some() {
@@ -972,12 +1054,14 @@ impl Wheel {
         } else {
             None
         };
+        let now = Instant::now();
         let mut g = Gesture {
             pos,
             origin,
             source,
-            start: Instant::now(),
+            start: now,
             fade: None,
+            pinned: false,
             selected: None,
             last: now,
             weights: [0.; 8],
@@ -1028,7 +1112,7 @@ impl Wheel {
             return;
         }
         let Some(g) = &mut self.gesture else { return };
-        let release = matches!(msg, END | RAW_END | TAP);
+        let release = matches!(msg, END | RAW_END | TAP | PICK);
         if !release && !matches!(msg, WM_TIMER | SCROLL) {
             self.hide();
             return;
@@ -1056,8 +1140,7 @@ impl Wheel {
             || g.start.elapsed().as_secs() >= 15
             || now.duration_since(g.last).as_millis() > 800
             || down(VK_ESCAPE.0 as u32)
-            || down(VK_LBUTTON.0 as u32)
-            || down(VK_RBUTTON.0 as u32)
+            || (!g.pinned && (down(VK_LBUTTON.0 as u32) || down(VK_RBUTTON.0 as u32)))
         {
             self.hide();
             return;
@@ -1135,6 +1218,24 @@ impl Wheel {
             g.targets[i] = b.windows[i].get(b.index).copied();
         }
         if release {
+            // Some wireless mice (e.g. UGREEN HID firmware) clear the side button bit on the first
+            // 1 px motion report and emit WM_XBUTTONUP while the pointer is still in the center.
+            // Keep the visible wheel open in click-to-pick mode so the user can move and left-click.
+            if should_pin_on_release(
+                msg,
+                self.side.is_some(),
+                g.pinned,
+                g.selected,
+                b.moved,
+                b.shown,
+                self.tap,
+            ) {
+                g.pinned = true;
+                g.last = now;
+                PINNED.store(self.h.0 as isize, Ordering::Release);
+                return;
+            }
+            PINNED.store(0, Ordering::Release);
             let pick = g.selected.filter(|&i| self.indices[i].is_some());
             let tap = msg == TAP && self.tap && !b.moved && self.side.is_some();
             let shown = b.shown && b.opened > 0.05;
@@ -1205,6 +1306,7 @@ impl Wheel {
             return;
         }
         if !b.shown && g.start.elapsed().as_millis() < 48 && g.selected.is_none() {
+            g.last = now;
             return;
         }
         let first = !b.shown;
@@ -1586,6 +1688,24 @@ mod tests {
         assert_eq!(action_label(0, 0, true), tr("Window closed", "窗口已关闭"));
     }
     #[test]
+    fn center_release_pins_visible_wheel_for_click_to_pick() {
+        // Side-button firmware emitting WM_XBUTTONUP on first 1px move while wheel is visible:
+        assert!(should_pin_on_release(RAW_END, true, false, None, false, true, false));
+        assert!(should_pin_on_release(END, true, false, None, false, true, true));
+        assert!(should_pin_on_release(TAP, true, false, None, false, true, false));
+        // Tap-previous-app enabled + fast tap must still switch instead of pinning:
+        assert!(!should_pin_on_release(TAP, true, false, None, false, true, true));
+        // Dragging out to a slot and returning to center must still cancel:
+        assert!(!should_pin_on_release(RAW_END, true, false, None, true, true, false));
+        // Releasing on a selected slot must activate immediately:
+        assert!(!should_pin_on_release(RAW_END, true, false, Some(2), true, true, false));
+        // Clicking in click-to-pick mode (PICK) must finish rather than re-pin:
+        assert!(!should_pin_on_release(PICK, true, true, None, false, true, false));
+        // Wheel not yet shown (fast tap) or keyboard trigger must not pin:
+        assert!(!should_pin_on_release(TAP, true, false, None, false, false, false));
+        assert!(!should_pin_on_release(END, false, false, None, false, true, false));
+    }
+    #[test]
     fn fast_release_coordinates_and_taps() {
         let p = POINT {
             x: -75000,
@@ -1946,6 +2066,7 @@ mod tests {
                     source: HWND::default(),
                     start: now,
                     fade: None,
+                    pinned: false,
                     selected: None,
                     last: now,
                     weights: [0.; 8],

@@ -134,6 +134,8 @@ pub fn start(notify: isize) -> bool {
         ) else {
             return false;
         };
+        // Allow medium-integrity apps (QQ, WeChat, etc.) to register tray icons when MacDock runs elevated.
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
         LAST_RESTORE.with(|slot| slot.set(None));
         HOST.with(|h| *h.borrow_mut() = Some(Host { hwnd, icons: Vec::new(), notify }));
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -182,25 +184,52 @@ fn guid_at(b: &[u8], o: usize) -> Option<GUID> {
     (g != GUID::zeroed()).then_some(g)
 }
 
-fn app_name(hwnd: u32) -> String {
+fn app_info(hwnd: u32, need_icon: bool) -> (String, Option<Pixmap>) {
     let pid = crate::shell::window_pid(HWND(hwnd as usize as *mut _));
     let exe = crate::shell::Shell::default().process_info(pid).0;
-    exe.map(|e| crate::shell::friendly_name(Some(&e), None, "")).unwrap_or_default()
+    let name = exe.as_deref().map(|e| crate::shell::friendly_name(Some(e), None, "")).unwrap_or_default();
+    let image = if need_icon {
+        exe.as_deref().and_then(|e| crate::shell::icon(e, 32))
+    } else {
+        None
+    };
+    (name, image)
 }
 
-/// Shell_NotifyIcon arriving as WM_COPYDATA (dwData 1): SHELLTRAYDATA { signature, message, NOTIFYICONDATA32 }.
-fn on_notify(host: &mut Host, b: &[u8]) -> bool {
+fn app_name(hwnd: u32) -> String {
+    app_info(hwnd, false).0
+}
+
+fn notify_header(b: &[u8]) -> Option<(u32, u32, u32, u32, Option<GUID>)> {
     if b.len() < 8 + 24 {
-        return false;
+        return None;
     }
     let msg = u32_at(b, 4);
     let n = &b[8..];
     let (hwnd, uid, flags) = (u32_at(n, 4), u32_at(n, 8), u32_at(n, 12));
     let guid = if flags & 0x20 != 0 { guid_at(n, 936) } else { None };
-    let pos = host.icons.iter().position(|i| match (guid, i.guid) {
+    Some((msg, hwnd, uid, flags, guid))
+}
+
+fn find_icon(icons: &[Icon], hwnd: u32, uid: u32, guid: Option<GUID>) -> Option<usize> {
+    icons.iter().position(|i| match (guid, i.guid) {
         (Some(g), Some(ig)) => g == ig,
         _ => i.hwnd == hwnd && i.uid == uid,
-    });
+    })
+}
+
+/// Shell_NotifyIcon arriving as WM_COPYDATA (dwData 1): SHELLTRAYDATA { signature, message, NOTIFYICONDATA32 }.
+#[cfg(test)]
+fn on_notify(host: &mut Host, b: &[u8]) -> bool {
+    on_notify_with(host, b, None, None)
+}
+
+fn on_notify_with(host: &mut Host, b: &[u8], precomputed_name: Option<String>, fallback_image: Option<Pixmap>) -> bool {
+    let Some((msg, hwnd, uid, flags, guid)) = notify_header(b) else {
+        return false;
+    };
+    let n = &b[8..];
+    let pos = find_icon(&host.icons, hwnd, uid, guid);
     let now = Instant::now();
     match msg {
         0 | 1 => {
@@ -208,8 +237,9 @@ fn on_notify(host: &mut Host, b: &[u8]) -> bool {
             let i = match pos {
                 Some(p) => p,
                 None => {
+                    let name = precomputed_name.unwrap_or_else(|| app_name(hwnd));
                     host.icons.push(Icon {
-                        hwnd, uid, guid, callback: 0, version: 0, hicon: 0, tip: String::new(), name: app_name(hwnd), hidden: false, deleted: false, withdrawn_at: None, image: None, place: RECT::default(),
+                        hwnd, uid, guid, callback: 0, version: 0, hicon: 0, tip: String::new(), name, hidden: false, deleted: false, withdrawn_at: None, image: None, place: RECT::default(),
                     });
                     host.icons.len() - 1
                 }
@@ -239,6 +269,11 @@ fn on_notify(host: &mut Host, b: &[u8]) -> bool {
                         ic.hicon = hicon;
                         ic.image = Some(image);
                     }
+                }
+            }
+            if ic.image.is_none() {
+                if let Some(image) = fallback_image {
+                    ic.image = Some(image);
                 }
             }
             if flags & 4 != 0 {
@@ -302,12 +337,38 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_COPYDATA => {
             let cds = &*(lp.0 as *const COPYDATASTRUCT);
             let bytes = if cds.lpData.is_null() { &[][..] } else { std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize) };
+            // Resolve shell display name / fallback icon outside HOST borrow: COM calls on an STA thread
+            // can re-entrantly dispatch incoming WM_COPYDATA messages from other apps.
+            let (precomputed_name, fallback_image) = if cds.dwData == 1 {
+                let need = HOST.with(|host| {
+                    let Ok(g) = host.try_borrow() else { return None };
+                    let host = g.as_ref()?;
+                    let (msg, hwnd, uid, flags, guid) = notify_header(bytes)?;
+                    if !matches!(msg, 0 | 1) {
+                        return None;
+                    }
+                    let existing = find_icon(&host.icons, hwnd, uid, guid);
+                    let need_name = existing.is_none();
+                    let hicon = if flags & 2 != 0 { u32_at(&bytes[8..], 20) } else { 0 };
+                    let need_icon = hicon == 0 && existing.is_none_or(|i| host.icons[i].image.is_none());
+                    (need_name || need_icon).then_some((hwnd, need_name, need_icon))
+                });
+                match need {
+                    Some((hwnd, need_name, need_icon)) => {
+                        let (name, img) = app_info(hwnd, need_icon);
+                        (need_name.then_some(name), img)
+                    }
+                    None => (None, None),
+                }
+            } else {
+                (None, None)
+            };
             let r = HOST.with(|host| {
                 let Ok(mut g) = host.try_borrow_mut() else { return None };
                 let host = g.as_mut()?;
                 match cds.dwData {
                     1 => {
-                        let ok = on_notify(host, bytes);
+                        let ok = on_notify_with(host, bytes, precomputed_name, fallback_image);
                         if ok {
                             let _ = PostMessageW(HWND(host.notify as *mut _), crate::flyout::WM_FLY_DATA, WPARAM(0), LPARAM(0));
                         }
@@ -490,6 +551,17 @@ mod tests {
         assert!(on_notify(&mut host, &packet));
         assert_eq!(host.icons.len(), 1);
         assert!(host.icons[0].visible(Instant::now() + WITHDRAW_GRACE));
+    }
+
+    #[test]
+    fn blank_initial_icon_uses_fallback_until_real_hicon_arrives() {
+        let mut host = Host { hwnd: HWND::default(), icons: Vec::new(), notify: 0 };
+        let mut packet = [0u8; 296];
+        packet[20] = 2; // NIF_ICON with hicon == 0 (flashing IM app)
+        assert!(on_notify_with(&mut host, &packet, Some("QQ".into()), Pixmap::new(32, 32)));
+        assert_eq!(host.icons.len(), 1);
+        assert_eq!(host.icons[0].name, "QQ");
+        assert!(host.icons[0].visible(Instant::now()));
     }
 
     #[test]

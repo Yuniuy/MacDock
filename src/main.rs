@@ -92,6 +92,7 @@ pub enum Ev {
     Foreground(isize),
     MinimizeStart(isize),
     MoveSizeEnd(isize),
+    WindowBounds,
     Settings(fly_settings::Change),
     OverviewPick(HWND,u32),
     StageTap(i32,i32,bool),
@@ -116,6 +117,7 @@ fn ev_kind(e: &Ev) -> u32 {
         Ev::Foreground(_) => 5,
         Ev::MinimizeStart(_) => 6,
         Ev::MoveSizeEnd(_) => 7,
+        Ev::WindowBounds => 15,
         Ev::Settings(_) => 8,
         Ev::Quick(..) => 14,
         Ev::Spotlight | Ev::WinApps => 9,
@@ -142,6 +144,7 @@ pub fn ensure_no_activate(h: HWND) {
 const EVENT_SYSTEM_FOREGROUND: u32 = 3;
 const EVENT_SYSTEM_MOVESIZEEND: u32 = 0xB;
 const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x16;
+const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800B;
 const WINEVENT_SKIPOWNPROCESS: u32 = 2;
 
 // The Dock and its out-of-context WinEvent hook share the UI thread.
@@ -149,6 +152,7 @@ const WINEVENT_SKIPOWNPROCESS: u32 = 2;
 // Timestamp at the hook boundary so a queued event cannot start a late genie.
 thread_local! {
     static SHOW_DESKTOP: std::cell::Cell<Option<(u32,std::time::Instant)>> = const { std::cell::Cell::new(None) };
+    static FS_TRACKED: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
 }
 
 fn toggle_desktop() {desktop_slide::toggle();}
@@ -176,8 +180,8 @@ fn desktop_minimizes_have_a_bounded_window() {
     assert!(!desktop_event(100,870,true));
 }
 
-unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, _: i32, _: u32, event_time: u32) {
-    if obj != 0 || h.0.is_null() {
+unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, child: i32, _: u32, event_time: u32) {
+    if obj != 0 || child != 0 || h.0.is_null() {
         return;
     }
     match ev {
@@ -193,6 +197,26 @@ unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: 
             push(Ev::MinimizeStart(h.0 as isize));
         }
         EVENT_SYSTEM_MOVESIZEEND => push(Ev::MoveSizeEnd(h.0 as isize)),
+        EVENT_OBJECT_LOCATIONCHANGE => {
+            if GetAncestor(h, GA_ROOT) != h || GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW.0 as isize != 0 {
+                return;
+            }
+            let tracked = h.0 as isize == FS_TRACKED.get();
+            let relevant = tracked || IsZoomed(h).as_bool() || (h == GetForegroundWindow() && {
+                let has_caption = GetWindowLongPtrW(h, GWL_STYLE) & WS_CAPTION.0 as isize == WS_CAPTION.0 as isize;
+                let mut r = RECT::default();
+                !has_caption || (GetWindowRect(h, &mut r).is_ok()
+                    && monitor_work_area(h).is_some_and(|(m, _)| r.top <= m.top + 2))
+            });
+            if relevant {
+                EVENTS.with(|q| {
+                    let mut q = q.borrow_mut();
+                    if !q.iter().any(|e| matches!(e, Ev::WindowBounds)) {
+                        q.push(Ev::WindowBounds);
+                    }
+                });
+            }
+        }
         _ => {}
     }
 }
@@ -208,8 +232,6 @@ struct App {
     /// the window in win is Edit Widgets, not Settings
     win_widgets: bool,
     fullscreen: bool,
-    /// the full-screen window found at the last look (see fullscreen_window)
-    fs_window: Option<isize>,
     /// the menu bar is out of the way for a full-screen app (it stays up over one with MenuBarFullscreen)
     bar_away: bool,
     explorer_pid: Option<u32>,
@@ -330,16 +352,34 @@ impl App {
     }
 
     fn update_fullscreen(&mut self) {
-        let found = fullscreen_window(self.fs_window.map(|h| HWND(h as *mut _)));
-        self.fs_window = found.map(|(h, _)| h.0 as isize);
-        let full_rect = found.map(|(_, r)| r);
-        stage::fullscreen(full_rect);
+        let primary_mon = display::Display::primary().rect;
+        let primary_top = topmost_app_on_monitor(primary_mon);
+        let primary_fs = primary_top.filter(|&(h, mon, work)| is_fullscreen_window(h, mon, work)).map(|(h, _, _)| h);
+        let dock_mon = self.dock.display.rect;
+        let dock_fs = if dock_mon == primary_mon {
+            primary_fs
+        } else {
+            topmost_app_on_monitor(dock_mon)
+                .filter(|&(h, mon, work)| is_fullscreen_window(h, mon, work))
+                .map(|(h, _, _)| h)
+        };
+        let mut active_fs = dock_fs.or(primary_fs);
+        let mut full_rect = dock_fs.map(|_| dock_mon);
         // each dock steps aside for a full-screen app on its own screen (and can be brought up over it from
         // that screen's bottom edge: Dock::set_fullscreen)
         for d in &mut self.secondary {
-            d.set_fullscreen(full_rect == Some(d.display.rect));
+            let sec_fs = topmost_app_on_monitor(d.display.rect)
+                .filter(|&(h, mon, work)| is_fullscreen_window(h, mon, work))
+                .map(|(h, _, _)| h);
+            d.set_fullscreen(sec_fs.is_some());
+            if full_rect.is_none() && sec_fs.is_some() {
+                full_rect = Some(d.display.rect);
+                active_fs = sec_fs;
+            }
         }
-        let on = full_rect == Some(self.dock.display.rect);
+        FS_TRACKED.set(active_fs.map_or(0, |h| h.0 as isize));
+        stage::fullscreen(full_rect);
+        let on = dock_fs.is_some();
         self.dock.set_fullscreen(on);
         if on != self.fullscreen {
             self.fullscreen = on;
@@ -352,11 +392,10 @@ impl App {
                 taskbar::keep_hidden(); // Explorer re-shows it as the fullscreen app leaves
             }
         }
-        // The menu bar stays up over a full-screen window (MenuBarFullscreen): a browser in F11 or a video then
-        // plays under it. Only a game in exclusive full screen still sends it away: nothing can be drawn over
-        // that, and a window shown there can throw the game out of the mode. Looked at every time, not only when
-        // full screen starts: a game can switch to exclusive after its window is already up.
-        let bar_away = on && (!self.dock.cfg.menu_bar_fullscreen || shell::exclusive_fullscreen());
+        // The menu bar lives on the primary monitor and stays up over a full-screen window only when
+        // MenuBarFullscreen is enabled (except exclusive full screen, which always hides it).
+        let bar_on = primary_fs.is_some();
+        let bar_away = bar_on && (!self.dock.cfg.menu_bar_fullscreen || shell::exclusive_fullscreen());
         if bar_away != self.bar_away {
             self.bar_away = bar_away;
             ai_usage::set_paused(bar_away); // its numbers are only shown in the bar
@@ -365,11 +404,15 @@ impl App {
             }
         }
         if let Some(b) = self.bar.as_mut() {
-            b.set_over_app(on && !bar_away);
-            if on && !bar_away {
+            b.set_over_app(bar_on && !bar_away);
+            if bar_on && !bar_away {
                 // a full-screen window can be topmost itself (a player kept on top): the bar goes above it
                 unsafe {
                     let _ = SetWindowPos(b.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+            } else if !bar_on && !bar_away {
+                if let Some((h, mon, work)) = primary_top {
+                    align_top_appbar_window(h, mon, work);
                 }
             }
         }
@@ -825,10 +868,12 @@ impl App {
             }
             Ev::MoveSizeEnd(h) => {
                 stage::moved(HWND(h as *mut _));
+                self.update_fullscreen();
                 if let Some(g) = self.genie.as_mut() {
                     g.on_foreground_or_moved(HWND(h as *mut _));
                 }
             }
+            Ev::WindowBounds => self.update_fullscreen(),
             Ev::MinimizeStart(h) => {
                 if stage::parked(HWND(h as *mut _)){return true;}
                 if self.genie.is_some() {
@@ -1002,7 +1047,7 @@ mod monitor_tests {
             cfg.pinned=vec![config::APPS_ITEM.into()];
             cfg.launchpad_style="window".into();
             let mut app=App{dock:Dock::new(hwnd,cfg,display::Display::primary()),secondary:vec![],
-                genie:None,bar:None,fly:None,win:None,win_widgets:false,fullscreen:false,fs_window:None,
+                genie:None,bar:None,fly:None,win:None,win_widgets:false,fullscreen:false,
                 bar_away:false,explorer_pid:None,desktop_pending:false,started:[false;4]};
             let mut cursor=POINT::default();
             GetCursorPos(&mut cursor).unwrap();
@@ -1079,7 +1124,7 @@ mod monitor_tests {
         cfg.hide_taskbar = false;
         cfg.badges = false;
         let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(),
-            genie: None, bar: None, fly: None, win: None, win_widgets: false, fullscreen: false, fs_window: None, bar_away: false, explorer_pid: None, desktop_pending:false, started: [false; 4] };
+            genie: None, bar: None, fly: None, win: None, win_widgets: false, fullscreen: false, bar_away: false, explorer_pid: None, desktop_pending:false, started: [false; 4] };
         app.reconcile_displays();
         assert_eq!(app.secondary.len(), displays.len());
         let first = app.secondary[0].hwnd;
@@ -1166,60 +1211,210 @@ fn desktop_raised() -> bool {
     }
 }
 
-/// The full-screen window in front, with its rect. `last` is the one found the time before: while a window of
-/// ours is in front (a dock menu takes the focus while it is open, Settings) or none is (between two windows), it
-/// still counts for as long as it is there and full screen. Otherwise right-clicking the dock while it is up over
-/// a full-screen app would end game mode under it, and menu bar and widgets would flash up over the app.
-fn fullscreen_window(last: Option<HWND>) -> Option<(HWND, RECT)> {
-    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+fn visible_frame_rect(h: HWND) -> Option<(RECT, RECT)> {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
     unsafe {
-        let fg = GetForegroundWindow();
-        if fg.0.is_null() || shell::window_pid(fg) == std::process::id() {
-            let h = last.filter(|&h| IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool())?;
-            let mut cloaked = 0u32;
-            let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4);
-            if cloaked != 0 {
-                return None; // on another virtual desktop now
-            }
-            return fullscreen_rect(h).map(|r| (h, r));
+        let mut wr = RECT::default();
+        if GetWindowRect(h, &mut wr).is_err() {
+            return None;
         }
-        fullscreen_rect(fg).map(|r| (fg, r))
+        let mut ef = RECT::default();
+        let frame = if DwmGetWindowAttribute(
+            h,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut ef as *mut RECT as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok()
+            && ef.right > ef.left
+            && ef.bottom > ef.top
+        {
+            ef
+        } else {
+            wr
+        };
+        Some((wr, frame))
     }
 }
 
-/// The window's rect if it is a full-screen app window: no title bar, and not a screenshot overlay or the shell.
-/// The caller compares the rect with a monitor's.
-fn fullscreen_rect(fg: HWND) -> Option<RECT> {
+fn covers_monitor(frame: RECT, mon: RECT) -> bool {
+    frame.left <= mon.left + 2
+        && frame.top <= mon.top + 2
+        && frame.right >= mon.right - 2
+        && frame.bottom >= mon.bottom - 2
+}
+
+fn is_fullscreen_candidate(frame: RECT, mon: RECT, work: RECT, has_caption: bool) -> bool {
+    if !covers_monitor(frame, mon) {
+        return false;
+    }
+    // When no AppBar reserves space on this monitor, a regular maximized window also fills rcMonitor.
+    // Keep the WS_CAPTION guard there; when rcWork != rcMonitor, normal maximized windows stop at rcWork
+    // while borderless/custom-chrome fullscreen apps (Chromium, Electron, Qt) extend over rcMonitor even
+    // if they leave WS_CAPTION set.
+    if work == mon && has_caption {
+        return false;
+    }
+    true
+}
+
+/// Detect a maximized borderless window that sized itself to `work` (width and height)
+/// but anchored its top-left at `mon.top` instead of `work.top` when a top AppBar exists
+/// (e.g. Sunlogin / AweSun `OrayUI`: top overlaps the menu bar and bottom leaves a matching gap).
+fn top_appbar_shifted_rect(frame: RECT, mon: RECT, work: RECT, zoomed: bool, has_caption: bool) -> Option<RECT> {
+    if !zoomed || has_caption || work.top <= mon.top {
+        return None;
+    }
+    let work_w = work.right - work.left;
+    let work_h = work.bottom - work.top;
+    let win_w = frame.right - frame.left;
+    let win_h = frame.bottom - frame.top;
+    let same = |a: i32, b: i32| (a - b).abs() <= 2;
+    if same(frame.left, work.left)
+        && same(frame.top, mon.top)
+        && same(win_w, work_w)
+        && same(win_h, work_h)
+    {
+        Some(work)
+    } else {
+        None
+    }
+}
+
+fn monitor_work_area(h: HWND) -> Option<(RECT, RECT)> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL};
     unsafe {
-        // screenshot / screen tool overlays cover the screen for a moment; hiding for them made dock and bar
-        // blink away on every Win+Shift+S. Tool windows (no taskbar button) are never a game either.
-        if GetWindowLongPtrW(fg, GWL_EXSTYLE) & WS_EX_TOOLWINDOW.0 as isize != 0 {
+        let mon = MonitorFromWindow(h, MONITOR_DEFAULTTONULL);
+        if mon.0.is_null() {
             return None;
+        }
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return None;
+        }
+        Some((mi.rcMonitor, mi.rcWork))
+    }
+}
+
+fn is_ignored_fullscreen_window(h: HWND) -> bool {
+    unsafe {
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+        let app_win = ex & WS_EX_APPWINDOW.0 != 0;
+        let owned = GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid());
+        if !app_win && (ex & WS_EX_TOOLWINDOW.0 != 0 || owned) {
+            return true;
+        }
+        if matches!(
+            class_of(h).as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow"
+        ) {
+            return true;
         }
         const OVERLAYS: [&str; 9] = [
             "ScreenClippingHost.exe", "SnippingTool.exe", "ScreenSketch.exe", "ShareX.exe", "Lightshot.exe",
             "Greenshot.exe", "PowerToys.ScreenRuler.exe", "PowerToys.PowerOCR.exe", "PowerToys.ColorPickerUI.exe",
         ];
-        if shell::exe_name(shell::window_pid(fg)).is_some_and(|n| OVERLAYS.iter().any(|o| shell::eq_ic(o, &n))) {
-            return None;
+        shell::exe_name(shell::window_pid(h)).is_some_and(|n| OVERLAYS.iter().any(|o| shell::eq_ic(o, &n)))
+    }
+}
+
+fn is_fullscreen_window(h: HWND, mon: RECT, work: RECT) -> bool {
+    let Some((_, frame)) = visible_frame_rect(h) else { return false };
+    let has_caption = unsafe { GetWindowLongPtrW(h, GWL_STYLE) & WS_CAPTION.0 as isize == WS_CAPTION.0 as isize };
+    is_fullscreen_candidate(frame, mon, work, has_caption)
+}
+
+/// Find the topmost visible, uncloaked app window on `target_mon`, skipping MacDock's own windows,
+/// tool windows, owned popups and shell overlays. Stops immediately if the desktop is raised (Win+D).
+/// Checking per-monitor Z-order keeps a fullscreen app on the primary monitor covered properly even
+/// when focus moves to another monitor.
+fn topmost_app_on_monitor(target_mon: RECT) -> Option<(HWND, RECT, RECT)> {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    unsafe {
+        let me = std::process::id();
+        let mut h = GetTopWindow(None).unwrap_or_default();
+        while !h.0.is_null() {
+            if IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() {
+                let mut cloaked = 0u32;
+                let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4);
+                if cloaked == 0 && shell::window_pid(h) != me {
+                    let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+                    if is_desktop(h) && ex & WS_EX_TOPMOST.0 as isize != 0 {
+                        return None;
+                    }
+                    if !is_ignored_fullscreen_window(h) {
+                        if let Some((mon, work)) = monitor_work_area(h) {
+                            if mon == target_mon {
+                                return Some((h, mon, work));
+                            }
+                        }
+                    }
+                }
+            }
+            h = GetWindow(h, GW_HWNDNEXT).unwrap_or_default();
         }
-        let mut cls = [0u16; 64];
-        let n = GetClassNameW(fg, &mut cls) as usize;
-        let cls = String::from_utf16_lossy(&cls[..n]);
-        if ["Progman", "WorkerW", "Shell_TrayWnd"].contains(&cls.as_str()) {
-            return None;
+        None
+    }
+}
+
+/// Nudge a maximized borderless window whose top-left ignored the top AppBar (`work.top`) down into `work`.
+fn align_top_appbar_window(h: HWND, mon: RECT, work: RECT) {
+    unsafe {
+        let zoomed = IsZoomed(h).as_bool();
+        if !zoomed || IsHungAppWindow(h).as_bool() {
+            return;
         }
-        // anything with a title bar is not fullscreen, even when it covers the whole screen because no AppBar
-        // space is reserved; a fullscreen app sits exactly on the monitor without one. Not IsZoomed: Chrome and
-        // Edge keep WS_MAXIMIZE when a maximized window goes fullscreen (F11, YouTube), only the caption goes.
-        if GetWindowLongPtrW(fg, GWL_STYLE) & WS_CAPTION.0 as isize == WS_CAPTION.0 as isize {
-            return None;
-        }
-        let mut r = RECT::default();
-        if GetWindowRect(fg, &mut r).is_err() {
-            return None;
-        }
-        Some(r)
+        let has_caption = GetWindowLongPtrW(h, GWL_STYLE) & WS_CAPTION.0 as isize == WS_CAPTION.0 as isize;
+        let Some((wr, frame)) = visible_frame_rect(h) else { return };
+        let Some(target) = top_appbar_shifted_rect(frame, mon, work, zoomed, has_caption) else { return };
+        let left = target.left + (wr.left - frame.left);
+        let top = target.top + (wr.top - frame.top);
+        let width = (target.right - target.left) + ((wr.right - wr.left) - (frame.right - frame.left));
+        let height = (target.bottom - target.top) + ((wr.bottom - wr.top) - (frame.bottom - frame.top));
+        let _ = SetWindowPos(h, HWND::default(), left, top, width, height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    }
+}
+
+#[cfg(test)]
+mod fullscreen_tests {
+    use super::*;
+
+    #[test]
+    fn fullscreen_detection_handles_custom_chrome_and_appbar_work_area() {
+        let mon = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let work = RECT { left: 0, top: 45, right: 2560, bottom: 1440 };
+        // Regular maximized Chrome sits inside work area -> not fullscreen.
+        assert!(!is_fullscreen_candidate(work, mon, work, true));
+        // Sunlogin maximized shifted up to y=0 with height=1395 -> not fullscreen.
+        let sunlogin = RECT { left: 0, top: 0, right: 2560, bottom: 1395 };
+        assert!(!is_fullscreen_candidate(sunlogin, mon, work, false));
+        // Borderless or custom-chrome fullscreen (even with WS_CAPTION still set) covers mon -> fullscreen.
+        assert!(is_fullscreen_candidate(mon, mon, work, true));
+        assert!(is_fullscreen_candidate(mon, mon, work, false));
+        // Slight invisible border overhang or 1px DPI rounding still counts as fullscreen.
+        let overhang = RECT { left: -8, top: -8, right: 2568, bottom: 1448 };
+        assert!(is_fullscreen_candidate(overhang, mon, work, true));
+        // On a secondary monitor with no AppBar (work == mon), a normal titled maximized window is not fullscreen.
+        let sec = RECT { left: 2560, top: 0, right: 4480, bottom: 1080 };
+        assert!(!is_fullscreen_candidate(sec, sec, sec, true));
+        assert!(is_fullscreen_candidate(sec, sec, sec, false));
+    }
+
+    #[test]
+    fn top_appbar_shift_matches_only_misaligned_borderless_maximized_windows() {
+        let mon = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let work = RECT { left: 0, top: 45, right: 2560, bottom: 1440 };
+        let sunlogin = RECT { left: 0, top: 0, right: 2560, bottom: 1395 };
+        assert_eq!(top_appbar_shifted_rect(sunlogin, mon, work, true, false), Some(work));
+        // Already aligned to work -> no adjustment needed.
+        assert_eq!(top_appbar_shifted_rect(work, mon, work, true, false), None);
+        // True fullscreen (height == mon) -> never nudge.
+        assert_eq!(top_appbar_shifted_rect(mon, mon, work, true, false), None);
+        // Non-maximized or titled windows -> never nudge.
+        assert_eq!(top_appbar_shifted_rect(sunlogin, mon, work, false, false), None);
+        assert_eq!(top_appbar_shifted_rect(sunlogin, mon, work, true, true), None);
+        // Monitor without top AppBar -> never nudge.
+        assert_eq!(top_appbar_shifted_rect(mon, mon, mon, true, false), None);
     }
 }
 
@@ -1333,7 +1528,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     let want_switcher = cfg.app_switcher;
     let started = [cfg.menu_bar, want_widgets, want_switcher, cfg.claude_usage_oauth];
     let home=display::dock_monitor(config::DockEdge::parse(&cfg.dock_position));
-    let mut app = App { dock: Dock::new(hwnd, cfg, home), secondary: Vec::new(), genie, bar, fly: None, win: None, win_widgets: false, fullscreen: false, fs_window: None, bar_away: false, explorer_pid: taskbar::explorer_pid(), desktop_pending:false, started };
+    let mut app = App { dock: Dock::new(hwnd, cfg, home), secondary: Vec::new(), genie, bar, fly: None, win: None, win_widgets: false, fullscreen: false, bar_away: false, explorer_pid: taskbar::explorer_pid(), desktop_pending:false, started };
     app.apply_genie_timing();
     if app.dock.config().launchpad_style == "classic" {
         flyout::warm_backdrop(); // only the full-screen Launchpad draws over it (~8 MB at 1080p)
@@ -1378,7 +1573,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     if let Some(g) = app.genie.as_mut() {
         g.start();
     }
-    let hooks: Vec<HWINEVENTHOOK> = [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MINIMIZESTART]
+    let hooks: Vec<HWINEVENTHOOK> = [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_OBJECT_LOCATIONCHANGE]
         .iter()
         .map(|&e| unsafe { SetWinEventHook(e, e, None, Some(on_win_event), 0, 0, WINEVENT_SKIPOWNPROCESS) })
         .collect();

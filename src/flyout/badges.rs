@@ -6,8 +6,11 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 
+use windows::core::HSTRING;
 use windows::core::{s, w};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+use windows::Win32::UI::Shell::{ApplicationActivationManager, IApplicationActivationManager};
 
 /// 括号前缀是通用格式。无空格、方括号和中文全角形式只对聊天客户端开放，
 /// 避免把普通文档名、项目编号、年份误报为消息。
@@ -62,6 +65,25 @@ type Step = unsafe extern "C" fn(*mut c_void) -> c_int;
 type Finalize = unsafe extern "C" fn(*mut c_void) -> c_int;
 type ColText = unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char;
 type ColI64 = unsafe extern "C" fn(*mut c_void, c_int) -> i64;
+#[cfg(not(test))]
+type BindText = unsafe extern "C" fn(*mut c_void, c_int, *const c_char, c_int, *mut c_void) -> c_int;
+
+// winsqlite3.dll ships with Windows; loaded at run time so the build needs no import library.
+static DLL: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+fn sqlite_lib() -> windows::Win32::Foundation::HMODULE {
+    windows::Win32::Foundation::HMODULE(*DLL.get_or_init(|| unsafe {
+        LoadLibraryExW(w!("winsqlite3.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).map_or(0, |m| m.0 as isize)
+    }) as _)
+}
+macro_rules! f {
+    ($lib:expr, $name:expr, $t:ty) => {
+        match GetProcAddress($lib, $name) {
+            // Callers wrap the whole lookup in an unsafe block.
+            Some(p) => std::mem::transmute::<unsafe extern "system" fn() -> isize, $t>(p),
+            None => return Default::default(),
+        }
+    };
+}
 
 /// App id (AUMID) and arrival time (FILETIME UTC) of every toast in the Action Center.
 /// winsqlite3.dll ships with Windows; loaded at run time so the build needs no import library.
@@ -109,29 +131,18 @@ fn read_rows(details: bool) -> Option<Vec<Notice>> {
         return None;
     }
     unsafe {
-        static DLL: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
-        let lib = windows::Win32::Foundation::HMODULE(*DLL.get_or_init(|| {
-            LoadLibraryExW(w!("winsqlite3.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).map_or(0, |m| m.0 as isize)
-        }) as _);
+        let lib = sqlite_lib();
         if lib.is_invalid() {
             return None;
         }
-        macro_rules! f {
-            ($name:expr, $t:ty) => {
-                match GetProcAddress(lib, $name) {
-                    Some(p) => std::mem::transmute::<unsafe extern "system" fn() -> isize, $t>(p),
-                    None => return None,
-                }
-            };
-        }
-        let open: Open = f!(s!("sqlite3_open_v2"), Open);
-        let close: Close = f!(s!("sqlite3_close"), Close);
-        let busy: Busy = f!(s!("sqlite3_busy_timeout"), Busy);
-        let prepare: Prepare = f!(s!("sqlite3_prepare_v2"), Prepare);
-        let step: Step = f!(s!("sqlite3_step"), Step);
-        let finalize: Finalize = f!(s!("sqlite3_finalize"), Finalize);
-        let col_text: ColText = f!(s!("sqlite3_column_text"), ColText);
-        let col_i64: ColI64 = f!(s!("sqlite3_column_int64"), ColI64);
+        let open: Open = f!(lib, s!("sqlite3_open_v2"), Open);
+        let close: Close = f!(lib, s!("sqlite3_close"), Close);
+        let busy: Busy = f!(lib, s!("sqlite3_busy_timeout"), Busy);
+        let prepare: Prepare = f!(lib, s!("sqlite3_prepare_v2"), Prepare);
+        let step: Step = f!(lib, s!("sqlite3_step"), Step);
+        let finalize: Finalize = f!(lib, s!("sqlite3_finalize"), Finalize);
+        let col_text: ColText = f!(lib, s!("sqlite3_column_text"), ColText);
+        let col_i64: ColI64 = f!(lib, s!("sqlite3_column_int64"), ColI64);
 
         let Ok(path) = CString::new(db_path) else { return None };
         let mut db = std::ptr::null_mut();
@@ -144,7 +155,7 @@ fn read_rows(details: bool) -> Option<Vec<Notice>> {
         busy(db, 200);
         let fields = if details { ", substr(cast(n.Payload as text),1,16384)" } else { "" };
         let tail = if details { " order by n.ArrivalTime desc limit 60" } else { "" };
-        let sql=CString::new(format!("select h.PrimaryId,n.ArrivalTime{fields} from Notification n join NotificationHandler h on h.RecordId=n.HandlerId where n.Type='toast'{tail}")).unwrap();
+        let sql=CString::new(format!("select n.Id,h.PrimaryId,n.ArrivalTime,n.Tag,n.\"Group\"{fields} from Notification n join NotificationHandler h on h.RecordId=n.HandlerId where n.Type='toast'{tail}")).unwrap();
         let mut st = std::ptr::null_mut();
         let mut status = -1;
         if prepare(db, sql.as_ptr(), -1, &mut st, std::ptr::null_mut()) == 0 {
@@ -153,13 +164,35 @@ fn read_rows(details: bool) -> Option<Vec<Notice>> {
                 if status != 100 {
                     break;
                 }
-                let t = col_text(st, 0);
+                let t = col_text(st, 1);
                 if !t.is_null() {
                     let app = CStr::from_ptr(t).to_string_lossy().into_owned();
-                    let payload = if details { col_text(st, 2) } else { std::ptr::null() };
+                    let tag_ptr = col_text(st, 3);
+                    let tag = if tag_ptr.is_null() {
+                        String::new()
+                    } else {
+                        CStr::from_ptr(tag_ptr).to_string_lossy().into_owned()
+                    };
+                    let group_ptr = col_text(st, 4);
+                    let toast_group = if group_ptr.is_null() {
+                        String::new()
+                    } else {
+                        CStr::from_ptr(group_ptr).to_string_lossy().into_owned()
+                    };
+                    let payload = if details { col_text(st, 5) } else { std::ptr::null() };
                     let lines =
                         if payload.is_null() { vec![] } else { text_nodes(&CStr::from_ptr(payload).to_string_lossy()) };
-                    list.push(Notice { group: 0, app, at: col_i64(st, 1), lines, icon: None });
+                    list.push(Notice {
+                        group: 0,
+                        app: app.clone(),
+                        aumid: app,
+                        toast_id: col_i64(st, 0),
+                        at: col_i64(st, 2),
+                        tag,
+                        toast_group,
+                        lines,
+                        icon: None,
+                    });
                 }
             }
             finalize(st);
@@ -174,12 +207,335 @@ fn read_rows(details: bool) -> Option<Vec<Notice>> {
 
 // ---------- when each app was last looked at, so toasts already seen don't keep a badge up
 
+/// Delete every toast from the Action Center's database, as its "clear all" does.
+/// Busy retries ride on the write lock the system notification service shares in WAL mode.
+#[cfg(not(test))]
+fn run_delete(sql: &str, bind: Option<&str>) -> bool {
+    let db_path = format!(
+        "{}\\Microsoft\\Windows\\Notifications\\wpndatabase.db",
+        std::env::var("LOCALAPPDATA").unwrap_or_default()
+    );
+    if !std::path::Path::new(&db_path).exists() {
+        return true;
+    }
+    unsafe {
+        let lib = sqlite_lib();
+        if lib.is_invalid() {
+            return false;
+        }
+        let open: Open = f!(lib, s!("sqlite3_open_v2"), Open);
+        let close: Close = f!(lib, s!("sqlite3_close"), Close);
+        let busy: Busy = f!(lib, s!("sqlite3_busy_timeout"), Busy);
+        let prepare: Prepare = f!(lib, s!("sqlite3_prepare_v2"), Prepare);
+        #[cfg(not(test))]
+        let bind_text: BindText = f!(lib, s!("sqlite3_bind_text"), BindText);
+        let step: Step = f!(lib, s!("sqlite3_step"), Step);
+        let finalize: Finalize = f!(lib, s!("sqlite3_finalize"), Finalize);
+
+        let Ok(path) = CString::new(db_path) else { return false };
+        let mut db = std::ptr::null_mut();
+        if open(path.as_ptr(), &mut db, 2 /* READWRITE */, std::ptr::null()) != 0 {
+            if !db.is_null() {
+                close(db);
+            }
+            return false;
+        }
+        busy(db, 2000);
+        let Ok(sql) = CString::new(sql) else {
+            close(db);
+            return false;
+        };
+        let value = match bind.map(CString::new) {
+            Some(Ok(value)) => Some(value),
+            Some(Err(_)) => {
+                close(db);
+                return false;
+            }
+            None => None,
+        };
+        for attempt in 0..3 {
+            let mut st = std::ptr::null_mut();
+            if prepare(db, sql.as_ptr(), -1, &mut st, std::ptr::null_mut()) != 0 {
+                break;
+            }
+            if let Some(v) = &value {
+                #[cfg(not(test))]
+                if bind_text(st, 1, v.as_ptr(), -1, std::ptr::null_mut()) != 0 {
+                    finalize(st);
+                    break;
+                }
+            }
+            match step(st) {
+                101 => {
+                    finalize(st);
+                    close(db);
+                    return true;
+                }
+                // SQLITE_BUSY: the service is writing this instant; retry shortly.
+                5 if attempt < 2 => std::thread::sleep(std::time::Duration::from_millis(120)),
+                _ => break,
+            }
+            finalize(st);
+        }
+        close(db);
+        false
+    }
+}
+
+struct ToastTarget {
+    id: i64,
+    aumid: String,
+    tag: String,
+    group: String,
+}
+
+#[cfg(not(test))]
+fn platform_history() -> Option<windows::UI::Notifications::ToastNotificationHistory> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    windows::UI::Notifications::ToastNotificationManager::History().ok()
+}
+
+/// Ask the Windows notification platform to remove these toasts so Win+N drops
+/// them as well as MacDock's own list. Untagged toasts cannot be removed one by
+/// one through WinRT, so those fall back to clearing that app's whole history.
+#[cfg(not(test))]
+fn remove_platform_toasts(targets: &[ToastTarget]) -> (bool, Vec<String>) {
+    if targets.is_empty() {
+        return (true, Vec::new());
+    }
+    let Some(history) = platform_history() else { return (false, Vec::new()) };
+    let mut ok = true;
+    let mut cleared: Vec<String> = Vec::new();
+    for target in targets {
+        if !target.tag.is_empty() && !target.group.is_empty() {
+            let removed = history.RemoveGroupedTagWithId(
+                &HSTRING::from(target.tag.as_str()),
+                &HSTRING::from(target.group.as_str()),
+                &HSTRING::from(target.aumid.as_str()),
+            );
+            if removed.is_ok() {
+                continue;
+            }
+        }
+        if cleared.iter().any(|a| a.eq_ignore_ascii_case(&target.aumid)) {
+            continue;
+        }
+        if history.ClearWithId(&HSTRING::from(target.aumid.as_str())).is_ok() {
+            cleared.push(target.aumid.clone());
+        } else {
+            ok = false;
+        }
+    }
+    (ok, cleared)
+}
+
+#[cfg(test)]
+fn remove_platform_toasts(targets: &[ToastTarget]) -> (bool, Vec<String>) {
+    for target in targets {
+        let _ = (&target.aumid, &target.tag, &target.group);
+    }
+    (true, Vec::new())
+}
+
+#[cfg(not(test))]
+fn clear_platform_app(aumid: &str) -> bool {
+    let Some(history) = platform_history() else { return false };
+    history.ClearWithId(&HSTRING::from(aumid)).is_ok()
+}
+
+#[cfg(not(test))]
+fn delete_toasts_matching(aumid: Option<&str>) -> bool {
+    let platform_ok = if let Some(aumid) = aumid {
+        clear_platform_app(aumid)
+    } else {
+        let Some(rows) = read_rows(false) else { return false };
+        let targets: Vec<ToastTarget> = rows
+            .into_iter()
+            .map(|n| ToastTarget { id: n.toast_id, aumid: n.aumid, tag: n.tag, group: n.toast_group })
+            .collect();
+        remove_platform_toasts(&targets).0
+    };
+    let sql = if aumid.is_some() {
+        "DELETE FROM Notification WHERE Type='toast' AND HandlerId IN (SELECT RecordId FROM NotificationHandler WHERE PrimaryId=?)"
+    } else {
+        "DELETE FROM Notification WHERE Type='toast'"
+    };
+    let db_ok = run_delete(sql, aumid);
+    platform_ok && db_ok
+}
+
+#[cfg(not(test))]
+fn delete_toasts_by_ids(ids: &[i64]) -> bool {
+    if ids.is_empty() {
+        return true;
+    }
+    let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+    run_delete(&format!("DELETE FROM Notification WHERE Type='toast' AND Id IN ({list})"), None)
+}
+
+#[cfg(test)]
+fn delete_toasts_matching(_: Option<&str>) -> bool {
+    true
+}
+
+#[cfg(test)]
+fn delete_toasts_by_ids(_: &[i64]) -> bool {
+    true
+}
+
+/// Resolve a notification's AUMID to a launchable target. Native desktop apps
+/// appear in AppsFolder by short name (e.g. "Chrome"), while packaged apps use
+/// their full AUMID; both are launched through ShellExecute on shell:AppsFolder\<id>.
+fn launch_target(aumid: &str) -> Option<String> {
+    if aumid.is_empty() || aumid.contains(['/', '\\', ':']) {
+        return None;
+    }
+    let spec = format!(r"shell:AppsFolder\{aumid}");
+    let target = if aumid.contains('!') {
+        spec.clone()
+    } else {
+        crate::launcher::catalog::registered_apps()
+            .into_iter()
+            .find(|(_, s)| s.eq_ignore_ascii_case(&spec))
+            .map(|(_, s)| s)
+            .unwrap_or(spec)
+    };
+    Some(target)
+}
+
+fn short_aumid(aumid: &str) -> &str {
+    aumid.rsplit_once('!').map_or(aumid, |(_, tail)| tail)
+}
+
+fn aumid_matches(left: &str, right: &str) -> bool {
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    if left.eq_ignore_ascii_case(right) {
+        return true;
+    }
+    match (left.split_once('!'), right.split_once('!')) {
+        (Some((package, _)), None) => package.eq_ignore_ascii_case(right),
+        (None, Some((package, _))) => package.eq_ignore_ascii_case(left),
+        _ => false,
+    }
+}
+
+/// Focus an already-open window belonging to this app; returns true only if a
+/// live window was actually matched and raised.
+fn focus_open_app(aumid: &str, name: &str) -> bool {
+    if aumid.is_empty() {
+        return false;
+    }
+    let wins = crate::shell::Shell::default().app_windows();
+    let fallback = if aumid.contains('!') { "" } else { short_aumid(aumid).rsplit(['\\', '.']).next().unwrap_or("") };
+    let label = if name.is_empty() { fallback } else { name };
+    let key = |w: &crate::shell::AppWindow| {
+        w.window_aumid.as_deref().is_some_and(|id| aumid_matches(id, aumid))
+            || w.aumid.as_deref().is_some_and(|id| aumid_matches(id, aumid))
+            || (!fallback.is_empty()
+                && w.exe.as_deref().is_some_and(|exe| {
+                    let stem = std::path::Path::new(exe).file_stem().map(|s| s.to_string_lossy().into_owned());
+                    stem.as_deref().is_some_and(|stem| {
+                        stem.eq_ignore_ascii_case(fallback) || (!label.is_empty() && stem.eq_ignore_ascii_case(label))
+                    })
+                }))
+    };
+    let Some(h) = wins.iter().find(|w| key(w)).map(|w| w.hwnd) else { return false };
+    crate::shell::activate(h);
+    true
+}
+
+fn activate_packaged(aumid: &str) -> bool {
+    if !aumid.contains('!') {
+        return false;
+    }
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let Ok(mgr) = CoCreateInstance::<_, IApplicationActivationManager>(
+            &ApplicationActivationManager,
+            None,
+            CLSCTX_LOCAL_SERVER,
+        ) else {
+            return false;
+        };
+        mgr.ActivateApplication(&HSTRING::from(aumid), None, windows::Win32::UI::Shell::ACTIVATEOPTIONS::default())
+            .is_ok()
+    }
+}
+
+#[test]
+fn notification_aumid_matching_handles_packaged_and_desktop_ids() {
+    assert!(aumid_matches("QQ", "QQ"));
+    assert!(aumid_matches("qq", "QQ"));
+    assert!(aumid_matches("Microsoft.ScreenSketch_8wekyb3d8bbwe!App", "microsoft.screensketch_8wekyb3d8bbwe!app"));
+    assert!(aumid_matches("Microsoft.ScreenSketch_8wekyb3d8bbwe", "Microsoft.ScreenSketch_8wekyb3d8bbwe!App"));
+    assert!(!aumid_matches("Microsoft.ScreenSketch_8wekyb3d8bbwe!App", "Other_8wekyb3d8bbwe!App"));
+    assert!(!aumid_matches("QQ", "Microsoft.ScreenSketch_8wekyb3d8bbwe!App"));
+    assert!(!aumid_matches("", "QQ"));
+}
+
+/// Expanded card is 148 DIP vs 84 collapsed; plus 8 DIP gap between cards.
+const ROW_H: f32 = 92.;
+const ROW_OPEN_EXTRA: f32 = 64.;
+const HEADER_H: f32 = 50.;
+const FOOTER_H: f32 = 32.;
+
+fn page_capacity(visible: &[(usize, usize, bool)], first: usize, expanded: Option<usize>, budget: f32) -> usize {
+    let mut used = 0.;
+    let mut count = 0;
+    for &(i, _, _) in visible.iter().skip(first) {
+        let need = ROW_H + if expanded == Some(i) { ROW_OPEN_EXTRA } else { 0. };
+        if used + need > budget && count > 0 {
+            break;
+        }
+        used += need;
+        count += 1;
+    }
+    count
+}
+
+fn first_for_expanded(visible: &[(usize, usize, bool)], target: usize, budget: f32) -> usize {
+    let Some(idx) = visible.iter().position(|row| row.0 == target) else { return 0 };
+    let mut used = ROW_H + ROW_OPEN_EXTRA;
+    let mut first = idx;
+    while first > 0 {
+        let need = ROW_H + if visible[first - 1].0 == target { ROW_OPEN_EXTRA } else { 0. };
+        if used + need > budget {
+            break;
+        }
+        used += need;
+        first -= 1;
+    }
+    first
+}
+
+fn max_first(visible: &[(usize, usize, bool)], expanded: Option<usize>, budget: f32) -> usize {
+    let target = expanded.and_then(|expanded| visible.iter().position(|row| row.0 == expanded));
+    let limit = target.unwrap_or(visible.len().saturating_sub(1));
+    let mut first = 0;
+    while first < limit {
+        let cap = page_capacity(visible, first, expanded, budget);
+        if cap == 0 || first + cap >= visible.len() {
+            break;
+        }
+        first += 1;
+    }
+    first
+}
+
 // Read the toast text only while the notification panel is open. No links,
 // images, markup, or commands from a notification are executed or persisted.
 #[derive(Default)]
 struct Notice {
     group: usize,
     app: String,
+    aumid: String,
+    toast_id: i64,
+    tag: String,
+    toast_group: String,
     at: i64,
     lines: Vec<String>,
     icon: Option<std::sync::Arc<tiny_skia::Pixmap>>,
@@ -224,22 +580,22 @@ struct StackMotion {
 pub struct Center {
     stacks: StackMotion,
     swipe: Option<(u32, f32, f32)>,
-    dismissed: Vec<(i64, String)>,
     skip_click: bool,
     rows: Vec<Notice>,
-    rx: Option<std::sync::mpsc::Receiver<Option<Vec<Notice>>>>,
+    rx: Option<std::sync::mpsc::Receiver<(bool, bool, Vec<Notice>)>>,
     refreshed: std::time::Instant,
     hwnd: isize,
     first: usize,
     expanded: Option<usize>,
-    hidden: bool,
     failed: bool,
+    clear_failed: bool,
+    work_h: f32,
+    pending_clear: Option<String>,
 }
 impl Center {
     pub fn new() -> Self {
         Self {
             swipe: None,
-            dismissed: vec![],
             skip_click: false,
             stacks: StackMotion::default(),
             rows: vec![],
@@ -248,9 +604,20 @@ impl Center {
             hwnd: 0,
             first: 0,
             expanded: None,
-            hidden: false,
             failed: false,
+            clear_failed: false,
+            work_h: 540.,
+            pending_clear: None,
         }
+    }
+    fn budget(&self) -> f32 {
+        let half = (self.work_h * 0.5).clamp(280., 540.);
+        (half - HEADER_H - FOOTER_H).max(ROW_H * 2.)
+    }
+    fn clamp_first(&mut self) {
+        let visible = self.visible_rows();
+        let max = max_first(&visible, self.expanded, self.budget());
+        self.first = self.first.min(max);
     }
     // Group by the original application ID, even if friendly names collide.
     fn visible_rows(&self) -> Vec<(usize, usize, bool)> {
@@ -275,44 +642,88 @@ impl Center {
         self.stacks.transition = crate::flyout::motion().then(|| (std::time::Instant::now(), group, opening));
         self.expanded = None;
         let head = self.visible_rows().iter().position(|r| r.0 == i).unwrap_or(0);
-        self.first = if opening { head.min(self.visible_rows().len().saturating_sub(5)) } else { self.first.min(head) };
+        if opening {
+            self.first = head.min(max_first(&self.visible_rows(), None, self.budget()));
+        } else {
+            self.first = self.first.min(head);
+            self.clamp_first();
+        }
     }
     fn dismiss(&mut self, id: u32) {
         let i = match id {
             1000..=1999 => id - 1000,
+            2000..=2999 => id - 2000,
             10..=999 => id - 10,
             _ => return,
         } as usize;
-        if i >= self.rows.len() {
+        let Some(n) = self.rows.get(i) else {
+            return;
+        };
+        let group = n.group;
+        let target = |row: &Notice| ToastTarget {
+            id: row.toast_id,
+            aumid: row.aumid.clone(),
+            tag: row.tag.clone(),
+            group: row.toast_group.clone(),
+        };
+        let targets: Vec<ToastTarget> = if self.stacks.open != Some(group) {
+            self.rows.iter().filter(|row| row.group == group).map(target).collect()
+        } else {
+            vec![target(n)]
+        };
+        let (platform_ok, cleared_apps) = remove_platform_toasts(&targets);
+        if !platform_ok {
             return;
         }
-        let n = self.rows.remove(i);
-        if self.dismissed.len() >= 128 {
-            self.dismissed.remove(0);
+        let mut ids: Vec<i64> = targets.iter().map(|t| t.id).collect();
+        for row in &self.rows {
+            if cleared_apps.iter().any(|a| a.eq_ignore_ascii_case(&row.aumid)) && !ids.contains(&row.toast_id) {
+                ids.push(row.toast_id);
+            }
         }
-        self.dismissed.push((n.at, n.app));
+        if !delete_toasts_by_ids(&ids) {
+            return;
+        }
+        self.rows.retain(|row| !ids.contains(&row.toast_id));
         self.stacks = StackMotion::default();
         self.expanded = None;
-        self.first = self.first.min(self.visible_rows().len().saturating_sub(5));
-        self.hidden = self.rows.is_empty();
+        self.clamp_first();
     }
     fn refresh(&mut self) {
+        self.load(false);
+    }
+    // "Clear all": drop every toast from the Action Center database, then reload.
+    fn clear_all(&mut self) {
+        self.rows.clear();
+        self.first = 0;
+        self.expanded = None;
+        self.stacks = StackMotion::default();
+        self.load(true);
+    }
+    fn load(&mut self, clear: bool) {
         if self.rx.is_some() {
             return;
         }
+        let (area, _) = crate::display::cursor_work_area();
+        self.work_h = (area.bottom - area.top) as f32;
         let (tx, rx) = std::sync::mpsc::channel();
         let h = self.hwnd;
         self.failed = false;
-        self.hidden = false;
+        self.clear_failed = false;
         self.refreshed = std::time::Instant::now();
+        let clear_aumid = if clear { None } else { self.pending_clear.take() };
         if std::thread::Builder::new()
             .name("notification-panel".into())
             .spawn(move || {
-                let mut rows = read_rows(true);
-                if let Some(rows) = rows.as_mut() {
-                    decorate(rows);
-                }
-                if tx.send(rows).is_ok()
+                let ok =
+                    if clear || clear_aumid.is_some() { delete_toasts_matching(clear_aumid.as_deref()) } else { true };
+                let rows = if let Some(mut rows) = read_rows(true) {
+                    decorate(&mut rows);
+                    Some(rows)
+                } else {
+                    None
+                };
+                if tx.send((rows.is_some(), ok, rows.unwrap_or_default())).is_ok()
                     && crate::shell::window_pid(windows::Win32::Foundation::HWND(h as _)) == std::process::id()
                 {
                     unsafe {
@@ -339,6 +750,8 @@ impl crate::flyout::Content for Center {
     }
     fn opened(&mut self, h: isize) {
         self.hwnd = h;
+        let (area, _) = crate::display::cursor_work_area();
+        self.work_h = (area.bottom - area.top) as f32;
         self.refresh();
     }
     fn period_ms(&self) -> u32 {
@@ -351,7 +764,7 @@ impl crate::flyout::Content for Center {
         if let Some((start, _, _)) = self.stacks.transition {
             if start.elapsed().as_millis() >= 210 {
                 self.stacks.transition = None;
-                self.first = self.first.min(self.visible_rows().len().saturating_sub(5));
+                self.clamp_first();
             }
             return;
         }
@@ -363,7 +776,6 @@ impl crate::flyout::Content for Center {
         if self.swipe.is_none()
             && self.stacks.open.is_none()
             && self.refreshed.elapsed().as_secs() >= 14
-            && !self.hidden
             && self.first == 0
             && self.expanded.is_none()
         {
@@ -372,19 +784,21 @@ impl crate::flyout::Content for Center {
     }
     fn data(&mut self) {
         match self.rx.as_ref().map(|rx| rx.try_recv()) {
-            Some(Ok(Some(mut rows))) => {
-                self.failed = false;
-                rows.retain(|n| !self.dismissed.iter().any(|(t, a)| *t == n.at && *a == n.app));
-                self.dismissed.retain(|(t, _)| *t > now_filetime() - 864000000000);
+            Some(Ok((read_ok, ok, rows))) => {
+                self.failed = !read_ok;
+                self.clear_failed = !ok;
                 self.swipe = None;
-                self.rows = rows;
-                self.stacks = StackMotion::default();
-                self.first = 0;
-                self.expanded = None;
+                if read_ok {
+                    self.rows = rows;
+                    self.stacks = StackMotion::default();
+                    self.first = 0;
+                    self.expanded = None;
+                }
                 self.rx = None;
+                self.clamp_first();
             }
             // 数据库忙与真正的空列表不同，保留最后一次成功读取的通知和展开状态。
-            Some(Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
                 self.rx = None;
                 self.failed = true;
             }
@@ -393,8 +807,9 @@ impl crate::flyout::Content for Center {
     }
     fn wheel(&mut self, d: i32) {
         self.stacks.transition = None;
-        self.first =
-            self.first.saturating_add_signed(-(d.signum() as isize)).min(self.visible_rows().len().saturating_sub(5));
+        let visible = self.visible_rows();
+        let max = max_first(&visible, self.expanded, self.budget());
+        self.first = self.first.saturating_add_signed(-(d.signum() as isize)).min(max);
         self.expanded = None;
     }
     fn press(&mut self, id: u32, x: f32) {
@@ -422,25 +837,47 @@ impl crate::flyout::Content for Center {
             return crate::flyout::Cmd::None;
         }
         match id {
-            1 => {
-                self.dismissed.clear();
-                self.refresh();
-            }
+            1 => self.refresh(),
             2 => return crate::flyout::Cmd::Close,
-            3 => {
-                self.stacks = StackMotion::default();
+            3 => self.clear_all(),
+            4 => self.wheel(120),
+            5 => self.wheel(-120),
+            2000..=2999 => {
+                let i = (id - 2000) as usize;
+                let Some(n) = self.rows.get(i) else { return crate::flyout::Cmd::None };
+                let aumid = n.aumid.clone();
+                let started = if focus_open_app(&aumid, &n.app) {
+                    true
+                } else {
+                    let Some(target) = launch_target(&aumid) else { return crate::flyout::Cmd::None };
+                    if !target.is_empty() {
+                        crate::shell::launch_ok(&target)
+                    } else {
+                        activate_packaged(&aumid)
+                    }
+                };
+                if !started {
+                    return crate::flyout::Cmd::None;
+                }
+                self.pending_clear = Some(aumid);
                 self.rows.clear();
                 self.first = 0;
                 self.expanded = None;
-                self.rx = None;
-                self.hidden = true;
+                self.stacks = StackMotion::default();
+                self.load(false);
+                return crate::flyout::Cmd::Close;
             }
-            4 => self.wheel(120),
-            5 => self.wheel(-120),
-            1000.. => self.toggle((id - 1000) as usize),
-            10.. => {
+            1000..=1999 => self.toggle((id - 1000) as usize),
+            10..=999 => {
                 let i = (id - 10) as usize;
-                self.expanded = if self.expanded == Some(i) { None } else { Some(i) };
+                self.expanded = if self.expanded == Some(i) {
+                    None
+                } else {
+                    let visible = self.visible_rows();
+                    self.first = first_for_expanded(&visible, i, self.budget());
+                    Some(i)
+                };
+                self.clamp_first();
             }
             _ => {}
         }
@@ -460,9 +897,9 @@ impl crate::flyout::Content for Center {
         let hover = ui.hit(3, w - 113., 1., 72., 32.);
         ui.inset(w - 113., 1., 72., 32., false, hover);
         ui.smooth_label_mid(
-            w - 77. - ui.smooth_label_width("收起全部", 13.) / 2.,
+            w - 77. - ui.smooth_label_width("全部清除", 13.) / 2.,
             17.,
-            "收起全部",
+            "全部清除",
             13.,
             ink(245),
             None,
@@ -471,10 +908,10 @@ impl crate::flyout::Content for Center {
         if self.rows.is_empty() {
             let label = if self.failed {
                 "读取失败，请重试"
+            } else if self.clear_failed {
+                "清除失败，请重试"
             } else if self.rx.is_some() {
                 "正在读取…"
-            } else if self.hidden {
-                "已收起，点击刷新重新显示"
             } else {
                 "暂无可显示的通知"
             };
@@ -484,8 +921,10 @@ impl crate::flyout::Content for Center {
         let now = now_filetime();
         let mut y = 50.;
         let visible = self.visible_rows();
-        let first = self.first.min(visible.len().saturating_sub(5));
-        for &(i, count, child) in visible.iter().skip(first).take(5) {
+        let first = self.first.min(max_first(&visible, self.expanded, self.budget()));
+        let take = page_capacity(&visible, first, self.expanded, self.budget()).max(1);
+        let last = (first + take).min(visible.len());
+        for &(i, count, child) in visible.iter().skip(first).take(take) {
             let n = &self.rows[i];
             let unfolded = self.stacks.open == Some(n.group);
             if child {
@@ -522,12 +961,12 @@ impl crate::flyout::Content for Center {
             };
             let dx = self
                 .swipe
-                .filter(|(key, _, _)| *key == 10 + i as u32 || *key == 1000 + i as u32)
+                .filter(|(key, _, _)| *key == 10 + i as u32 || *key == 1000 + i as u32 || *key == 2000 + i as u32)
                 .map_or(0., |s| s.2 * w);
             if dx > 4. {
                 ui.fill(w - dx, y + 2., dx, h - 4., 18., (242, 66, 69, 218));
                 if dx > 48. {
-                    ui.text_mid(w - dx * 0.5 - 13., y + h / 2., "收起", 13., 600, ink(255), 38.);
+                    ui.text_mid(w - dx * 0.5 - 13., y + h / 2., "删除", 13., 600, ink(255), 38.);
                 }
             }
             ui.swipe_card(y, h, dx, |ui| {
@@ -607,6 +1046,10 @@ impl crate::flyout::Content for Center {
                 } else {
                     ui.smooth_label_mid(63., y + 62., &detail, 13., ink(210), Some(w - 78.));
                 }
+                let icon_hit = ui.hit(2000 + i as u32, 0., y + 10., 64., 64.);
+                if icon_hit {
+                    ui.inset(0., y + 10., 64., 64., true, true);
+                }
             });
             y += h + 8.;
         }
@@ -618,7 +1061,7 @@ impl crate::flyout::Content for Center {
         ui.text_mid(
             8.,
             y + 14.,
-            &format!("{} – {}  /  {}", first + 1, (first + 5).min(visible.len()), visible.len()),
+            &format!("{} – {}  /  {}", first + 1, last, visible.len()),
             12.,
             400,
             ink(178),
@@ -632,54 +1075,119 @@ fn notification_stacks_preserve_identity_and_order() {
     use crate::flyout::Content;
     let mut c = Center::new();
     for group in [0, 1, 0, 2, 1, 0] {
-        c.rows.push(Notice { group, app: "same".into(), at: 0, lines: vec![], icon: None });
+        c.rows.push(Notice {
+            group,
+            app: "same".into(),
+            aumid: String::new(),
+            toast_id: 0,
+            tag: String::new(),
+            toast_group: String::new(),
+            at: 0,
+            lines: vec![],
+            icon: None,
+        });
     }
     assert_eq!(c.visible_rows(), vec![(0, 3, false), (1, 2, false), (3, 1, false)]);
     c.click(1000, 0.);
     assert_eq!(c.visible_rows().iter().map(|r| r.0).collect::<Vec<_>>(), [0, 2, 5, 1, 3]);
     c.click(1000, 0.);
+    c.stacks.transition = None;
     c.wheel(120);
     assert_eq!(c.visible_rows().len(), 3);
     assert!(!c.animating());
 }
 #[test]
-fn notification_read_failure_preserves_cards_but_a_confirmed_empty_result_clears_them() {
+fn notification_read_failure_and_clear_failure_keeps_retryable_state() {
     use crate::flyout::Content;
     let mut c = Center::new();
-    c.rows.push(Notice { group: 0, app: "QQ".into(), at: 1, lines: vec![], icon: None });
+    c.rows.push(Notice {
+        group: 0,
+        app: "QQ".into(),
+        aumid: String::new(),
+        toast_id: 0,
+        tag: String::new(),
+        toast_group: String::new(),
+        at: 1,
+        lines: vec![],
+        icon: None,
+    });
     c.expanded = Some(0);
     let (tx, rx) = std::sync::mpsc::channel();
     c.rx = Some(rx);
-    tx.send(None).unwrap();
+    tx.send((false, true, Vec::new())).unwrap();
     c.data();
-    assert!(c.failed && c.rx.is_none() && c.expanded == Some(0));
-    assert_eq!(c.rows.len(), 1);
+    assert!(c.failed && c.rx.is_none() && c.expanded == Some(0) && c.rows.len() == 1);
     let (tx, rx) = std::sync::mpsc::channel();
     c.rx = Some(rx);
     c.tick();
     assert!(c.rx.is_some() && c.rows.len() == 1);
-    tx.send(Some(Vec::new())).unwrap();
+    tx.send((true, true, Vec::new())).unwrap();
     c.tick();
     assert!(!c.failed && c.rx.is_none() && c.rows.is_empty() && c.expanded.is_none());
 }
 
 #[test]
-fn swipe_only_hides_one_local_card() {
+fn notification_page_capacity_and_expansion_keep_rows_visible() {
+    let visible: Vec<(usize, usize, bool)> = (0..10).map(|i| (i, 1, false)).collect();
+    let budget = ROW_H * 4.;
+    assert_eq!(page_capacity(&visible, 0, None, budget), 4);
+    assert_eq!(max_first(&visible, None, budget), 6);
+    assert_eq!(first_for_expanded(&visible, 6, budget), 4);
+    assert_eq!(page_capacity(&visible, 4, Some(6), budget), 3);
+    assert_eq!(max_first(&visible, Some(6), budget), 6);
+    assert!(page_capacity(&visible, 6, Some(6), budget) >= 1);
+}
+
+#[test]
+fn swipe_deletes_only_the_swiped_toast() {
     use crate::flyout::Content;
     let mut c = Center::new();
-    for at in [1, 2] {
-        c.rows.push(Notice { group: 0, app: "日历".into(), at, lines: vec![], icon: None });
+    for (toast_id, at) in [(1, 1), (2, 2)] {
+        c.rows.push(Notice {
+            group: toast_id as usize,
+            app: "日历".into(),
+            aumid: format!("app{toast_id}"),
+            toast_id,
+            tag: String::new(),
+            toast_group: String::new(),
+            at,
+            lines: vec![],
+            icon: None,
+        });
     }
-    c.press(1000, 0.8);
-    c.release(1000, 0.71);
-    c.click(1000, 0.71);
+    c.press(10, 0.8);
+    c.release(10, 0.71);
+    c.click(10, 0.71);
     assert_eq!(c.rows.len(), 2);
+    c.press(10, 0.8);
+    c.release(10, 0.3);
+    c.click(10, 0.3);
+    assert_eq!(c.rows.len(), 1);
+    assert_eq!(c.rows[0].toast_id, 2);
+    assert!(c.expanded.is_none());
+}
+#[test]
+fn swipe_on_collapsed_group_deletes_all_of_its_toasts() {
+    use crate::flyout::Content;
+    let mut c = Center::new();
+    for (toast_id, group) in [(1, 0), (2, 0), (3, 1)] {
+        c.rows.push(Notice {
+            group,
+            app: "日历".into(),
+            aumid: format!("app{group}"),
+            toast_id,
+            tag: String::new(),
+            toast_group: String::new(),
+            at: toast_id,
+            lines: vec![],
+            icon: None,
+        });
+    }
     c.press(1000, 0.8);
     c.release(1000, 0.3);
     c.click(1000, 0.3);
     assert_eq!(c.rows.len(), 1);
-    assert_eq!(c.rows[0].at, 2);
-    assert!(c.expanded.is_none());
+    assert_eq!(c.rows[0].toast_id, 3);
 }
 #[test]
 fn safe_text_only() {
@@ -708,6 +1216,10 @@ fn center_layout() {
         c.rows.push(Notice {
             group: i,
             app: app.into(),
+            aumid: String::new(),
+            toast_id: i as i64,
+            tag: String::new(),
+            toast_group: String::new(),
             icon: None,
             at: now_filetime() - i as i64 * 600000000,
             lines: vec![head.into(), text.into()],
@@ -725,7 +1237,7 @@ fn center_layout() {
     assert_eq!(c.expanded, Some(1));
     assert!(crate::flyout::snapshot(&mut c, 1.).1 > h);
     c.click(3, 0.);
-    assert!(c.rows.is_empty() && c.hidden);
+    assert!(c.rows.is_empty());
 }
 #[test]
 #[ignore]

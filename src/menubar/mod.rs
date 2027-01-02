@@ -139,6 +139,7 @@ enum Item {
     Search,
     Cc,
     Clock,
+    Notices,
 }
 
 const TIMER_LIGHT: usize = 5;
@@ -615,6 +616,7 @@ impl MenuBar {
                         | (Item::Net, Extra::Wifi)
                         | (Item::Cc, Extra::ControlCenter)
                         | (Item::Clock, Extra::Calendar)
+                        | (Item::Notices, Extra::Notifications)
                         | (Item::Apps, Extra::Launchpad)
                         | (Item::Search, Extra::Spotlight)
                 )
@@ -635,7 +637,8 @@ impl MenuBar {
             Extra::Battery => Item::Battery,
             Extra::Wifi => Item::Net,
             Extra::ControlCenter => Item::Cc,
-            Extra::Calendar | Extra::Notifications => Item::Clock,
+            Extra::Calendar => Item::Clock,
+            Extra::Notifications => Item::Notices,
             Extra::Settings => Item::Logo,
             Extra::Launchpad => Item::Apps,
             Extra::Spotlight => Item::Search,
@@ -669,6 +672,7 @@ impl MenuBar {
             Item::Search => return Some(BarAct::Flyout(Extra::Spotlight, r)),
             Item::Apps => return Some(BarAct::Flyout(Extra::Launchpad, r)),
             Item::Clock => return Some(BarAct::Flyout(Extra::Calendar, r)),
+            Item::Notices => return Some(BarAct::Flyout(Extra::Notifications, r)),
         }
     }
 }

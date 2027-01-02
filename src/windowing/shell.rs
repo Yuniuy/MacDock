@@ -460,6 +460,11 @@ pub fn launch(target: &str) {
     launch_checked(target, false);
 }
 
+/// Like `launch`, but reports whether Windows accepted the request.
+pub fn launch_ok(target: &str) -> bool {
+    launch_checked(target, false)
+}
+
 /// 桌面程序的 AppsFolder 名可能就是本机 EXE 路径。仅处理“最近使用”已经展示的目标，
 /// 不从不相关的元数据推导另一个命令，不解析参数，也不绕过商店别名或浏览器配置快捷方式。
 fn recent_executable(target: &str) -> Option<(&str, &str)> {

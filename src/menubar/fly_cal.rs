@@ -14,7 +14,6 @@ fn ordinal((y, m, d): (i32, i32, i32)) -> i32 {
 const ID_PREV: u32 = 1;
 const ID_NEXT: u32 = 2;
 const ID_TITLE: u32 = 3;
-const ID_NOTIF: u32 = 4;
 const ID_SETTINGS: u32 = 5;
 
 const MONTHS: [&str; 12] = [
@@ -316,7 +315,7 @@ impl Content for CalFly {
             }
         };
         ui.smooth_label_mid(65., y + 47., &sub, 12., white(186), Some(w - 150.));
-        for (id, x, g) in [(ID_NOTIF, w - 63., '\u{EA8F}'), (ID_SETTINGS, w - 21., '\u{E713}')] {
+        for (id, x, g) in [(ID_SETTINGS, w - 21., '\u{E713}')] {
             ui.symbol_button(id, x - 3., y + 35., g);
         }
         y + 69.
@@ -351,7 +350,6 @@ impl Content for CalFly {
                 self.selected = Some(d);
                 self.follow = false;
             }
-            ID_NOTIF => return Cmd::Notices,
             ID_SETTINGS => return Cmd::Launch("ms-settings:dateandtime".into()),
             _ => {}
         }

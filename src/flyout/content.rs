@@ -40,7 +40,6 @@ pub enum Cmd {
     Launch(String),
     /// Control Center's Wi-Fi row: swap to the Wi-Fi flyout
     OpenWifi,
-    Notices,
     Overview,
     Stage,
     /// close and keep this app in the dock

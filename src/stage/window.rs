@@ -49,6 +49,14 @@ impl Id {
             }
         }
     }
+    // Snap Assist 等外部恢复路径专用：只摘停放标记，由 Windows 决定窗口去向。
+    pub(super) fn unmark(self) {
+        if self.marked() {
+            unsafe {
+                let _ = RemovePropW(self.0, MARK);
+            }
+        }
+    }
 }
 pub(super) unsafe fn eligible(h: HWND) -> bool {
     let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;

@@ -1,12 +1,15 @@
 //! 分组切换、异步恢复和前台跟随。窗口标记由 window 管理，轨迹和交接由 flight 管理。
 use super::{
-    cancel, dock_pose, eligible, fit, select, timer, Flight, Id, Pose, Rail, FOLLOW, RESTORE_CHECK, RETURN, SETTLE,
-    START,
+    cancel, dock_pose, eligible, fit, select, snap, timer, Flight, Id, Pose, Rail, FOLLOW, RESTORE_CHECK, RETURN,
+    SETTLE, START,
 };
 use crate::shell;
 use std::time::Instant;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic};
+
+// 分屏落屏后 Snap Assist 面板的合理操作窗口。期间外部恢复不套用保存的位置。
+const SNAP_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Rail {
     pub(super) fn wallpaper(&mut self, focus: bool) {
@@ -68,8 +71,14 @@ impl Rail {
     }
     fn restore_group(&mut self) {
         self.prune_restores();
+        let grace = self.snap_grace.is_some_and(|at| at.elapsed() < SNAP_GRACE);
         for e in self.groups[0].iter().rev() {
             if !e.id.marked() {
+                continue;
+            }
+            // 宽限期内的恢复来自 Snap Assist：只摘标记，让 Windows 完成贴靠。
+            if grace {
+                e.id.unmark();
                 continue;
             }
             e.restore();
@@ -208,6 +217,10 @@ impl Rail {
                             self.restoring.swap_remove(i);
                         }
                     }
+                    continue;
+                }
+                // Windows 分屏窗口留在桌面上，不进台前调度。
+                if snap::window(e.id.0) {
                     continue;
                 }
                 e.remember();

@@ -128,6 +128,25 @@ pub(crate) fn draw_cc(pm: &mut Pixmap, x: f32, mid: f32, dpi: f32) {
     }
 }
 
+/// A small bell: dome, flared body and clapper, centred on (x + 7.5, mid).
+pub(crate) fn draw_bell(pm: &mut Pixmap, x: f32, mid: f32, dpi: f32) {
+    let cx = x + 7.5 * dpi;
+    let d = dpi;
+    let mut p = PathBuilder::new();
+    p.move_to(cx - 6. * d, mid + 4.5 * d);
+    p.cubic_to(cx - 4.2 * d, mid + 3.6 * d, cx - 4.2 * d, mid + 2.4 * d, cx - 4.2 * d, mid - 0.5 * d);
+    p.cubic_to(cx - 4.2 * d, mid - 3.6 * d, cx - 2.2 * d, mid - 5.6 * d, cx, mid - 5.6 * d);
+    p.cubic_to(cx + 2.2 * d, mid - 5.6 * d, cx + 4.2 * d, mid - 3.6 * d, cx + 4.2 * d, mid - 0.5 * d);
+    p.cubic_to(cx + 4.2 * d, mid + 2.4 * d, cx + 4.2 * d, mid + 3.6 * d, cx + 6. * d, mid + 4.5 * d);
+    p.close();
+    if let Some(path) = p.finish() {
+        pm.fill_path(&path, &white(255), FillRule::Winding, Transform::identity(), None);
+    }
+    if let Some(clapper) = PathBuilder::from_circle(cx, mid + 6.3 * d, 1.55 * d) {
+        pm.fill_path(&clapper, &white(255), FillRule::Winding, Transform::identity(), None);
+    }
+}
+
 /// Wi-Fi as a dot and two arcs (macOS style); missing bars dimmed.
 pub(crate) fn draw_wifi(pm: &mut tiny_skia::PixmapMut<'_>, x: f32, y: f32, w: f32, h: f32, bars: u8, off: bool) {
     let (cx, cy) = (x + w / 2.0, y + h * 0.95);

@@ -5,8 +5,8 @@ use windows::Win32::UI::WindowsAndMessaging::KillTimer;
 
 use super::app_menu::bar_caption;
 use super::glyphs::{
-    draw_activity, draw_bang, draw_battery, draw_cc, draw_logo, draw_wifi, draw_wifi_slashed, draw_wired, white,
-    LOGO_WIDTH, NET_BANG,
+    draw_activity, draw_bang, draw_battery, draw_bell, draw_cc, draw_logo, draw_wifi, draw_wifi_slashed, draw_wired,
+    white, LOGO_WIDTH, NET_BANG,
 };
 use super::{BarLight, Item, MenuBar, Net, Slot, FONT_PX, GAP, GLYPH_PX, H, PAD_X, SIDE, TIMER_LIGHT};
 use crate::gfx::{self, Font, Surface};
@@ -66,6 +66,7 @@ impl MenuBar {
             Item::Search => self.text_w("\u{E721}", self.glyph_font(GLYPH_PX)),
             Item::Apps => 16.,
             Item::Cc => 19.0,
+            Item::Notices => 15.,
             Item::Clock => self.text_w(&self.clock, self.font(500)),
         }
     }
@@ -92,7 +93,7 @@ impl MenuBar {
         if self.battery.is_some() {
             right.push(Item::Battery);
         }
-        right.extend([Item::Net, Item::Apps, Item::Search, Item::Cc, Item::Clock]);
+        right.extend([Item::Net, Item::Apps, Item::Search, Item::Cc, Item::Clock, Item::Notices]);
         let mut x = self.screen_w - SIDE;
         for it in right.into_iter().rev() {
             let w = self.content_w(it) + PAD_X * 2.0;
@@ -333,6 +334,7 @@ impl MenuBar {
                     }
                 }
                 Item::Cc => draw_cc(&mut content, cx, mid, dpi),
+                Item::Notices => draw_bell(&mut content, cx, mid, dpi),
                 Item::Clock => self.draw_text(&mut content, &self.clock, self.font(500), cx, mid),
             }
         }

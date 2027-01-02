@@ -1,6 +1,6 @@
 //! 启动台、应用列表和 Spotlight。共享面板生命周期由 flyout 管理。
 pub(crate) mod apps;
-mod catalog;
+pub(crate) mod catalog;
 mod history;
 pub(crate) mod launchpad;
 mod search;

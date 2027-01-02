@@ -133,6 +133,7 @@ pub(crate) use window::{parked, recover};
 mod paint;
 mod preview;
 mod sidebar;
+mod snap;
 mod switching;
 #[cfg(test)]
 use preview::{band, valid_rect};
@@ -230,6 +231,8 @@ struct Rail {
     engaged: bool,
     flight: Option<Flight>,
     follow: Option<Id>,
+    // 最近一次分屏落屏时刻。宽限期内 Snap Assist 的恢复只摘标记不动位置。
+    snap_grace: Option<Instant>,
 }
 impl Drop for Rail {
     fn drop(&mut self) {
@@ -338,6 +341,7 @@ impl Rail {
             engaged: false,
             flight: None,
             follow: None,
+            snap_grace: None,
         }
     }
 
@@ -676,12 +680,28 @@ pub(crate) fn moved(h: HWND) {
         return;
     }
     let p = cursor();
+    // 拖动落点是 Windows 分屏磁贴时让位给系统分屏，不触发左缘拆组手势。
+    let snapped = snap::window(h);
+    if snapped {
+        let mut b = RECT::default();
+        if unsafe { GetWindowRect(h, &mut b) }.is_ok() {
+            let c = POINT { x: (b.left + b.right) / 2, y: (b.top + b.bottom) / 2 };
+            RAILS.with(|v| {
+                for r in v.borrow_mut().iter_mut() {
+                    if contains(r.screen, c) {
+                        r.snap_grace = Some(Instant::now());
+                    }
+                }
+            });
+        }
+    }
     RAILS.with(|v| {
         for r in v.borrow_mut().iter_mut() {
             if !r.blocked && (r.open || SIDEBAR.get()) {
                 r.sync_sidebar();
             }
-            if r.engaged
+            if !snapped
+                && r.engaged
                 && !r.blocked
                 && r.pending().is_none()
                 && contains(r.screen, p)
